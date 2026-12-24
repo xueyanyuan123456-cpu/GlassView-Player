@@ -217,6 +217,15 @@ struct App {
     /// the command when the mode actually changes (flipping it
     /// mid-GOP on every speed change stuttered).
     framedrop_mode: &'static str,
+    /// Actual-rate measurement sample (wall instant, time-pos,
+    /// frame-drop-count) for the once-a-second rate log that
+    /// proves whether real playback rate matches the speed
+    /// property (build #18: property restored to 1.00 yet the
+    /// user still saw fast-forward).
+    rate_sample: Option<(Instant, f64, i64)>,
+    /// Last set_speed instant; rate log stays verbose for 10s
+    /// after any speed change (hold engage/release window).
+    last_speed_change: Option<Instant>,
     /// Progress-bar drag preview position (seconds). While
     /// dragging, only the bar/time label move; the exact seek
     /// fires once on release (HDD: per-mousemove exact seeks
@@ -492,6 +501,8 @@ impl App {
             speed: 1.0,
             base_speed: 1.0,
             framedrop_mode: ui::framedrop_mode(1.0),
+            rate_sample: None,
+            last_speed_change: None,
             seek_preview: None,
             stats_rc_logged: std::cell::RefCell::new(std::collections::HashSet::new()),
             sidebar_anim: None,
@@ -583,20 +594,21 @@ impl App {
         set_option(&api, handle, "vo", "libmpv");
         set_option(&api, handle, "hwdec", "d3d11va");
         set_option(&api, handle, "d3d11va-zero-copy", "yes");
-        // Frame pacing (4x stutter, reworked): the previous
-        // video-sync=audio + display-fps report was a placebo —
-        // display-fps only feeds display-* sync modes, so mpv
-        // never aligned frames to the 240Hz vsync and DWM
-        // discarded the surplus unevenly. Now mpv itself paces
-        // to the display: display-resample drops/repeats video
-        // frames on vsync boundaries and micro-resamples audio
-        // to stay in sync (no pitch change at correct hz; the
-        // override is only set from the measured monitor rate).
-        // framedrop still escalates to decoder+vo above 1.5x so
-        // decode load cannot stall pacing (set_speed).
+        // Frame pacing: video-sync=audio (mpv default). The
+        // display-resample experiment (builds #13-#18) is
+        // reverted: it needs REAL vsync timestamps, but the
+        // libmpv render path here Presents with sync interval
+        // 0 and reports the swap immediately, so mpv's display
+        // timing estimate is garbage and its audio resample
+        // factor drifted — build #18 log proved speed readback
+        // restored to 1.00 on hold release while actual
+        // playback stayed fast. With audio sync the audio
+        // clock is master and speed changes take effect
+        // exactly; framedrop still escalates to decoder+vo
+        // above 1.5x so decode load cannot stall pacing.
         let log_path = self.paths.logs.join("app.log");
         for (name, value) in [
-            ("video-sync", "display-resample".to_string()),
+            ("video-sync", "audio".to_string()),
             ("framedrop", ui::framedrop_mode(self.speed).to_string()),
             ("interpolation", "no".to_string()),
             // Resident scaletempo2: mpv's pitch correction
@@ -1145,15 +1157,19 @@ impl App {
             }
         }
         self.speed = speed;
+        self.last_speed_change = Some(Instant::now());
+        self.rate_sample = None;
         self.set_property_double("speed", speed);
         // Verify mpv actually took it (build #16 log showed
         // restore executed yet playback stayed fast): read
         // back, and if it disagrees retry via command path.
         let readback = self.get_property_double("speed");
         self.log(&format!(
-            "set_speed {speed:.2} mpv_readback={}",
+            "set_speed {speed:.2} mpv_readback={} framedrop={} video-sync={}",
             readback.map(|v| format!("{v:.2}"))
-                .unwrap_or_else(|| "<unavailable>".into())));
+                .unwrap_or_else(|| "<unavailable>".into()),
+            self.get_property_string("framedrop").unwrap_or_else(|| "?".into()),
+            self.get_property_string("video-sync").unwrap_or_else(|| "?".into())));
         if readback.map(|v| (v - speed).abs() > 0.01).unwrap_or(true) {
             self.log("set_speed readback mismatch, retrying via command");
             self.command(&format!("set speed {speed}"));
@@ -1992,6 +2008,7 @@ impl App {
                 // the normal key-up path (restore prev speed,
                 // or short-press seek if never engaged).
                 self.poll_hold_key("timer");
+                self.measure_actual_rate();
                 // Safety net: once a show/hide/slide animation should be
                 // done, snap panels to their exact final offset/opacity so
                 // a broken animation can never leave the UI invisible.
@@ -2093,6 +2110,50 @@ impl App {
         }
     }
 
+
+
+    /// Once-a-second actual playback rate: time-pos delta over
+    /// wall-clock delta. Logs while speed != 1, for 10s after
+    /// any speed change, or whenever actual rate deviates from
+    /// the speed property by >15% (the build #18 symptom:
+    /// property 1.00, playback still fast). Seek jumps reset
+    /// the sample instead of logging a bogus rate.
+    fn measure_actual_rate(&mut self) {
+        if self.mpv.is_none() || self.get_property_flag("pause") {
+            self.rate_sample = None;
+            return;
+        }
+        let Some(pos) = self.get_property_double("time-pos") else { return };
+        let drops = self.get_property_double("frame-drop-count").unwrap_or(0.0) as i64;
+        let now = Instant::now();
+        if let Some((at, prev_pos, prev_drops)) = self.rate_sample {
+            let wall = now.duration_since(at).as_secs_f64();
+            if wall < 1.0 {
+                return;
+            }
+            let delta = pos - prev_pos;
+            self.rate_sample = Some((now, pos, drops));
+            if delta < 0.0 || delta > wall * 4.0 {
+                return; // seek, not playback
+            }
+            let actual = delta / wall;
+            let recent = self.last_speed_change
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(10))
+                .unwrap_or(false);
+            if (self.speed - 1.0).abs() > 0.01 || recent
+                || (actual - self.speed).abs() > self.speed * 0.15 {
+                self.log(&format!(
+                    "rate actual={actual:.2}x speed={:.2} avsync={} drops=+{}",
+                    self.speed,
+                    self.get_property_double("avsync")
+                        .map(|v| format!("{v:.3}"))
+                        .unwrap_or_else(|| "-".into()),
+                    drops - prev_drops));
+            }
+        } else {
+            self.rate_sample = Some((now, pos, drops));
+        }
+    }
 
     /// Physical-key watchdog, called from TIMER_UI and every
     /// rendered frame. High bit of GetAsyncKeyState = key down.
