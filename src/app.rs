@@ -6,7 +6,8 @@
 //! - Space / K / middle click / left click on video: pause toggle
 //!   (immediate; a double click undoes the first toggle and goes
 //!   fullscreen, so playback state never flips twice)
-//! - Right click on video: glass context menu
+//! - Right click on video: glass context menu (modal: while open
+//!   only menu items respond; a left tap outside exits it, Esc too)
 //! - Right arrow: short press seek forward, hold (>=400ms)
 //!   hold-speed until release; left arrow seek back
 //! - Up/down + mouse wheel: volume, M: mute
@@ -14,8 +15,9 @@
 //! - F5: playback-data overlay (fps/codec/bitrate/hwdec/drops…),
 //!   click-through, Esc also closes it
 //! - Borderless window (WS_OVERLAPPEDWINDOW + WM_NCCALCSIZE): glass
-//!   window buttons top-right, drag video area to move the window,
-//!   double-click the top strip to maximize/restore, edges resize
+//!   window buttons top-right, drag from the top 20% band to move
+//!   the window (dragging below it does nothing), double-click the
+//!   top strip to maximize/restore, edges resize
 //! - Title shows file + position; feedback is the glass UI only
 //!   (mpv OSD disabled: osd-level=0, osd-bar=no; subtitles unaffected)
 
@@ -53,8 +55,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, UpdateWindow,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, ScreenToClient,
+    UpdateWindow, ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
@@ -107,6 +110,9 @@ struct PressState {
     /// Press started on the top title strip: drag moves the window,
     /// a plain click does nothing (no pause toggle).
     suppress_click: bool,
+    /// Press started in the top 20% band: dragging moves the
+    /// window. Below the band a drag does nothing (user spec).
+    drag_window: bool,
 }
 
 struct App {
@@ -205,6 +211,45 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Refresh rate (Hz) of the monitor the window is on, via the
+/// current display mode. None when it cannot be determined
+/// (mpv then keeps its own estimate).
+fn display_refresh_hz(hwnd: HWND) -> Option<f64> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            return None;
+        }
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+        .as_bool()
+        {
+            return None;
+        }
+        let hz = mode.dmDisplayFrequency;
+        // 0/1 mean "default" in DEVMODE, not a real rate.
+        if hz > 1 {
+            Some(hz as f64)
+        } else {
+            None
+        }
+    }
+}
+
 fn set_option(api: &MpvApi, handle: *mut mpv_handle, name: &str, value: &str) {
     if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) {
         unsafe { (api.set_option_string)(handle, n.as_ptr(), v.as_ptr()) };
@@ -265,7 +310,10 @@ impl App {
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            // 3 buffers: at high playback speed the render/Present
+            // path must never stall waiting for a free buffer;
+            // DWM still composites at vsync (no tearing).
+            BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -458,6 +506,18 @@ impl App {
         set_option(&api, handle, "vo", "libmpv");
         set_option(&api, handle, "hwdec", "d3d11va");
         set_option(&api, handle, "d3d11va-zero-copy", "yes");
+        // Frame pacing (build #10, 4x stutter): audio is the clock;
+        // framedrop starts at vo and escalates to decoder+vo at
+        // high speed (see set_speed / ui::framedrop_mode). The
+        // render API cannot query the display, so without an
+        // explicit display-fps mpv assumes an infinite refresh
+        // and vo framedrop never drops for the display limit.
+        set_option(&api, handle, "video-sync", "audio");
+        set_option(&api, handle, "framedrop", ui::framedrop_mode(self.speed));
+        set_option(&api, handle, "interpolation", "no");
+        if let Some(hz) = display_refresh_hz(self.hwnd) {
+            set_option(&api, handle, "display-fps", &format!("{hz:.3}"));
+        }
         set_option(&api, handle, "osc", "no");
         set_option(&api, handle, "input-default-bindings", "no");
         set_option(&api, handle, "input-vo-keyboard", "no");
@@ -840,7 +900,19 @@ impl App {
     fn set_speed(&mut self, speed: f64) {
         self.speed = speed;
         self.set_property_double("speed", speed);
+        // Escalate framedrop with speed: above 1.5x the decoder
+        // is the bottleneck, so drop there too instead of
+        // stalling audio/pacing (ui::framedrop_mode).
+        self.command(&format!("set framedrop {}", ui::framedrop_mode(speed)));
         self.redraw_control();
+    }
+
+    /// Re-report the current monitor's refresh rate to mpv
+    /// (display change / fullscreen move to another monitor).
+    fn refresh_display_fps(&self) {
+        if let Some(hz) = display_refresh_hz(self.hwnd) {
+            self.command(&format!("set display-fps {hz:.3}"));
+        }
     }
 
     /// Drain mpv events (called on the UI thread via WM_MPV_EVENT).
@@ -952,6 +1024,14 @@ impl App {
                 rendered = true;
             }
         }
+        if !rendered && !force && self.current_file.is_some() {
+            // No new frame: do not Present. The old code presented
+            // (sync interval 1) on every queued frame message, so
+            // stale messages each blocked the UI thread for a
+            // vsync — at high speed that queue never drained and
+            // playback/input stuttered (build #10).
+            return;
+        }
         if !rendered && (force || self.current_file.is_none()) {
             // Idle: clear to a dark glass-friendly tone.
             let mut rtv: Option<ID3D11RenderTargetView> = None;
@@ -971,7 +1051,11 @@ impl App {
         }
 
         unsafe {
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            // Sync interval 0: this is a composition swap chain,
+            // DWM composites at vsync anyway (no tearing), and
+            // Present(1) only blocked the UI thread waiting for
+            // vblank/buffer space at high frame rates.
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
         }
         if let Some(mpv) = &self.mpv {
             unsafe { (mpv.loaded.api.render_context_report_swap)(mpv.render) };
@@ -1186,11 +1270,20 @@ impl App {
             x,
             y,
             suppress_click,
+            // Window drag only from the top 20% band.
+            drag_window: ui::drag_window_allowed(y as f32, self.height as f32, self.fullscreen),
         });
         unsafe { SetCapture(self.hwnd) };
     }
 
     fn on_button_up(&mut self, button: Button, x: i32, y: i32) {
+        // Modal menu: right/middle releases do nothing (the menu
+        // no longer moves/closes on right click; only a left tap
+        // outside or Esc exits it).
+        if self.menu_rect.is_some() && button != Button::Left {
+            self.press = None;
+            return;
+        }
         let Some(press) = self.press.take() else {
             return;
         };
@@ -1257,6 +1350,16 @@ impl App {
         self.press = None;
         self.pressed_hit = Hit::None;
         self.drag_mode = DragMode::None;
+        self.last_left_click = None;
+        self.pending_top_click = None;
+        // A hold-speed engaged before the menu opened must not
+        // stick: keys are modal-dead while the menu is up.
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
+        if let Some(state) = self.right_key.take() {
+            if state.engaged {
+                self.set_speed(state.prev_speed);
+            }
+        }
         unsafe {
             let _ = ReleaseCapture();
             let _ = SetFocus(Some(self.hwnd));
@@ -1484,6 +1587,10 @@ impl App {
     }
 
     fn on_key(&mut self, vk: u16) {
+        // Modal menu: every key is dead except Esc (exit menu).
+        if self.menu_rect.is_some() && vk != VK_ESCAPE.0 {
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         match vk {
             v if v == VK_SPACE.0 || v == VK_K.0 => self.toggle_pause(),
@@ -1798,7 +1905,10 @@ impl App {
                     None => Hit::Panel,
                 };
             }
-            ui::ClickRoute::MenuDismiss | ui::ClickRoute::Normal => {}
+            // Menu open, pointer outside it: no hover highlight on
+            // anything underneath (modal menu).
+            ui::ClickRoute::MenuDismiss => return Hit::None,
+            ui::ClickRoute::Normal => {}
         }
         if !self.ui_visible {
             return Hit::Video;
@@ -2056,18 +2166,29 @@ impl App {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        // Modal menu: hover follows menu items only. No UI wake,
+        // no control highlight, no drag of any kind.
+        if self.menu_rect.is_some() {
+            let hit = self.hit_test(x as f32, y as f32);
+            if hit != self.hover {
+                self.hover = hit;
+                self.redraw_ui();
+            }
+            return;
+        }
         self.show_ui();
-        // Left-drag on the video area / top strip moves the window
-        // once past the click tolerance; the click never fires.
-        if !self.fullscreen {
-            if let Some(press) = self.press {
-                let tol = (gesture::MOVE_TOLERANCE_PX as f32 * self.scale).round() as i32;
-                if press.button == Button::Left
-                    && ((x - press.x).abs() > tol || (y - press.y).abs() > tol)
-                {
-                    self.start_window_drag(x, y);
-                    return;
-                }
+        // Left-drag moves the window only when the press started
+        // in the top 20% band (and never in fullscreen), once
+        // past the click tolerance; the click never fires.
+        // Below the band dragging does nothing at all.
+        if let Some(press) = self.press {
+            let tol = (gesture::MOVE_TOLERANCE_PX as f32 * self.scale).round() as i32;
+            if press.button == Button::Left
+                && press.drag_window
+                && ((x - press.x).abs() > tol || (y - press.y).abs() > tol)
+            {
+                self.start_window_drag(x, y);
+                return;
             }
         }
         match self.drag_mode {
@@ -2101,6 +2222,10 @@ impl App {
     }
 
     fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
+        // Modal menu: wheel is dead (no volume, no sidebar scroll).
+        if self.menu_rect.is_some() {
+            return;
+        }
         self.show_ui();
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
             self.sidebar_scroll = ui::clamp_scroll(
@@ -2177,15 +2302,36 @@ impl App {
     }
 }
 
+/// Coalescing flags: at high playback speed mpv can signal far
+/// more frames than the display shows. Posting one window
+/// message per signal flooded the UI queue with stale work
+/// (build #10 stutter); now at most one frame/event message is
+/// ever queued, and the handler clears the flag before doing
+/// the work so a signal arriving mid-render re-queues.
+static FRAME_MSG_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EVENT_MSG_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 unsafe extern "C" fn on_mpv_frame(ctx: *mut c_void) {
     // Called from mpv's thread: only post a message, never touch D3D here.
+    if FRAME_MSG_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let hwnd = HWND(ctx as *mut c_void);
-    let _ = PostMessageW(Some(hwnd), WM_MPV_FRAME, WPARAM(0), LPARAM(0));
+    if PostMessageW(Some(hwnd), WM_MPV_FRAME, WPARAM(0), LPARAM(0)).is_err() {
+        FRAME_MSG_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 unsafe extern "C" fn on_mpv_event(ctx: *mut c_void) {
+    if EVENT_MSG_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let hwnd = HWND(ctx as *mut c_void);
-    let _ = PostMessageW(Some(hwnd), WM_MPV_EVENT, WPARAM(0), LPARAM(0));
+    if PostMessageW(Some(hwnd), WM_MPV_EVENT, WPARAM(0), LPARAM(0)).is_err() {
+        EVENT_MSG_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn mouse_pos(lparam: LPARAM) -> (i32, i32) {
@@ -2318,6 +2464,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_PAINT | WM_MPV_FRAME => {
+            if msg == WM_MPV_FRAME {
+                // Clear before rendering: a frame signalled during
+                // the render must queue a fresh message.
+                FRAME_MSG_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            }
             app.render_frame();
             if msg == WM_PAINT {
                 let _ = ValidateRect(Some(hwnd), None);
@@ -2325,7 +2476,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_MPV_EVENT => {
+            EVENT_MSG_PENDING.store(false, std::sync::atomic::Ordering::Release);
             app.drain_events();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            app.refresh_display_fps();
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            // Dragged to another monitor: its refresh rate may differ.
+            app.refresh_display_fps();
             LRESULT(0)
         }
         WM_THUMB_READY => {
@@ -2341,20 +2502,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DROPFILES => {
-            app.on_drop_files(HDROP(wparam.0 as *mut c_void));
+            // Modal menu: dropping a file does nothing. Still
+            // DragFinish via on_drop_files' cleanup path is
+            // skipped, so finish the drop here to free it.
+            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::DropFiles) {
+                app.on_drop_files(HDROP(wparam.0 as *mut c_void));
+            } else {
+                DragFinish(HDROP(wparam.0 as *mut c_void));
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            // Always allowed; on_mouse_move itself restricts
+            // itself to menu hover while the menu is open.
+            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::MouseMove));
             let (x, y) = mouse_pos(lparam);
             app.on_mouse_move(x, y);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            // The modal exit / item activation path.
+            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::LeftDown));
             let (x, y) = mouse_pos(lparam);
             app.on_left_down(x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::LeftUp));
             let (x, y) = mouse_pos(lparam);
             if app.swallow_left_up {
                 app.swallow_left_up = false;
@@ -2374,33 +2548,39 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            let (x, y) = mouse_pos(lparam);
-            app.on_button_down(Button::Right, x, y, false);
+            // Modal menu: right button is dead while it is open
+            // (no move, no close — only left tap outside / Esc).
+            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::RightDown) {
+                let (x, y) = mouse_pos(lparam);
+                app.on_button_down(Button::Right, x, y, false);
+            }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let (x, y) = mouse_pos(lparam);
-            app.on_button_up(Button::Right, x, y);
+            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::RightUp) {
+                let (x, y) = mouse_pos(lparam);
+                app.on_button_up(Button::Right, x, y);
+            }
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
-            let (x, y) = mouse_pos(lparam);
-            if app.menu_rect.is_some() {
-                // Middle click dismisses the menu like any
-                // outside click; it does not also toggle pause.
-                app.close_menu();
-                app.on_button_down(Button::Middle, x, y, true);
-            } else {
+            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::MiddleDown) {
+                let (x, y) = mouse_pos(lparam);
                 app.on_button_down(Button::Middle, x, y, false);
             }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            let (x, y) = mouse_pos(lparam);
-            app.on_button_up(Button::Middle, x, y);
+            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::MiddleUp) {
+                let (x, y) = mouse_pos(lparam);
+                app.on_button_up(Button::Middle, x, y);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            if !ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::Wheel) {
+                return LRESULT(0);
+            }
             let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
             // Wheel coordinates are screen-space; convert to client.
             let mut pt = windows::Win32::Foundation::POINT {
@@ -2416,6 +2596,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // for seek/volume so holding the key keeps stepping.
             let repeat = (lparam.0 >> 30) & 1 == 1;
             let vk = wparam.0 as u16;
+            // Modal menu: only Esc reaches on_key.
+            let modal_input = if vk == VK_ESCAPE.0 {
+                ui::ModalInput::KeyEscape
+            } else {
+                ui::ModalInput::KeyOther
+            };
+            if !ui::menu_modal_allows(app.menu_rect.is_some(), modal_input) {
+                return LRESULT(0);
+            }
             // VK_RIGHT repeat is ignored: hold detection is timer-based.
             let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_F5.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
             if !(repeat && toggle_key) {
@@ -2424,6 +2613,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_KEYUP => {
+            // Allowed even with the menu open so hold-speed can
+            // never stick; on_key_up only restores speed/seeks
+            // for a right-arrow press that started before.
+            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::KeyUp));
             app.on_key_up(wparam.0 as u16);
             LRESULT(0)
         }

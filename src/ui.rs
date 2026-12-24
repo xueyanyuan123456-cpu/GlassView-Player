@@ -411,6 +411,71 @@ pub fn route_click(
     ClickRoute::Normal
 }
 
+/// Input kinds the context menu's modal ownership decides on.
+/// User spec (build #10): while the menu is open, only the menu
+/// itself responds; a left tap outside it (on the video) exits
+/// the menu and does nothing else. Everything else — other
+/// buttons, wheel, keys, file drop — is dead until then. Esc is
+/// the one retained keyboard exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalInput {
+    LeftDown,
+    LeftUp,
+    RightDown,
+    RightUp,
+    MiddleDown,
+    MiddleUp,
+    Wheel,
+    KeyEscape,
+    KeyOther,
+    /// Key release: still processed so a hold-speed engaged
+    /// before the menu opened can never stick on.
+    KeyUp,
+    /// Pointer move: menu hover only, no control highlight,
+    /// no UI wake, no window drag.
+    MouseMove,
+    DropFiles,
+}
+
+/// Whether `input` may be processed. With no menu open
+/// everything is allowed; with the menu open only the modal
+/// exits/hover above are.
+pub fn menu_modal_allows(menu_open: bool, input: ModalInput) -> bool {
+    if !menu_open {
+        return true;
+    }
+    matches!(
+        input,
+        ModalInput::LeftDown
+            | ModalInput::LeftUp
+            | ModalInput::KeyEscape
+            | ModalInput::KeyUp
+            | ModalInput::MouseMove
+    )
+}
+
+/// Window drag by left-dragging the video is allowed only from
+/// the top 20% of the client area (user spec, build #10), and
+/// never in fullscreen. Presses below that band still click
+/// (pause / double-click fullscreen); dragging there does
+/// nothing at all.
+pub fn drag_window_allowed(press_y: f32, client_h: f32, fullscreen: bool) -> bool {
+    !fullscreen && client_h > 0.0 && press_y >= 0.0 && press_y < client_h * 0.2
+}
+
+/// mpv framedrop policy by playback speed. Normal speed keeps
+/// every decoded frame (`vo`: drop only late frames at output).
+/// Above 1.5x the decoder itself is the bottleneck (4x of a
+/// 120fps file is 480fps of decode), so also drop at the
+/// decoder to keep audio and pacing smooth instead of stalling.
+pub fn framedrop_mode(speed: f64) -> &'static str {
+    if speed > 1.5 {
+        "decoder+vo"
+    } else {
+        "vo"
+    }
+}
+
 /// Fit `src_w`×`src_h` inside `dest` preserving aspect ratio
 /// (contain, never crop/stretch), centered. Used for sidebar
 /// thumbnails: the whole frame stays visible, leftover space is
@@ -845,6 +910,51 @@ mod tests {
         assert!(is_video_file(Path::new("a.mp4")));
         assert!(!is_video_file(Path::new("a.txt")));
         assert!(!is_video_file(Path::new("noext")));
+    }
+
+    #[test]
+    fn menu_is_fully_modal() {
+        use ModalInput::*;
+        let all = [
+            LeftDown, LeftUp, RightDown, RightUp, MiddleDown, MiddleUp,
+            Wheel, KeyEscape, KeyOther, KeyUp, MouseMove, DropFiles,
+        ];
+        // No menu: everything works.
+        for input in all {
+            assert!(menu_modal_allows(false, input), "{input:?} without menu");
+        }
+        // Menu open: only left click (item/dismiss), Esc, key
+        // release (hold-speed safety) and hover move survive.
+        for input in [LeftDown, LeftUp, KeyEscape, KeyUp, MouseMove] {
+            assert!(menu_modal_allows(true, input), "{input:?} with menu");
+        }
+        for input in [RightDown, RightUp, MiddleDown, MiddleUp, Wheel, KeyOther, DropFiles] {
+            assert!(!menu_modal_allows(true, input), "{input:?} must be dead with menu open");
+        }
+    }
+
+    #[test]
+    fn window_drag_only_from_top_fifth() {
+        // 1000px tall client: band is y in [0, 200).
+        assert!(drag_window_allowed(0.0, 1000.0, false));
+        assert!(drag_window_allowed(199.9, 1000.0, false));
+        assert!(!drag_window_allowed(200.0, 1000.0, false));
+        assert!(!drag_window_allowed(999.0, 1000.0, false));
+        assert!(!drag_window_allowed(-1.0, 1000.0, false));
+        // Fullscreen never drags, even from the top.
+        assert!(!drag_window_allowed(10.0, 1000.0, true));
+        // Degenerate height never drags.
+        assert!(!drag_window_allowed(0.0, 0.0, false));
+    }
+
+    #[test]
+    fn framedrop_escalates_at_high_speed() {
+        assert_eq!(framedrop_mode(0.5), "vo");
+        assert_eq!(framedrop_mode(1.0), "vo");
+        assert_eq!(framedrop_mode(1.5), "vo");
+        assert_eq!(framedrop_mode(2.0), "decoder+vo");
+        assert_eq!(framedrop_mode(4.0), "decoder+vo");
+        assert_eq!(framedrop_mode(8.0), "decoder+vo");
     }
 
     #[test]
