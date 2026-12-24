@@ -35,45 +35,89 @@ impl Rect {
 }
 
 /// Layout of the floating glass panels for a given client size.
+/// All rects are physical pixels; every base constant below is a
+/// logical (scale = 1) size multiplied by `scale` in the layout fns.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
     pub control_bar: Rect,
     pub sidebar: Rect,
     pub capsule: Rect,
     pub settings: Rect,
+    /// Window controls (min / max / close), top-right, same height
+    /// and top margin as the capsule.
+    pub window_bar: Rect,
 }
 
+// Base sizes at scale 1.0 (modernz: panel_margin 20, panel_radius 34).
 pub const CONTROL_BAR_H: f32 = 64.0;
-pub const PANEL_MARGIN: f32 = 18.0;
-pub const SIDEBAR_TOP: f32 = 76.0;
-pub const SIDEBAR_BOTTOM_GAP: f32 = 96.0;
+pub const PANEL_MARGIN: f32 = 20.0;
+pub const SIDEBAR_TOP: f32 = 76.0; // margin + capsule 40 + 16 gap
+pub const SIDEBAR_BOTTOM_GAP: f32 = 96.0; // margin + bar 64 + 12 gap
 pub const CAPSULE_H: f32 = 40.0;
+pub const WINDOW_BAR_W: f32 = 132.0;
+pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
 pub const SETTINGS_H: f32 = 300.0;
+pub const PANEL_GAP: f32 = 12.0;
 
-pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32) -> Layout {
-    let bar_w = (client_w - PANEL_MARGIN * 2.0).clamp(320.0, 1180.0);
+/// Sanitize a DPI scale factor (1.0 = 96 DPI).
+pub fn sane_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// `client_w`/`client_h` are physical pixels. `sidebar_width` is the
+/// *logical* (unscaled) width from settings; it is scaled here.
+pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f32) -> Layout {
+    let s = sane_scale(scale);
+    let margin = PANEL_MARGIN * s;
+    let bar_h = CONTROL_BAR_H * s;
+    let avail_w = (client_w - margin * 2.0).max(0.0);
+    let bar_w = avail_w.clamp((320.0 * s).min(avail_w), 1180.0 * s);
     let control_bar = Rect::new(
         (client_w - bar_w) / 2.0,
-        client_h - PANEL_MARGIN - CONTROL_BAR_H,
+        client_h - margin - bar_h,
         bar_w,
-        CONTROL_BAR_H,
+        bar_h,
     );
-    let sb_w = sidebar_width.clamp(220.0, (client_w * 0.6).max(220.0));
+    let sb_w = (sidebar_width * s)
+        .clamp((220.0 * s).min(avail_w.max(1.0)), (client_w * 0.6).max(220.0 * s))
+        .min(avail_w.max(1.0));
     let sidebar = Rect::new(
-        client_w - PANEL_MARGIN - sb_w,
-        SIDEBAR_TOP,
+        client_w - margin - sb_w,
+        SIDEBAR_TOP * s,
         sb_w,
-        (client_h - SIDEBAR_TOP - SIDEBAR_BOTTOM_GAP).max(160.0),
+        (client_h - (SIDEBAR_TOP + SIDEBAR_BOTTOM_GAP) * s).max(160.0 * s),
     );
-    let capsule = Rect::new(PANEL_MARGIN, PANEL_MARGIN, (client_w * 0.42).clamp(220.0, 520.0), CAPSULE_H);
+    let window_bar = Rect::new(
+        client_w - margin - WINDOW_BAR_W * s,
+        margin,
+        WINDOW_BAR_W * s,
+        WINDOW_BAR_H * s,
+    );
+    // Capsule shrinks rather than sliding under the window controls.
+    let capsule_max_w = (window_bar.x - margin - PANEL_GAP * s).max(0.0);
+    let capsule_w = (client_w * 0.42).clamp(220.0 * s, 520.0 * s).min(capsule_max_w);
+    let capsule = Rect::new(margin, margin, capsule_w, CAPSULE_H * s);
+    // Settings sits above the control bar and entirely left of the
+    // sidebar rect, so the two panels never overlap when both are
+    // open (compute_layout does not know sidebar visibility, so it
+    // always reserves the sidebar's column). On a window too narrow
+    // for that, it pins to the left margin and relies on z-order
+    // (settings panel is created last / drawn on top).
+    let settings_w = (SETTINGS_W * s).min(avail_w.max(1.0));
+    let settings_h = (SETTINGS_H * s).min((client_h - margin * 2.0).max(1.0));
+    let settings_x = (sidebar.x - PANEL_GAP * s - settings_w).max(margin);
     let settings = Rect::new(
-        (client_w - SETTINGS_W - PANEL_MARGIN).max(PANEL_MARGIN),
-        (client_h - SETTINGS_H - PANEL_MARGIN - CONTROL_BAR_H - 12.0).max(PANEL_MARGIN),
-        SETTINGS_W.min(client_w - PANEL_MARGIN * 2.0),
-        SETTINGS_H,
+        settings_x,
+        (control_bar.y - PANEL_GAP * s - settings_h).max(margin),
+        settings_w,
+        settings_h,
     );
-    Layout { control_bar, sidebar, capsule, settings }
+    Layout { control_bar, sidebar, capsule, settings, window_bar }
 }
 
 /// Sub-rects inside the control bar (absolute client coordinates).
@@ -90,26 +134,56 @@ pub struct ControlLayout {
     pub fullscreen: Rect,
 }
 
-pub fn control_layout(bar: Rect) -> ControlLayout {
+/// `bar` is physical pixels; inner sizes are base sizes × `scale`.
+pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
+    let s = sane_scale(scale);
     let cy = bar.y + bar.h / 2.0;
     let btn = |x: f32, size: f32| Rect::new(x, cy - size / 2.0, size, size);
-    let play = btn(bar.x + 14.0, 44.0);
-    let prev = btn(play.right() + 4.0, 36.0);
-    let next = btn(prev.right() + 2.0, 36.0);
+    let play = btn(bar.x + 14.0 * s, 44.0 * s);
+    let prev = btn(play.right() + 4.0 * s, 36.0 * s);
+    let next = btn(prev.right() + 2.0 * s, 36.0 * s);
     // Right cluster, laid out from the right edge.
-    let fullscreen = btn(bar.right() - 14.0 - 36.0, 36.0);
-    let settings_btn = btn(fullscreen.x - 40.0, 36.0);
-    let sidebar_toggle = btn(settings_btn.x - 40.0, 36.0);
-    let speed = Rect::new(sidebar_toggle.x - 58.0, cy - 16.0, 52.0, 32.0);
-    let volume = Rect::new(speed.x - 104.0, cy - 14.0, 96.0, 28.0);
-    // Time labels sit between next and progress; reserve 118px.
+    let fullscreen = btn(bar.right() - 14.0 * s - 36.0 * s, 36.0 * s);
+    let settings_btn = btn(fullscreen.x - 40.0 * s, 36.0 * s);
+    let sidebar_toggle = btn(settings_btn.x - 40.0 * s, 36.0 * s);
+    let speed = Rect::new(sidebar_toggle.x - 58.0 * s, cy - 16.0 * s, 52.0 * s, 32.0 * s);
+    let volume = Rect::new(speed.x - 104.0 * s, cy - 14.0 * s, 96.0 * s, 28.0 * s);
+    // Time labels sit between next and progress; reserve 118 logical px.
+    let progress_x = next.right() + 118.0 * s;
     let progress = Rect::new(
-        next.right() + 118.0,
-        cy - 14.0,
-        (volume.x - 12.0 - (next.right() + 118.0)).max(60.0),
-        28.0,
+        progress_x,
+        cy - 14.0 * s,
+        (volume.x - 12.0 * s - progress_x).max(0.0),
+        28.0 * s,
     );
     ControlLayout { play, prev, next, progress, volume, speed, sidebar_toggle, settings_btn, fullscreen }
+}
+
+/// The three window-control buttons inside `window_bar`
+/// (minimize, maximize/restore, close), left to right.
+/// 3×36 + 2×6 gaps + 2×6 padding = 132 logical px wide.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowLayout {
+    pub min: Rect,
+    pub max: Rect,
+    pub close: Rect,
+}
+
+pub fn window_control_layout(bar: Rect, scale: f32) -> WindowLayout {
+    let s = sane_scale(scale);
+    let d = 36.0 * s;
+    let cy = bar.y + bar.h / 2.0;
+    let btn = |i: f32| Rect::new(bar.x + (6.0 + i * 42.0) * s, cy - d / 2.0, d, d);
+    WindowLayout { min: btn(0.0), max: btn(1.0), close: btn(2.0) }
+}
+
+/// Sidebar header buttons (sort, close) in client coordinates,
+/// matching where glass.rs draws them.
+pub fn sidebar_header_buttons(sidebar: Rect, scale: f32) -> (Rect, Rect) {
+    let s = sane_scale(scale);
+    let sort = Rect::new(sidebar.right() - 92.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s);
+    let close = Rect::new(sidebar.right() - 50.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s);
+    (sort, close)
 }
 
 /// Fraction 0..=1 of a point along a horizontal track rect.
@@ -137,24 +211,50 @@ pub enum Hit {
     SidebarSort,
     SidebarClose,
     SettingsRow(usize),
+    WinMin,
+    WinMax,
+    WinClose,
     Panel, // inside a glass panel but not on a control: swallow the click
 }
 
+// Base (scale = 1) row metrics; multiply by scale at use sites,
+// or use the *_px helpers. `scroll_px` values are physical pixels.
 pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
 pub const SETTINGS_ROWS: usize = 4; // hold speed, click seek, amf_frc, sort
 
-pub fn sidebar_item_at(sidebar: Rect, scroll_px: f32, px: f32, py: f32, count: usize) -> Option<usize> {
-    if !sidebar.contains(px, py) || py < sidebar.y + SIDEBAR_HEADER_H {
+pub fn sidebar_header_h(scale: f32) -> f32 {
+    SIDEBAR_HEADER_H * sane_scale(scale)
+}
+pub fn sidebar_item_h(scale: f32) -> f32 {
+    SIDEBAR_ITEM_H * sane_scale(scale)
+}
+pub fn settings_header_h(scale: f32) -> f32 {
+    SETTINGS_HEADER_H * sane_scale(scale)
+}
+pub fn settings_row_h(scale: f32) -> f32 {
+    SETTINGS_ROW_H * sane_scale(scale)
+}
+
+pub fn sidebar_item_at(
+    sidebar: Rect,
+    scroll_px: f32,
+    px: f32,
+    py: f32,
+    count: usize,
+    scale: f32,
+) -> Option<usize> {
+    let header = sidebar_header_h(scale);
+    if !sidebar.contains(px, py) || py < sidebar.y + header {
         return None;
     }
-    let rel = py - (sidebar.y + SIDEBAR_HEADER_H) + scroll_px;
+    let rel = py - (sidebar.y + header) + scroll_px;
     if rel < 0.0 {
         return None;
     }
-    let idx = (rel / SIDEBAR_ITEM_H) as usize;
+    let idx = (rel / sidebar_item_h(scale)) as usize;
     if idx < count {
         Some(idx)
     } else {
@@ -163,11 +263,18 @@ pub fn sidebar_item_at(sidebar: Rect, scroll_px: f32, px: f32, py: f32, count: u
 }
 
 /// Scroll offset that keeps `index` visible inside the sidebar list area.
-pub fn scroll_to_visible(sidebar: Rect, scroll_px: f32, index: usize, count: usize) -> f32 {
-    let view_h = (sidebar.h - SIDEBAR_HEADER_H).max(0.0);
-    let max_scroll = ((count as f32 * SIDEBAR_ITEM_H) - view_h).max(0.0);
-    let top = index as f32 * SIDEBAR_ITEM_H;
-    let bottom = top + SIDEBAR_ITEM_H;
+pub fn scroll_to_visible(
+    sidebar: Rect,
+    scroll_px: f32,
+    index: usize,
+    count: usize,
+    scale: f32,
+) -> f32 {
+    let item_h = sidebar_item_h(scale);
+    let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
+    let max_scroll = ((count as f32 * item_h) - view_h).max(0.0);
+    let top = index as f32 * item_h;
+    let bottom = top + item_h;
     let mut s = scroll_px;
     if top < s {
         s = top;
@@ -177,9 +284,9 @@ pub fn scroll_to_visible(sidebar: Rect, scroll_px: f32, index: usize, count: usi
     s.clamp(0.0, max_scroll)
 }
 
-pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize) -> f32 {
-    let view_h = (sidebar.h - SIDEBAR_HEADER_H).max(0.0);
-    let max_scroll = ((count as f32 * SIDEBAR_ITEM_H) - view_h).max(0.0);
+pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32) -> f32 {
+    let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
+    let max_scroll = ((count as f32 * sidebar_item_h(scale)) - view_h).max(0.0);
     scroll_px.clamp(0.0, max_scroll)
 }
 
@@ -324,15 +431,73 @@ mod tests {
         PlaylistItem { path: PathBuf::from(name), name: name.to_string(), size, modified: None }
     }
 
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
     #[test]
     fn layout_panels_inside_client() {
-        let l = compute_layout(1600.0, 900.0, 340.0);
+        let l = compute_layout(1600.0, 900.0, 340.0, 1.0);
         assert!(l.control_bar.right() <= 1600.0 && l.control_bar.bottom() <= 900.0);
         assert!(l.sidebar.right() <= 1600.0);
         assert!(l.capsule.x >= 0.0 && l.settings.bottom() <= 900.0);
-        let c = control_layout(l.control_bar);
+        // modernz margin 20; window bar top-right, capsule height.
+        assert_eq!(l.capsule.x, 20.0);
+        assert_eq!(l.window_bar.right(), 1600.0 - 20.0);
+        assert_eq!(l.window_bar.y, l.capsule.y);
+        assert_eq!(l.window_bar.h, l.capsule.h);
+        assert!(!overlaps(l.capsule, l.window_bar));
+        // Settings never overlaps the sidebar or the control bar.
+        assert!(!overlaps(l.settings, l.sidebar));
+        assert!(!overlaps(l.settings, l.control_bar));
+        assert!(l.settings.right() <= l.sidebar.x);
+        let c = control_layout(l.control_bar, 1.0);
         assert!(c.progress.w > 100.0);
         assert!(c.play.x < c.progress.x && c.progress.right() <= c.volume.x);
+        let w = window_control_layout(l.window_bar, 1.0);
+        assert!(w.min.x >= l.window_bar.x && w.close.right() <= l.window_bar.right());
+        assert!(!overlaps(w.min, w.max) && !overlaps(w.max, w.close));
+    }
+
+    #[test]
+    fn layout_scales_with_dpi() {
+        let l1 = compute_layout(1600.0, 900.0, 340.0, 1.0);
+        let l2 = compute_layout(3200.0, 1800.0, 340.0, 2.0);
+        // Same logical window at 200%: every rect doubles.
+        for (a, b) in [
+            (l1.control_bar, l2.control_bar),
+            (l1.sidebar, l2.sidebar),
+            (l1.capsule, l2.capsule),
+            (l1.settings, l2.settings),
+            (l1.window_bar, l2.window_bar),
+        ] {
+            assert!((b.x - a.x * 2.0).abs() < 0.01, "{a:?} vs {b:?}");
+            assert!((b.y - a.y * 2.0).abs() < 0.01, "{a:?} vs {b:?}");
+            assert!((b.w - a.w * 2.0).abs() < 0.01, "{a:?} vs {b:?}");
+            assert!((b.h - a.h * 2.0).abs() < 0.01, "{a:?} vs {b:?}");
+        }
+        let c2 = control_layout(l2.control_bar, 2.0);
+        assert_eq!(c2.play.w, 88.0);
+        assert_eq!(c2.fullscreen.w, 72.0);
+        let w2 = window_control_layout(l2.window_bar, 2.0);
+        assert_eq!(w2.close.w, 72.0);
+        assert!(w2.close.right() <= l2.window_bar.right());
+        // 150% on a smaller physical window: still no overlaps.
+        let l = compute_layout(1920.0, 1080.0, 340.0, 1.5);
+        assert_eq!(l.window_bar.w, 132.0 * 1.5);
+        assert!(!overlaps(l.capsule, l.window_bar));
+        assert!(!overlaps(l.settings, l.sidebar));
+        assert!(l.control_bar.bottom() <= 1080.0);
+    }
+
+    #[test]
+    fn capsule_shrinks_before_window_bar() {
+        // Narrow window: capsule gives up width, never overlaps.
+        let l = compute_layout(800.0, 600.0, 340.0, 1.0);
+        assert!(!overlaps(l.capsule, l.window_bar));
+        assert!(l.capsule.right() < l.window_bar.x);
+        let l = compute_layout(800.0, 600.0, 340.0, 2.0);
+        assert!(!overlaps(l.capsule, l.window_bar));
     }
 
     #[test]
@@ -362,12 +527,34 @@ mod tests {
     #[test]
     fn sidebar_hit_and_scroll() {
         let sb = Rect::new(1000.0, 76.0, 340.0, 600.0);
-        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 5.0, 20), Some(0));
-        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 80.0, 20), None); // header
-        assert_eq!(sidebar_item_at(sb, 0.0, 100.0, 300.0, 20), None); // outside
-        let s = scroll_to_visible(sb, 0.0, 19, 20);
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 5.0, 20, 1.0), Some(0));
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 80.0, 20, 1.0), None); // header
+        assert_eq!(sidebar_item_at(sb, 0.0, 100.0, 300.0, 20, 1.0), None); // outside
+        let s = scroll_to_visible(sb, 0.0, 19, 20, 1.0);
         assert!(s > 0.0);
-        assert_eq!(sidebar_item_at(sb, s, 1100.0, sb.bottom() - 5.0, 20), Some(19));
+        assert_eq!(sidebar_item_at(sb, s, 1100.0, sb.bottom() - 5.0, 20, 1.0), Some(19));
+        assert_eq!(clamp_scroll(sb, 1e9, 20, 1.0), s);
+        assert_eq!(clamp_scroll(sb, -5.0, 20, 1.0), 0.0);
+    }
+
+    #[test]
+    fn sidebar_hit_and_scroll_scaled() {
+        // Same logical sidebar at 200%: header/item heights double.
+        let sb = Rect::new(2000.0, 152.0, 680.0, 1200.0);
+        let header = sidebar_header_h(2.0);
+        assert_eq!(header, SIDEBAR_HEADER_H * 2.0);
+        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + 10.0, 20, 2.0), Some(0));
+        assert_eq!(
+            sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + sidebar_item_h(2.0) + 10.0, 20, 2.0),
+            Some(1)
+        );
+        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header - 2.0, 20, 2.0), None);
+        let s = scroll_to_visible(sb, 0.0, 19, 20, 2.0);
+        assert_eq!(sidebar_item_at(sb, s, 2200.0, sb.bottom() - 10.0, 20, 2.0), Some(19));
+        assert_eq!(clamp_scroll(sb, 1e9, 20, 2.0), s);
+        // Bad scale values fall back to 1.0.
+        assert_eq!(sane_scale(0.0), 1.0);
+        assert_eq!(sane_scale(f32::NAN), 1.0);
     }
 
     #[test]

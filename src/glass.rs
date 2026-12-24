@@ -2,11 +2,15 @@
 //! DirectComposition swap chains, animated with IDCompositionAnimation
 //! (compositor thread, refresh-rate driven — no per-frame timers).
 //!
-//! Glass material: clear translucent gradient fill (not milky frosted),
-//! bright specular top edge, thin light border, layered soft shadow.
-//! True backdrop blur/refraction would need sampling the video texture
-//! through a custom shader pass; this stage uses high-quality
-//! translucency over the live video, which reads as clear glass.
+//! Glass material, following modernz (ModernGlass) parameters:
+//! tint #17181C at ~38% opacity, hairline light border, panel
+//! radius 34, margin 20, muted text #AEB7C4. There is no true
+//! backdrop blur/refraction here (that needs sampling the video
+//! texture through a shader pass), so the fill sits a little above
+//! 38% and a bottom legibility scrim + text shadow keep white text
+//! readable over bright frames, while the specular top edge and
+//! gradient rim sell the lens edge. All sizes are physical pixels;
+//! base sizes are multiplied by `UiSnapshot::scale`.
 
 use crate::gesture::format_time;
 use crate::ui::{self, Hit, PlaylistItem, Rect};
@@ -29,6 +33,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -75,6 +80,21 @@ pub struct UiSnapshot<'a> {
     pub click_seek_seconds: f64,
     pub amf_frc_enabled: bool,
     pub has_file: bool,
+    /// DPI scale factor (1.0 = 96 DPI); rects are physical pixels.
+    pub scale: f32,
+    /// Window is maximized: window button shows the restore glyph.
+    pub maximized: bool,
+}
+
+// modernz palette.
+fn glass_tint(a: f32) -> D2D1_COLOR_F {
+    color(0x17 as f32 / 255.0, 0x18 as f32 / 255.0, 0x1C as f32 / 255.0, a)
+}
+fn muted(a: f32) -> D2D1_COLOR_F {
+    color(0xAE as f32 / 255.0, 0xB7 as f32 / 255.0, 0xC4 as f32 / 255.0, a)
+}
+fn white(a: f32) -> D2D1_COLOR_F {
+    color(1.0, 1.0, 1.0, a)
 }
 
 /// One floating glass panel: a DComp visual + its own composition
@@ -85,14 +105,27 @@ pub struct Panel {
     pub rect: Rect, // current layout rect in client coordinates
 }
 
+/// Text formats for one DPI scale. The *_ellipsis variants are
+/// single-line with character trimming + "…" sign, so long file
+/// names truncate instead of wrapping over the row below.
+#[derive(Clone)]
+struct TextFormats {
+    small: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    center: IDWriteTextFormat,
+    normal_ellipsis: IDWriteTextFormat,
+    small_ellipsis: IDWriteTextFormat,
+    title_ellipsis: IDWriteTextFormat,
+}
+
 pub struct GlassRenderer {
     log_path: std::path::PathBuf,
     error_logged: std::cell::Cell<bool>,
     d2d: ID2D1DeviceContext,
-    text_normal: IDWriteTextFormat,
-    text_small: IDWriteTextFormat,
-    text_title: IDWriteTextFormat,
-    text_center: IDWriteTextFormat,
+    dwrite: IDWriteFactory,
+    /// Cached formats keyed by scale bits; rebuilt only when the
+    /// DPI scale changes, not on every 120ms control-bar redraw.
+    formats: std::cell::RefCell<Option<(u32, TextFormats)>>,
 }
 
 impl GlassRenderer {
@@ -103,16 +136,32 @@ impl GlassRenderer {
             let d2d_device = factory.CreateDevice(dxgi_device)?;
             let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let make = |size: f32, weight: DWRITE_FONT_WEIGHT, center: bool| {
+            let renderer = Self {
+                log_path,
+                error_logged: std::cell::Cell::new(false),
+                d2d,
+                dwrite,
+                formats: std::cell::RefCell::new(None),
+            };
+            // Fail fast at startup if text formats cannot be created.
+            renderer.make_formats(1.0)?;
+            Ok(renderer)
+        }
+    }
+
+    fn make_formats(&self, scale: f32) -> windows::core::Result<TextFormats> {
+        let s = ui::sane_scale(scale);
+        unsafe {
+            let make = |size: f32, weight: DWRITE_FONT_WEIGHT, center: bool, ellipsis: bool| {
                 let family = widez("Microsoft YaHei UI");
                 let locale = widez("zh-CN");
-                let fmt = dwrite.CreateTextFormat(
+                let fmt = self.dwrite.CreateTextFormat(
                     PCWSTR(family.as_ptr()),
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    size,
+                    size * s,
                     PCWSTR(locale.as_ptr()),
                 )?;
                 fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -121,17 +170,48 @@ impl GlassRenderer {
                 } else {
                     fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
                 }
+                if ellipsis {
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    let sign = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    fmt.SetTrimming(&trimming, &sign)?;
+                }
                 Ok::<_, windows::core::Error>(fmt)
             };
-            Ok(Self {
-                log_path,
-                error_logged: std::cell::Cell::new(false),
-                d2d,
-                text_normal: make(13.5, DWRITE_FONT_WEIGHT_NORMAL, false)?,
-                text_small: make(11.5, DWRITE_FONT_WEIGHT_NORMAL, false)?,
-                text_title: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-                text_center: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?,
+            Ok(TextFormats {
+                small: make(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, false)?,
+                title: make(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, false)?,
+                center: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false)?,
+                normal_ellipsis: make(13.5, DWRITE_FONT_WEIGHT_NORMAL, false, true)?,
+                small_ellipsis: make(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, true)?,
+                title_ellipsis: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
             })
+        }
+    }
+
+    /// Formats for `scale`, from cache when unchanged. COM clones
+    /// are cheap refcount bumps, so callers hold their own set.
+    fn formats(&self, scale: f32) -> Option<TextFormats> {
+        let s = ui::sane_scale(scale);
+        let key = s.to_bits();
+        if let Some((cached_key, formats)) = &*self.formats.borrow() {
+            if *cached_key == key {
+                return Some(formats.clone());
+            }
+        }
+        match self.make_formats(s) {
+            Ok(formats) => {
+                *self.formats.borrow_mut() = Some((key, formats.clone()));
+                Some(formats)
+            }
+            Err(e) => {
+                self.log_once(format!("glass: CreateTextFormat failed: {e}"));
+                None
+            }
         }
     }
 
@@ -178,50 +258,158 @@ impl GlassRenderer {
         }
     }
 
-    /// Clear-glass material: layered shadow, translucent vertical
-    /// gradient, specular top edge, thin bright border.
-    fn glass_panel(&self, r: Rect, radius: f32) {
-        // Soft shadow: a few expanding, fading rounded rects below.
-        for i in 0..4 {
-            let grow = i as f32 * 3.0;
-            let shadow = Rect::new(r.x - grow, r.y - grow + 6.0, r.w + grow * 2.0, r.h + grow * 2.0);
-            self.fill_rounded(shadow, radius + grow, color(0.0, 0.0, 0.0, 0.055));
-        }
-        // Gradient fill: light from above, clear (low alpha) overall.
+    /// Text with a soft drop shadow — the legibility floor that
+    /// lets the glass itself stay translucent over bright frames.
+    fn text_shadowed(&self, s: &str, r: Rect, fmt: &IDWriteTextFormat, c: D2D1_COLOR_F, scale: f32) {
+        let off = (1.0 * scale).max(0.5);
+        self.text(s, Rect::new(r.x, r.y + off, r.w, r.h), fmt, color(0.0, 0.0, 0.0, 0.38));
+        self.text(s, r, fmt, c);
+    }
+
+    fn gradient_brush(
+        &self,
+        r: Rect,
+        stops: &[D2D1_GRADIENT_STOP],
+    ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
         unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: color(1.0, 1.0, 1.0, 0.20) },
-                D2D1_GRADIENT_STOP { position: 0.45, color: color(0.85, 0.92, 1.0, 0.10) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: color(0.10, 0.14, 0.22, 0.22) },
-            ];
-            if let Ok(collection) =
-                windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateGradientStopCollection(&self.d2d, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { X: r.x, Y: r.y },
-                    endPoint: Vector2 { X: r.x, Y: r.bottom() },
-                };
-                if let Ok(brush) = self.d2d.CreateLinearGradientBrush(&props, None, &collection) {
-                    self.d2d.FillRoundedRectangle(&rounded(r, radius), &brush);
-                }
-            }
+            let collection = windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.d2d,
+                stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: r.x, Y: r.y },
+                endPoint: Vector2 { X: r.x, Y: r.bottom() },
+            };
+            self.d2d.CreateLinearGradientBrush(&props, None, &collection).ok()
         }
-        // Dark tint for text legibility over bright video.
-        self.fill_rounded(r, radius, color(0.04, 0.06, 0.10, 0.16));
-        // Border + specular top edge (the liquid-glass rim light).
-        self.stroke_rounded(r.inset(0.5, 0.5), radius, color(1.0, 1.0, 1.0, 0.34), 1.0);
-        let inset = radius * 0.9;
-        self.line(r.x + inset, r.y + 1.0, r.right() - inset, r.y + 1.0, color(1.0, 1.0, 1.0, 0.75), 1.4);
-        self.line(r.x + inset, r.bottom() - 1.0, r.right() - inset, r.bottom() - 1.0, color(1.0, 1.0, 1.0, 0.14), 1.0);
+    }
+
+    fn fill_rounded_gradient(&self, r: Rect, radius: f32, stops: &[D2D1_GRADIENT_STOP]) {
+        if let Some(brush) = self.gradient_brush(r, stops) {
+            unsafe { self.d2d.FillRoundedRectangle(&rounded(r, radius), &brush) };
+        }
+    }
+
+    fn stroke_rounded_gradient(
+        &self,
+        r: Rect,
+        radius: f32,
+        stops: &[D2D1_GRADIENT_STOP],
+        width: f32,
+    ) {
+        if let Some(brush) = self.gradient_brush(r, stops) {
+            unsafe { self.d2d.DrawRoundedRectangle(&rounded(r, radius), &brush, width, None) };
+        }
+    }
+
+    /// modernz glass: #17181C tint near 38% (a touch higher with no
+    /// backdrop blur), specular sheen from the top, bottom
+    /// legibility scrim, refraction rim (dark outer line + bright
+    /// inner line, brightest at the top), layered inner shadow.
+    /// Note: a true outer drop shadow needs padding around the
+    /// panel swap chain, which the layout rect does not provide —
+    /// expanding shadow rects would just darken the whole panel
+    /// (the old near-opaque look), so depth is built inside the rim.
+    fn glass_panel(&self, r: Rect, radius: f32, scale: f32) {
+        let s = ui::sane_scale(scale);
+        // Base tint gradient: lighter at the top where light enters.
+        self.fill_rounded_gradient(
+            r,
+            radius,
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: color(0.145, 0.15, 0.175, 0.46) },
+                D2D1_GRADIENT_STOP { position: 0.5, color: glass_tint(0.40) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: color(0.063, 0.067, 0.078, 0.48) },
+            ],
+        );
+        // Specular sheen: bright wash fading out by mid-height.
+        self.fill_rounded_gradient(
+            r,
+            radius,
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: white(0.17) },
+                D2D1_GRADIENT_STOP { position: 0.38, color: white(0.05) },
+                D2D1_GRADIENT_STOP { position: 0.62, color: white(0.0) },
+            ],
+        );
+        // Bottom scrim: keeps controls/text readable on bright video
+        // without making the whole panel opaque.
+        self.fill_rounded_gradient(
+            r,
+            radius,
+            &[
+                D2D1_GRADIENT_STOP { position: 0.45, color: color(0.0, 0.0, 0.0, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: color(0.0, 0.0, 0.0, 0.20) },
+            ],
+        );
+        // Layered inner shadow along the bottom/side rim.
+        for (inset, alpha) in [(4.5, 0.05), (3.0, 0.07), (1.8, 0.10)] {
+            let i = inset * s;
+            self.stroke_rounded(
+                r.inset(i, i),
+                (radius - i).max(0.0),
+                color(0.0, 0.0, 0.0, alpha),
+                1.6 * s,
+            );
+        }
+        // Refraction rim: dark outer hairline, then a bright inner
+        // line whose alpha falls off toward the bottom.
+        self.stroke_rounded(r.inset(0.5 * s, 0.5 * s), radius, color(0.0, 0.0, 0.0, 0.35), 1.0 * s);
+        self.stroke_rounded_gradient(
+            r.inset(1.3 * s, 1.3 * s),
+            (radius - 1.3 * s).max(0.0),
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: white(0.50) },
+                D2D1_GRADIENT_STOP { position: 0.35, color: white(0.20) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: white(0.07) },
+            ],
+            1.1 * s,
+        );
+        // Specular top edge + faint bottom reflection.
+        let inset = radius * 0.85;
+        self.line(
+            r.x + inset,
+            r.y + 1.2 * s,
+            r.right() - inset,
+            r.y + 1.2 * s,
+            white(0.85),
+            1.3 * s,
+        );
+        self.line(
+            r.x + inset,
+            r.bottom() - 1.2 * s,
+            r.right() - inset,
+            r.bottom() - 1.2 * s,
+            white(0.16),
+            1.0 * s,
+        );
     }
 
     fn button_bg(&self, r: Rect, hit: Hit, snap: &UiSnapshot) {
+        let s = ui::sane_scale(snap.scale);
         let cx = r.x + r.w / 2.0;
         let cy = r.y + r.h / 2.0;
+        let base = r.w.min(r.h) / 2.0 - 1.0 * s;
         if snap.pressed == hit {
-            self.fill_circle(cx, cy, r.w.min(r.h) / 2.0 - 1.0, color(1.0, 1.0, 1.0, 0.30));
+            // Pressed: brighter and a hair smaller (scale 0.97 feel).
+            self.fill_circle(cx, cy, base * 0.97, white(0.30));
+            self.stroke_rounded(
+                Rect::new(cx - base * 0.97, cy - base * 0.97, base * 1.94, base * 1.94),
+                base,
+                white(0.35),
+                1.0 * s,
+            );
         } else if snap.hover == hit {
-            self.fill_circle(cx, cy, r.w.min(r.h) / 2.0 - 1.0, color(1.0, 1.0, 1.0, 0.16));
+            self.fill_circle(cx, cy, base, white(0.15));
+            self.stroke_rounded(
+                Rect::new(cx - base, cy - base, base * 2.0, base * 2.0),
+                base,
+                white(0.28),
+                1.0 * s,
+            );
         }
     }
 
@@ -279,230 +467,280 @@ impl GlassRenderer {
     }
 
     pub fn draw_control_bar(&self, panel: &Panel, bar: Rect, snap: &UiSnapshot) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
         }
+        let s = ui::sane_scale(snap.scale);
         // Panel-local coordinates: bar at origin.
         let local = Rect::new(1.0, 1.0, bar.w - 2.0, bar.h - 2.0);
-        self.glass_panel(local, 30.0);
-        let c = ui::control_layout(Rect::new(0.0, 0.0, bar.w, bar.h));
-        let white = color(1.0, 1.0, 1.0, 0.95);
-        let dim = color(1.0, 1.0, 1.0, 0.65);
+        self.glass_panel(local, (34.0 * s).min(local.h / 2.0), s);
+        let c = ui::control_layout(Rect::new(0.0, 0.0, bar.w, bar.h), s);
+        let fg = white(0.96);
+        // modernz seekbarfg #F7E1E2 for the filled track.
+        let accent = color(0xF7 as f32 / 255.0, 0xE1 as f32 / 255.0, 0xE2 as f32 / 255.0, 0.96);
 
         // Play / pause
         self.button_bg(c.play, Hit::Play, snap);
         let (cx, cy) = (c.play.x + c.play.w / 2.0, c.play.y + c.play.h / 2.0);
-        self.stroke_rounded(c.play.inset(3.0, 3.0), 19.0, color(1.0, 1.0, 1.0, 0.35), 1.0);
+        self.stroke_rounded(c.play.inset(3.0 * s, 3.0 * s), 19.0 * s, white(0.35), 1.0 * s);
         if snap.paused || !snap.has_file {
             // Triangle
-            self.line(cx - 5.0, cy - 9.0, cx - 5.0, cy + 9.0, white, 3.0);
-            self.line(cx - 5.0, cy - 9.0, cx + 10.0, cy, white, 3.0);
-            self.line(cx - 5.0, cy + 9.0, cx + 10.0, cy, white, 3.0);
+            self.line(cx - 5.0 * s, cy - 9.0 * s, cx - 5.0 * s, cy + 9.0 * s, fg, 3.0 * s);
+            self.line(cx - 5.0 * s, cy - 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
+            self.line(cx - 5.0 * s, cy + 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
         } else {
-            self.fill_rounded(Rect::new(cx - 8.0, cy - 9.0, 5.5, 18.0), 2.0, white);
-            self.fill_rounded(Rect::new(cx + 2.5, cy - 9.0, 5.5, 18.0), 2.0, white);
+            self.fill_rounded(Rect::new(cx - 8.0 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
+            self.fill_rounded(Rect::new(cx + 2.5 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
         }
         // Prev / next
         for (rect, hit, dir) in [(c.prev, Hit::Prev, -1.0f32), (c.next, Hit::Next, 1.0f32)] {
             self.button_bg(rect, hit, snap);
             let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-            self.line(cx - dir * 6.0, cy - 7.0, cx - dir * 6.0, cy + 7.0, white, 2.6);
-            self.line(cx + dir * 7.0, cy - 7.0, cx - dir * 4.0, cy, white, 2.6);
-            self.line(cx + dir * 7.0, cy + 7.0, cx - dir * 4.0, cy, white, 2.6);
-            self.line(cx + dir * 8.0, cy - 7.0, cx + dir * 8.0, cy + 7.0, white, 2.6);
+            self.line(cx - dir * 6.0 * s, cy - 7.0 * s, cx - dir * 6.0 * s, cy + 7.0 * s, fg, 2.6 * s);
+            self.line(cx + dir * 7.0 * s, cy - 7.0 * s, cx - dir * 4.0 * s, cy, fg, 2.6 * s);
+            self.line(cx + dir * 7.0 * s, cy + 7.0 * s, cx - dir * 4.0 * s, cy, fg, 2.6 * s);
+            self.line(cx + dir * 8.0 * s, cy - 7.0 * s, cx + dir * 8.0 * s, cy + 7.0 * s, fg, 2.6 * s);
         }
-        // Time labels
-        let time_rect = Rect::new(c.next.right() + 6.0, 0.0, 112.0, bar.h);
-        self.text(
+        // Time labels (muted secondary text)
+        let time_rect = Rect::new(c.next.right() + 6.0 * s, 0.0, 112.0 * s, bar.h);
+        self.text_shadowed(
             &format!("{} / {}", format_time(snap.pos), format_time(snap.dur)),
             time_rect,
-            &self.text_small,
-            dim,
+            &fmt.small_ellipsis,
+            muted(0.95),
+            s,
         );
         // Progress track
         let frac = if snap.dur > 0.0 { (snap.pos / snap.dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        let track = Rect::new(c.progress.x, bar.h / 2.0 - 2.5, c.progress.w, 5.0);
-        self.fill_rounded(track, 2.5, color(1.0, 1.0, 1.0, 0.22));
+        let track = Rect::new(c.progress.x, bar.h / 2.0 - 2.5 * s, c.progress.w, 5.0 * s);
+        self.fill_rounded(track, 2.5 * s, white(0.25));
         if frac > 0.0 {
-            self.fill_rounded(Rect::new(track.x, track.y, track.w * frac, 5.0), 2.5, color(0.55, 0.85, 1.0, 0.95));
+            self.fill_rounded(
+                Rect::new(track.x, track.y, (track.w * frac).max(5.0 * s), 5.0 * s),
+                2.5 * s,
+                accent,
+            );
         }
         let knob_x = track.x + track.w * frac;
-        self.fill_circle(knob_x, bar.h / 2.0, 7.0, color(1.0, 1.0, 1.0, 0.35));
-        self.fill_circle(knob_x, bar.h / 2.0, 4.5, white);
+        self.fill_circle(knob_x, bar.h / 2.0, 7.0 * s, white(0.30));
+        self.fill_circle(knob_x, bar.h / 2.0, 4.5 * s, fg);
         // Volume
-        let (vx, vy) = (c.volume.x + 10.0, bar.h / 2.0);
-        self.line(vx - 4.0, vy - 3.0, vx, vy - 3.0, white, 2.4);
-        self.line(vx, vy - 3.0, vx + 5.0, vy - 7.0, white, 2.4);
-        self.line(vx, vy + 3.0, vx + 5.0, vy + 7.0, white, 2.4);
-        self.line(vx - 4.0, vy + 3.0, vx, vy + 3.0, white, 2.4);
+        let (vx, vy) = (c.volume.x + 10.0 * s, bar.h / 2.0);
+        self.line(vx - 4.0 * s, vy - 3.0 * s, vx, vy - 3.0 * s, fg, 2.4 * s);
+        self.line(vx, vy - 3.0 * s, vx + 5.0 * s, vy - 7.0 * s, fg, 2.4 * s);
+        self.line(vx, vy + 3.0 * s, vx + 5.0 * s, vy + 7.0 * s, fg, 2.4 * s);
+        self.line(vx - 4.0 * s, vy + 3.0 * s, vx, vy + 3.0 * s, fg, 2.4 * s);
         if snap.muted {
-            self.line(vx + 8.0, vy - 5.0, vx + 16.0, vy + 5.0, color(1.0, 0.45, 0.45, 0.95), 2.2);
-            self.line(vx + 16.0, vy - 5.0, vx + 8.0, vy + 5.0, color(1.0, 0.45, 0.45, 0.95), 2.2);
+            let red = color(1.0, 0.45, 0.45, 0.95);
+            self.line(vx + 8.0 * s, vy - 5.0 * s, vx + 16.0 * s, vy + 5.0 * s, red, 2.2 * s);
+            self.line(vx + 16.0 * s, vy - 5.0 * s, vx + 8.0 * s, vy + 5.0 * s, red, 2.2 * s);
         }
-        let vtrack = Rect::new(c.volume.x + 30.0, bar.h / 2.0 - 2.0, c.volume.w - 34.0, 4.0);
-        self.fill_rounded(vtrack, 2.0, color(1.0, 1.0, 1.0, 0.22));
+        let vtrack = Rect::new(c.volume.x + 30.0 * s, bar.h / 2.0 - 2.0 * s, c.volume.w - 34.0 * s, 4.0 * s);
+        self.fill_rounded(vtrack, 2.0 * s, white(0.25));
         let vfrac = (snap.volume / 130.0).clamp(0.0, 1.0) as f32;
-        self.fill_rounded(Rect::new(vtrack.x, vtrack.y, vtrack.w * vfrac, 4.0), 2.0, color(0.55, 0.85, 1.0, 0.9));
-        self.fill_circle(vtrack.x + vtrack.w * vfrac, bar.h / 2.0, 4.0, white);
+        self.fill_rounded(
+            Rect::new(vtrack.x, vtrack.y, vtrack.w * vfrac, 4.0 * s),
+            2.0 * s,
+            accent,
+        );
+        self.fill_circle(vtrack.x + vtrack.w * vfrac, bar.h / 2.0, 4.0 * s, fg);
         // Speed pill
         self.button_bg(c.speed, Hit::Speed, snap);
-        self.stroke_rounded(c.speed, 16.0, color(1.0, 1.0, 1.0, 0.30), 1.0);
-        self.text(&format!("{:.2}x", snap.speed), c.speed, &self.text_center, white);
+        self.stroke_rounded(c.speed, 16.0 * s, white(0.32), 1.0 * s);
+        self.text_shadowed(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg, s);
         // Sidebar toggle (list icon), settings (gear), fullscreen (corners)
         self.button_bg(c.sidebar_toggle, Hit::SidebarToggle, snap);
-        let (cx, cy) = (c.sidebar_toggle.x + 18.0, bar.h / 2.0);
+        let (cx, cy) = (c.sidebar_toggle.x + 18.0 * s, bar.h / 2.0);
         for i in -1..=1 {
-            let y = cy + i as f32 * 6.0;
-            self.fill_circle(cx - 8.0, y, 1.8, white);
-            self.line(cx - 3.0, y, cx + 9.0, y, white, 2.2);
+            let y = cy + i as f32 * 6.0 * s;
+            self.fill_circle(cx - 8.0 * s, y, 1.8 * s, fg);
+            self.line(cx - 3.0 * s, y, cx + 9.0 * s, y, fg, 2.2 * s);
         }
         self.button_bg(c.settings_btn, Hit::SettingsButton, snap);
-        let (cx, cy) = (c.settings_btn.x + 18.0, bar.h / 2.0);
-        self.fill_circle(cx, cy, 4.0, white);
+        let (cx, cy) = (c.settings_btn.x + 18.0 * s, bar.h / 2.0);
+        self.fill_circle(cx, cy, 4.0 * s, fg);
         for i in 0..8 {
             let a = i as f32 * std::f32::consts::FRAC_PI_4;
             self.line(
-                cx + a.cos() * 6.5,
-                cy + a.sin() * 6.5,
-                cx + a.cos() * 9.5,
-                cy + a.sin() * 9.5,
-                white,
-                2.4,
+                cx + a.cos() * 6.5 * s,
+                cy + a.sin() * 6.5 * s,
+                cx + a.cos() * 9.5 * s,
+                cy + a.sin() * 9.5 * s,
+                fg,
+                2.4 * s,
             );
         }
         self.button_bg(c.fullscreen, Hit::Fullscreen, snap);
-        let (cx, cy) = (c.fullscreen.x + 18.0, bar.h / 2.0);
+        let (cx, cy) = (c.fullscreen.x + 18.0 * s, bar.h / 2.0);
         for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            self.line(cx + sx * 9.0, cy + sy * 4.0, cx + sx * 9.0, cy + sy * 9.0, white, 2.4);
-            self.line(cx + sx * 4.0, cy + sy * 9.0, cx + sx * 9.0, cy + sy * 9.0, white, 2.4);
+            self.line(cx + sx * 9.0 * s, cy + sy * 4.0 * s, cx + sx * 9.0 * s, cy + sy * 9.0 * s, fg, 2.4 * s);
+            self.line(cx + sx * 4.0 * s, cy + sy * 9.0 * s, cx + sx * 9.0 * s, cy + sy * 9.0 * s, fg, 2.4 * s);
         }
         self.end(panel);
     }
 
     pub fn draw_sidebar(&self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
         }
+        let s = ui::sane_scale(snap.scale);
+        let header_h = ui::sidebar_header_h(s);
+        let item_h = ui::sidebar_item_h(s);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
-        self.glass_panel(local, 24.0);
-        let white = color(1.0, 1.0, 1.0, 0.95);
-        let dim = color(1.0, 1.0, 1.0, 0.60);
-        self.text("当前文件夹", Rect::new(18.0, 8.0, sidebar.w - 120.0, 28.0), &self.text_title, white);
+        self.glass_panel(local, 30.0 * s, s);
+        let fg = white(0.96);
+        self.text_shadowed(
+            "当前文件夹",
+            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 120.0 * s, 28.0 * s),
+            &fmt.title,
+            fg,
+            s,
+        );
         self.text(
             &format!("{} 个视频 · {}", snap.playlist.len(), snap.sort_label),
-            Rect::new(18.0, 34.0, sidebar.w - 120.0, 22.0),
-            &self.text_small,
-            dim,
+            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 120.0 * s, 22.0 * s),
+            &fmt.small_ellipsis,
+            muted(0.95),
         );
-        // Sort + close buttons (top right)
-        let sort_btn = Rect::new(sidebar.w - 92.0, 14.0, 36.0, 36.0);
-        let close_btn = Rect::new(sidebar.w - 50.0, 14.0, 36.0, 36.0);
+        // Sort + close buttons (top right), positions shared with hit test
+        let (sort_btn, close_btn) =
+            ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
         self.button_bg(sort_btn, Hit::SidebarSort, snap);
-        self.stroke_rounded(sort_btn, 18.0, color(1.0, 1.0, 1.0, 0.30), 1.0);
-        let (cx, cy) = (sort_btn.x + 18.0, sort_btn.y + 18.0);
-        self.line(cx - 7.0, cy - 5.0, cx + 7.0, cy - 5.0, white, 2.2);
-        self.line(cx - 4.0, cy, cx + 4.0, cy, white, 2.2);
-        self.line(cx - 1.5, cy + 5.0, cx + 1.5, cy + 5.0, white, 2.2);
+        self.stroke_rounded(sort_btn, 18.0 * s, white(0.32), 1.0 * s);
+        let (cx, cy) = (sort_btn.x + 18.0 * s, sort_btn.y + 18.0 * s);
+        self.line(cx - 7.0 * s, cy - 5.0 * s, cx + 7.0 * s, cy - 5.0 * s, fg, 2.2 * s);
+        self.line(cx - 4.0 * s, cy, cx + 4.0 * s, cy, fg, 2.2 * s);
+        self.line(cx - 1.5 * s, cy + 5.0 * s, cx + 1.5 * s, cy + 5.0 * s, fg, 2.2 * s);
         self.button_bg(close_btn, Hit::SidebarClose, snap);
-        self.stroke_rounded(close_btn, 18.0, color(1.0, 1.0, 1.0, 0.30), 1.0);
-        let (cx, cy) = (close_btn.x + 18.0, close_btn.y + 18.0);
-        self.line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, white, 2.2);
-        self.line(cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0, white, 2.2);
+        self.stroke_rounded(close_btn, 18.0 * s, white(0.32), 1.0 * s);
+        let (cx, cy) = (close_btn.x + 18.0 * s, close_btn.y + 18.0 * s);
+        self.line(cx - 5.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
+        self.line(cx + 5.0 * s, cy - 5.0 * s, cx - 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
 
         // Items (clipped to list area)
         unsafe {
             self.d2d.PushAxisAlignedClip(
-                &d2d_rect(Rect::new(6.0, ui::SIDEBAR_HEADER_H, sidebar.w - 12.0, sidebar.h - ui::SIDEBAR_HEADER_H - 8.0)),
+                &d2d_rect(Rect::new(
+                    6.0 * s,
+                    header_h,
+                    sidebar.w - 12.0 * s,
+                    sidebar.h - header_h - 8.0 * s,
+                )),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
         }
         for (i, item) in snap.playlist.iter().enumerate() {
-            let y = ui::SIDEBAR_HEADER_H + i as f32 * ui::SIDEBAR_ITEM_H - snap.scroll_px;
-            if y + ui::SIDEBAR_ITEM_H < ui::SIDEBAR_HEADER_H || y > sidebar.h {
+            let y = header_h + i as f32 * item_h - snap.scroll_px;
+            if y + item_h < header_h || y > sidebar.h {
                 continue;
             }
-            let row = Rect::new(10.0, y + 3.0, sidebar.w - 20.0, ui::SIDEBAR_ITEM_H - 6.0);
+            let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 20.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
             if is_current {
-                self.fill_rounded(row, 14.0, color(1.0, 1.0, 1.0, 0.18));
-                self.stroke_rounded(row, 14.0, color(1.0, 1.0, 1.0, 0.40), 1.0);
+                self.fill_rounded(row, 14.0 * s, white(0.18));
+                self.stroke_rounded(row, 14.0 * s, white(0.42), 1.0 * s);
             } else if snap.hover == Hit::SidebarItem(i) {
-                self.fill_rounded(row, 14.0, color(1.0, 1.0, 1.0, 0.09));
+                self.fill_rounded(row, 14.0 * s, white(0.09));
             }
             // Thumbnail placeholder: gradient-ish glass tile + play glyph.
-            let thumb = Rect::new(row.x + 8.0, row.y + 7.0, 64.0, row.h - 14.0);
-            self.fill_rounded(thumb, 9.0, color(0.35, 0.55, 0.85, 0.35));
+            let thumb = Rect::new(row.x + 8.0 * s, row.y + 7.0 * s, 64.0 * s, row.h - 14.0 * s);
+            self.fill_rounded(thumb, 9.0 * s, color(0.35, 0.55, 0.85, 0.35));
             self.fill_rounded(
                 Rect::new(thumb.x, thumb.y, thumb.w, thumb.h * 0.45),
-                9.0,
-                color(1.0, 1.0, 1.0, 0.14),
+                9.0 * s,
+                white(0.14),
             );
-            self.stroke_rounded(thumb, 9.0, color(1.0, 1.0, 1.0, 0.35), 1.0);
+            self.stroke_rounded(thumb, 9.0 * s, white(0.35), 1.0 * s);
             let (tcx, tcy) = (thumb.x + thumb.w / 2.0, thumb.y + thumb.h / 2.0);
             if is_current && !snap.paused {
-                self.fill_rounded(Rect::new(tcx - 6.0, tcy - 7.0, 4.0, 14.0), 1.5, white);
-                self.fill_rounded(Rect::new(tcx + 2.0, tcy - 7.0, 4.0, 14.0), 1.5, white);
+                self.fill_rounded(Rect::new(tcx - 6.0 * s, tcy - 7.0 * s, 4.0 * s, 14.0 * s), 1.5 * s, fg);
+                self.fill_rounded(Rect::new(tcx + 2.0 * s, tcy - 7.0 * s, 4.0 * s, 14.0 * s), 1.5 * s, fg);
             } else {
-                self.line(tcx - 4.0, tcy - 7.0, tcx - 4.0, tcy + 7.0, white, 2.6);
-                self.line(tcx - 4.0, tcy - 7.0, tcx + 8.0, tcy, white, 2.6);
-                self.line(tcx - 4.0, tcy + 7.0, tcx + 8.0, tcy, white, 2.6);
+                self.line(tcx - 4.0 * s, tcy - 7.0 * s, tcx - 4.0 * s, tcy + 7.0 * s, fg, 2.6 * s);
+                self.line(tcx - 4.0 * s, tcy - 7.0 * s, tcx + 8.0 * s, tcy, fg, 2.6 * s);
+                self.line(tcx - 4.0 * s, tcy + 7.0 * s, tcx + 8.0 * s, tcy, fg, 2.6 * s);
             }
-            self.text(
+            // Name on its own single line (ellipsis-truncated, never
+            // wraps), size on the line below — no overlap.
+            let text_x = thumb.right() + 12.0 * s;
+            let text_w = (row.right() - text_x - 10.0 * s).max(0.0);
+            self.text_shadowed(
                 &item.name,
-                Rect::new(thumb.right() + 12.0, row.y + 4.0, row.right() - thumb.right() - 20.0, 26.0),
-                &self.text_normal,
-                if is_current { white } else { color(1.0, 1.0, 1.0, 0.85) },
+                Rect::new(text_x, row.y + 5.0 * s, text_w, 24.0 * s),
+                &fmt.normal_ellipsis,
+                if is_current { fg } else { white(0.88) },
+                s,
             );
             self.text(
                 &ui::format_size(item.size),
-                Rect::new(thumb.right() + 12.0, row.y + 28.0, 120.0, 20.0),
-                &self.text_small,
-                dim,
+                Rect::new(text_x, row.y + 30.0 * s, text_w, 20.0 * s),
+                &fmt.small_ellipsis,
+                muted(0.92),
             );
         }
         unsafe { self.d2d.PopAxisAlignedClip() };
         if snap.playlist.is_empty() {
             self.text(
                 "打开一个视频后，这里显示同文件夹的视频",
-                Rect::new(18.0, ui::SIDEBAR_HEADER_H + 12.0, sidebar.w - 36.0, 44.0),
-                &self.text_small,
-                dim,
+                Rect::new(18.0 * s, header_h + 12.0 * s, sidebar.w - 36.0 * s, 44.0 * s),
+                &fmt.small,
+                muted(0.95),
             );
         }
         self.end(panel);
     }
 
     pub fn draw_capsule(&self, panel: &Panel, capsule: Rect, snap: &UiSnapshot) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
         }
+        let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, capsule.w - 2.0, capsule.h - 2.0);
-        self.glass_panel(local, 20.0);
-        self.fill_circle(22.0, capsule.h / 2.0, 11.0, color(1.0, 1.0, 1.0, 0.16));
-        self.stroke_rounded(Rect::new(11.0, capsule.h / 2.0 - 11.0, 22.0, 22.0), 11.0, color(1.0, 1.0, 1.0, 0.35), 1.0);
-        let (cx, cy) = (22.0, capsule.h / 2.0);
-        self.line(cx - 3.0, cy - 5.0, cx - 3.0, cy + 5.0, color(1.0, 1.0, 1.0, 0.95), 2.2);
-        self.line(cx - 3.0, cy - 5.0, cx + 5.0, cy, color(1.0, 1.0, 1.0, 0.95), 2.2);
-        self.line(cx - 3.0, cy + 5.0, cx + 5.0, cy, color(1.0, 1.0, 1.0, 0.95), 2.2);
-        let label = if snap.has_file { snap.filename.clone() } else { "拖入视频开始播放".to_string() };
-        self.text(
-            &label,
-            Rect::new(42.0, 0.0, capsule.w - 54.0, capsule.h),
-            &self.text_normal,
-            color(1.0, 1.0, 1.0, 0.92),
+        self.glass_panel(local, local.h / 2.0, s);
+        let fg = white(0.96);
+        self.fill_circle(22.0 * s, capsule.h / 2.0, 11.0 * s, white(0.16));
+        self.stroke_rounded(
+            Rect::new(11.0 * s, capsule.h / 2.0 - 11.0 * s, 22.0 * s, 22.0 * s),
+            11.0 * s,
+            white(0.38),
+            1.0 * s,
+        );
+        let (cx, cy) = (22.0 * s, capsule.h / 2.0);
+        self.line(cx - 3.0 * s, cy - 5.0 * s, cx - 3.0 * s, cy + 5.0 * s, fg, 2.2 * s);
+        self.line(cx - 3.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy, fg, 2.2 * s);
+        self.line(cx - 3.0 * s, cy + 5.0 * s, cx + 5.0 * s, cy, fg, 2.2 * s);
+        let label = if snap.has_file { snap.filename.as_str() } else { "拖入视频开始播放" };
+        self.text_shadowed(
+            label,
+            Rect::new(42.0 * s, 0.0, (capsule.w - 56.0 * s).max(0.0), capsule.h),
+            &fmt.title_ellipsis,
+            fg,
+            s,
         );
         self.end(panel);
     }
 
     pub fn draw_settings(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
         }
+        let s = ui::sane_scale(snap.scale);
+        let header_h = ui::settings_header_h(s);
+        let row_h = ui::settings_row_h(s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(local, 24.0);
-        let white = color(1.0, 1.0, 1.0, 0.95);
-        let dim = color(1.0, 1.0, 1.0, 0.62);
-        self.text("设置", Rect::new(20.0, 6.0, 120.0, 36.0), &self.text_title, white);
+        self.glass_panel(local, 28.0 * s, s);
+        let fg = white(0.96);
+        self.text_shadowed(
+            "设置",
+            Rect::new(20.0 * s, 6.0 * s, 120.0 * s, 36.0 * s),
+            &fmt.title,
+            fg,
+            s,
+        );
         let rows: [(&str, String, &str); ui::SETTINGS_ROWS] = [
             ("长按右键倍速", format!("{:.2}x", snap.hold_speed), "点击切换"),
             ("单击快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换"),
@@ -510,25 +748,114 @@ impl GlassRenderer {
             ("侧边栏排序", snap.sort_label.to_string(), "点击切换"),
         ];
         for (i, (label, value, hint)) in rows.iter().enumerate() {
-            let y = ui::SETTINGS_HEADER_H + i as f32 * ui::SETTINGS_ROW_H;
-            let row = Rect::new(12.0, y + 4.0, rect.w - 24.0, ui::SETTINGS_ROW_H - 8.0);
+            let y = header_h + i as f32 * row_h;
+            let row = Rect::new(12.0 * s, y + 4.0 * s, rect.w - 24.0 * s, row_h - 8.0 * s);
             if snap.hover == Hit::SettingsRow(i) {
-                self.fill_rounded(row, 14.0, color(1.0, 1.0, 1.0, 0.10));
+                self.fill_rounded(row, 14.0 * s, white(0.10));
             }
-            self.text(label, Rect::new(24.0, y + 2.0, 170.0, 26.0), &self.text_normal, white);
-            self.text(hint, Rect::new(24.0, y + 26.0, 170.0, 20.0), &self.text_small, dim);
+            self.text_shadowed(
+                label,
+                Rect::new(24.0 * s, y + 2.0 * s, 170.0 * s, 26.0 * s),
+                &fmt.normal_ellipsis,
+                fg,
+                s,
+            );
+            self.text(
+                hint,
+                Rect::new(24.0 * s, y + 27.0 * s, 170.0 * s, 20.0 * s),
+                &fmt.small_ellipsis,
+                muted(0.92),
+            );
             // Value pill on the right
-            let pill = Rect::new(rect.w - 116.0, y + 10.0, 92.0, 32.0);
-            self.fill_rounded(pill, 16.0, color(1.0, 1.0, 1.0, 0.14));
-            self.stroke_rounded(pill, 16.0, color(1.0, 1.0, 1.0, 0.32), 1.0);
-            self.text(value, pill, &self.text_center, white);
+            let pill = Rect::new(rect.w - 116.0 * s, y + 10.0 * s, 92.0 * s, 32.0 * s);
+            self.fill_rounded(pill, 16.0 * s, white(0.14));
+            self.stroke_rounded(pill, 16.0 * s, white(0.34), 1.0 * s);
+            self.text(value, pill, &fmt.center, fg);
         }
         self.text(
             "改动即时保存到 data/config/settings.json",
-            Rect::new(20.0, rect.h - 34.0, rect.w - 40.0, 22.0),
-            &self.text_small,
-            dim,
+            Rect::new(20.0 * s, rect.h - 34.0 * s, rect.w - 40.0 * s, 22.0 * s),
+            &fmt.small_ellipsis,
+            muted(0.92),
         );
+        self.end(panel);
+    }
+
+    /// Window controls: three glass circles in a pill, same material
+    /// as the capsule. Hover tints follow modernz (min green, max
+    /// yellow, close red); pressed is brighter and slightly smaller.
+    pub fn draw_window_controls(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
+        self.glass_panel(local, local.h / 2.0, s);
+        let w = ui::window_control_layout(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+        let fg = white(0.96);
+        // (button rect, hit, hover tint)
+        let buttons = [
+            (w.min, Hit::WinMin, color(0x43 as f32 / 255.0, 0xCB as f32 / 255.0, 0x44 as f32 / 255.0, 1.0)),
+            (w.max, Hit::WinMax, color(0xF8 as f32 / 255.0, 0xBC as f32 / 255.0, 0x3A as f32 / 255.0, 1.0)),
+            (w.close, Hit::WinClose, color(0xF4 as f32 / 255.0, 0x5C as f32 / 255.0, 0x5B as f32 / 255.0, 1.0)),
+        ];
+        for (btn, hit, tint) in buttons {
+            let (cx, cy) = (btn.x + btn.w / 2.0, btn.y + btn.h / 2.0);
+            let base = btn.w / 2.0 - 1.0 * s;
+            let pressed = snap.pressed == hit;
+            let hovered = snap.hover == hit;
+            let radius = if pressed { base * 0.94 } else { base };
+            if pressed || hovered {
+                let alpha = if hit == Hit::WinClose {
+                    if pressed { 0.95 } else { 0.85 }
+                } else if pressed {
+                    0.55
+                } else {
+                    0.38
+                };
+                self.fill_circle(cx, cy, radius, color(tint.r, tint.g, tint.b, alpha));
+            } else {
+                self.fill_circle(cx, cy, radius, white(0.08));
+            }
+            self.stroke_rounded(
+                Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+                radius,
+                white(if hovered || pressed { 0.45 } else { 0.30 }),
+                1.0 * s,
+            );
+            // Glyphs
+            let g = 5.5 * s;
+            let lw = 1.7 * s;
+            match hit {
+                Hit::WinMin => {
+                    self.line(cx - g, cy, cx + g, cy, fg, lw);
+                }
+                Hit::WinMax if snap.maximized => {
+                    // Restore: two overlapping squares.
+                    let o = 2.2 * s;
+                    self.stroke_rounded(
+                        Rect::new(cx - g + o, cy - g, g * 2.0 - o, g * 2.0 - o),
+                        1.5 * s,
+                        fg,
+                        lw,
+                    );
+                    self.stroke_rounded(
+                        Rect::new(cx - g, cy - g + o, g * 2.0 - o, g * 2.0 - o),
+                        1.5 * s,
+                        fg,
+                        lw,
+                    );
+                }
+                Hit::WinMax => {
+                    self.stroke_rounded(Rect::new(cx - g, cy - g, g * 2.0, g * 2.0), 1.5 * s, fg, lw);
+                }
+                Hit::WinClose => {
+                    self.line(cx - g, cy - g, cx + g, cy + g, fg, lw);
+                    self.line(cx + g, cy - g, cx - g, cy + g, fg, lw);
+                }
+                _ => {}
+            }
+        }
         self.end(panel);
     }
 }

@@ -10,7 +10,11 @@
 //! - Hold right button: hold-speed while held, restore 1.0 on release
 //! - Left/right arrows: seek, up/down + mouse wheel: volume, M: mute
 //! - F / double click: fullscreen, Esc: leave fullscreen
-//! - Title bar shows file + position; mpv OSD shows volume/speed/seek
+//! - Borderless window (WS_OVERLAPPEDWINDOW + WM_NCCALCSIZE): glass
+//!   window buttons top-right, drag video area to move the window,
+//!   double-click the top strip to maximize/restore, edges resize
+//! - Title shows file + position; feedback is the glass UI only
+//!   (mpv OSD disabled: osd-level=0, osd-bar=no; subtitles unaffected)
 
 use crate::gesture::{self, Button, Gesture, Press};
 use crate::glass::{self, AnimProp, GlassRenderer, Panel, UiSnapshot};
@@ -43,15 +47,21 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, UpdateWindow, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, UpdateWindow,
+    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_F, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
@@ -92,6 +102,9 @@ struct PressState {
     y: i32,
     /// Right-button hold-speed already engaged for this press.
     hold_engaged: bool,
+    /// Press started on the top title strip: drag moves the window,
+    /// a plain click does nothing (no seek-back).
+    suppress_click: bool,
 }
 
 struct App {
@@ -110,6 +123,9 @@ struct App {
     panel_sidebar: Option<Panel>,
     panel_capsule: Option<Panel>,
     panel_settings: Option<Panel>,
+    panel_window: Option<Panel>,
+    /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
+    scale: f32,
     layout: Layout,
     playlist: Vec<PlaylistItem>,
     current_index: Option<usize>,
@@ -134,6 +150,10 @@ struct App {
     fullscreen: bool,
     saved_rect: RECT,
     saved_style: i32,
+    saved_maximized: bool,
+    /// First click on the top strip, waiting for a possible second
+    /// click (maximize/restore) within the double-click window.
+    pending_top_click: Option<(Instant, i32, i32)>,
 }
 
 struct MpvPlayer {
@@ -200,9 +220,21 @@ impl App {
         let adapter = unsafe { dxgi_device.GetAdapter()? };
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
 
+        // Per-monitor DPI: layout/mouse are physical pixels; the
+        // sidebar width setting is logical and ui::compute_layout
+        // scales it internally, so pass it unscaled.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(0.5, 4.0) };
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut client) };
+        let (init_w, init_h) = (
+            (client.right - client.left).max(2) as u32,
+            (client.bottom - client.top).max(2) as u32,
+        );
+
         let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: 1280,
-            Height: 720,
+            Width: init_w,
+            Height: init_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -227,7 +259,8 @@ impl App {
             dcomp_target.SetRoot(&root_visual)?;
             dcomp_device.Commit()?;
         }
-        let layout = ui::compute_layout(1280.0, 720.0, settings.sidebar_width_px as f32);
+        let layout = ui::compute_layout(
+            init_w as f32, init_h as f32, settings.sidebar_width_px as f32, scale);
         let log_path = paths.logs.join("app.log");
         let glass = match GlassRenderer::new(&dxgi_device, log_path.clone()) {
             Ok(g) => Some(g),
@@ -252,12 +285,15 @@ impl App {
         let panel_sidebar = make_panel("sidebar", layout.sidebar);
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_settings = make_panel("settings", layout.settings);
+        // Created last: create_panel inserts above all siblings
+        // (insertAbove=false), so window buttons stay topmost.
+        let panel_window = make_panel("window", layout.window_bar);
         if let Some(panel) = &panel_settings {
             panel.set_opacity(0.0);
         }
         if !settings.sidebar_visible {
             if let Some(panel) = &panel_sidebar {
-                panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN, layout.sidebar.y);
+                panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale, layout.sidebar.y);
                 panel.set_opacity(0.0);
             }
         }
@@ -279,6 +315,8 @@ impl App {
             panel_sidebar,
             panel_capsule,
             panel_settings,
+            panel_window,
+            scale,
             layout,
             playlist: Vec::new(),
             current_index: None,
@@ -294,14 +332,16 @@ impl App {
             logged_no_glass: std::cell::Cell::new(false),
             control_anim: None,
             mpv: None,
-            width: 1280,
-            height: 720,
+            width: init_w,
+            height: init_h,
             current_file: None,
             press: None,
             pending_left_click: None,
             fullscreen: false,
             saved_rect: RECT::default(),
             saved_style: 0,
+            saved_maximized: false,
+            pending_top_click: None,
         })
     }
 
@@ -376,7 +416,12 @@ impl App {
         // end-of-file and load failures instead of quitting.
         set_option(&api, handle, "keep-open", "yes");
         set_option(&api, handle, "idle", "yes");
-        set_option(&api, handle, "osd-level", "1");
+        // No mpv OSD at all: osd-level=0 keeps subtitles only, and
+        // osd-bar=no kills the seek/volume bar (the white strip seen
+        // on seek/volume). All feedback is the glass UI; errors go
+        // to the window title. Both are valid mpv 0.42 options.
+        set_option(&api, handle, "osd-level", "0");
+        set_option(&api, handle, "osd-bar", "no");
         if self.settings.amf_frc_enabled {
             set_option(
                 &api,
@@ -428,7 +473,7 @@ impl App {
         }
 
         self.mpv = Some(MpvPlayer { loaded, handle, render });
-        self.set_volume(self.settings.volume, false);
+        self.set_volume(self.settings.volume);
         if self.settings.muted {
             self.set_property_flag("mute", true);
         }
@@ -446,11 +491,6 @@ impl App {
                 unsafe { (mpv.loaded.api.command_string)(mpv.handle, c.as_ptr()) };
             }
         }
-    }
-
-    fn osd(&self, text: &str) {
-        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-        self.command(&format!("show-text \"{escaped}\" 1500"));
     }
 
     fn set_property_double(&self, name: &str, value: f64) {
@@ -537,13 +577,12 @@ impl App {
         self.current_index = self.playlist.iter().position(|i| i.path == file);
         if let Some(idx) = self.current_index {
             self.sidebar_scroll = ui::scroll_to_visible(
-                self.layout.sidebar, self.sidebar_scroll, idx, self.playlist.len());
+                self.layout.sidebar, self.sidebar_scroll, idx, self.playlist.len(), self.scale);
         }
         self.current_file = Some(file);
         self.show_ui();
         self.redraw_ui();
         self.set_title(&format!("{name} - GlassView Player"));
-        self.osd(&name);
     }
 
     fn set_title(&self, title: &str) {
@@ -578,48 +617,40 @@ impl App {
     fn toggle_pause(&self) {
         let paused = self.get_property_flag("pause");
         self.set_property_flag("pause", !paused);
-        self.osd(if paused { "播放" } else { "暂停" });
         self.update_title();
+        self.redraw_ui();
     }
 
     fn seek_relative(&self, seconds: f64) {
         self.command(&format!("seek {seconds} relative exact"));
-        let pos = self.get_property_double("time-pos").unwrap_or(0.0);
-        let dur = self.get_property_double("duration").unwrap_or(0.0);
-        self.osd(&format!(
-            "{} / {}",
-            gesture::format_time(pos + seconds),
-            gesture::format_time(dur)
-        ));
+        self.redraw_control();
     }
 
-    fn set_volume(&mut self, volume: f64, show_osd: bool) {
+    fn set_volume(&mut self, volume: f64) {
         let volume = gesture::clamp_volume(volume);
         self.settings.volume = volume;
         self.set_property_double("volume", volume);
-        if show_osd {
-            self.osd(&format!("音量 {}", volume.round() as i64));
-        }
     }
 
     fn adjust_volume(&mut self, delta: f64) {
         let current = self
             .get_property_double("volume")
             .unwrap_or(self.settings.volume);
-        self.set_volume(current + delta, true);
+        self.set_volume(current + delta);
+        self.redraw_control();
     }
 
     fn toggle_mute(&mut self) {
         let muted = !self.get_property_flag("mute");
         self.settings.muted = muted;
         self.set_property_flag("mute", muted);
-        self.osd(if muted { "静音" } else { "取消静音" });
+        self.redraw_control();
     }
 
     fn set_speed(&mut self, speed: f64) {
         self.speed = speed;
         self.set_property_double("speed", speed);
-        self.osd(&format!("{speed:.2}x"));
+        self.redraw_control();
     }
 
     /// Drain mpv events (called on the UI thread via WM_MPV_EVENT).
@@ -652,12 +683,11 @@ impl App {
                             None => format!("error {end_error}"),
                         };
                         self.set_title(&format!("打开失败：{msg} - GlassView Player"));
-                        self.osd(&format!("打开失败：{msg}"));
                         let log = self.paths.logs.join("app.log");
                         let _ = std::fs::write(&log, format!("load failed: {msg}\n"));
                     } else if reason == MPV_END_FILE_REASON_EOF {
                         // keep-open=yes holds the last frame.
-                        self.osd("播放结束");
+
                         self.update_title();
                     }
                 }
@@ -729,29 +759,29 @@ impl App {
         }
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 || (width == self.width && height == self.height) {
-            return;
-        }
-        self.width = width;
-        self.height = height;
-        unsafe {
-            let _ = self.swap_chain.ResizeBuffers(
-                0,
-                width,
-                height,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            );
-        }
+    fn is_maximized(&self) -> bool {
+        !self.fullscreen && unsafe { IsZoomed(self.hwnd) }.as_bool()
+    }
+
+    /// Recompute layout for the current client size + scale and push
+    /// it to every panel (including window_bar). Used by WM_SIZE and
+    /// WM_DPICHANGED (where the size may not change but scale does).
+    fn relayout(&mut self) {
         self.layout = ui::compute_layout(
-            width as f32, height as f32, self.settings.sidebar_width_px as f32);
+            self.width as f32,
+            self.height as f32,
+            self.settings.sidebar_width_px as f32, // logical; ui scales it
+            self.scale,
+        );
+        self.sidebar_scroll = ui::clamp_scroll(
+            self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale);
         let log_path = self.paths.logs.join("app.log");
         for (name, panel, rect) in [
             ("control", &mut self.panel_control, self.layout.control_bar),
             ("sidebar", &mut self.panel_sidebar, self.layout.sidebar),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("settings", &mut self.panel_settings, self.layout.settings),
+            ("window", &mut self.panel_window, self.layout.window_bar),
         ] {
             if let Some(panel) = panel {
                 if let Err(e) = panel.resize(rect) {
@@ -761,25 +791,76 @@ impl App {
         }
         self.apply_panel_offsets();
         self.redraw_ui();
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let size_changed = width != self.width || height != self.height;
+        self.width = width;
+        self.height = height;
+        if size_changed {
+            unsafe {
+                let _ = self.swap_chain.ResizeBuffers(
+                    0,
+                    width,
+                    height,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                );
+            }
+        }
+        // Always relayout: maximize/restore at the same pixel size
+        // still needs the window-button icon (max vs restore) redrawn.
+        self.relayout();
         self.render_frame();
+    }
+
+    fn toggle_maximize(&mut self) {
+        if self.fullscreen {
+            self.toggle_fullscreen();
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if self.is_maximized() { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+        self.redraw_ui();
     }
 
     fn toggle_fullscreen(&mut self) {
         unsafe {
             if self.fullscreen {
-                SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.saved_style as isize);
+                self.fullscreen = false;
+                // Restore the overlapped style without WS_MAXIMIZE;
+                // re-maximize below if that is where we came from.
+                let style = (self.saved_style as u32) & !WS_MAXIMIZE.0;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
                 let _ = SetWindowPos(
                     self.hwnd,
-                    None,
+                    Some(HWND_NOTOPMOST),
                     self.saved_rect.left,
                     self.saved_rect.top,
                     self.saved_rect.right - self.saved_rect.left,
                     self.saved_rect.bottom - self.saved_rect.top,
-                    SWP_NOZORDER | SWP_FRAMECHANGED,
+                    SWP_FRAMECHANGED,
                 );
-                self.fullscreen = false;
+                if self.saved_maximized {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                }
             } else {
-                let _ = GetWindowRect(self.hwnd, &mut self.saved_rect);
+                // rcNormalPosition is the restore rect even when the
+                // window is currently maximized.
+                let mut placement = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut placement).is_ok() {
+                    self.saved_rect = placement.rcNormalPosition;
+                } else {
+                    let _ = GetWindowRect(self.hwnd, &mut self.saved_rect);
+                }
+                self.saved_maximized = IsZoomed(self.hwnd).as_bool();
                 self.saved_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE) as i32;
                 let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
@@ -787,6 +868,7 @@ impl App {
                     ..Default::default()
                 };
                 if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    self.fullscreen = true;
                     let style = WS_POPUP | WS_VISIBLE;
                     SetWindowLongPtrW(self.hwnd, GWL_STYLE, style.0 as isize);
                     let r = info.rcMonitor;
@@ -799,10 +881,10 @@ impl App {
                         r.bottom - r.top,
                         SWP_FRAMECHANGED,
                     );
-                    self.fullscreen = true;
                 }
             }
         }
+        self.redraw_ui();
     }
 
     fn open_file_dialog(&mut self) {
@@ -866,7 +948,7 @@ impl App {
 
     // ---- input ---------------------------------------------------------
 
-    fn on_button_down(&mut self, button: Button, x: i32, y: i32) {
+    fn on_button_down(&mut self, button: Button, x: i32, y: i32, suppress_click: bool) {
         // A second left press inside the double-click window is a
         // fullscreen toggle, and cancels the pending seek-back.
         if button == Button::Left {
@@ -876,7 +958,10 @@ impl App {
                 }
                 let gap = started.elapsed().as_millis() as u64;
                 let dbl = unsafe { GetDoubleClickTime() } as u64;
-                if gesture::is_double_click(gap, x - px, y - py, dbl) {
+                // Gesture distances are logical px; mouse is physical.
+                let dx = ((x - px) as f32 / self.scale).round() as i32;
+                let dy = ((y - py) as f32 / self.scale).round() as i32;
+                if gesture::is_double_click(gap, dx, dy, dbl) {
                     self.toggle_fullscreen();
                     return;
                 }
@@ -888,6 +973,7 @@ impl App {
             x,
             y,
             hold_engaged: false,
+            suppress_click,
         });
         unsafe {
             SetCapture(self.hwnd);
@@ -918,11 +1004,14 @@ impl App {
             }
             return;
         }
+        if press.suppress_click {
+            return; // top-strip click: drag/maximize only, no seek
+        }
         let gesture = gesture::classify(Press {
             button,
             duration_ms: press.started.elapsed().as_millis() as u64,
-            dx: x - press.x,
-            dy: y - press.y,
+            dx: ((x - press.x) as f32 / self.scale).round() as i32,
+            dy: ((y - press.y) as f32 / self.scale).round() as i32,
         });
         match gesture {
             Gesture::SeekBack => {
@@ -946,6 +1035,65 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Top strip (capsule / window-button row and the blank area
+    /// around them) acts as the title bar of the borderless window.
+    fn is_top_zone(&self, y: i32) -> bool {
+        (y as f32) <= self.layout.capsule.bottom() + 8.0 * self.scale
+    }
+
+    /// Hand the drag to the OS caption-move loop (Aero snap, shake,
+    /// maximize-by-dragging all come free). Blocks until mouse-up;
+    /// the press is already cleared so no click/seek fires after.
+    fn start_window_drag(&mut self, x: i32, y: i32) {
+        self.press = None;
+        self.pending_left_click = None;
+        self.pending_top_click = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK);
+            let _ = ReleaseCapture();
+            let mut pt = windows::Win32::Foundation::POINT { x, y };
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let lparam = LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xffff));
+            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(lparam));
+        }
+        self.redraw_ui();
+    }
+
+    /// Left press routing: window buttons / controls first, then the
+    /// top title strip (drag + double-click maximize), then video
+    /// gestures (click seek-back, double-click fullscreen).
+    fn on_left_down(&mut self, x: i32, y: i32) {
+        let hit = self.hit_test(x as f32, y as f32);
+        let on_top_panel = hit == Hit::Panel
+            && (self.layout.capsule.contains(x as f32, y as f32)
+                || self.layout.window_bar.contains(x as f32, y as f32));
+        if hit != Hit::Video && hit != Hit::None && !on_top_panel {
+            self.pending_top_click = None;
+            self.on_ui_button_down(x, y);
+            return;
+        }
+        if self.is_top_zone(y) {
+            // A top-strip click never becomes seek-back/fullscreen.
+            self.pending_left_click = None;
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK); }
+            if let Some((started, px, py)) = self.pending_top_click.take() {
+                let gap = started.elapsed().as_millis() as u64;
+                let dbl = unsafe { GetDoubleClickTime() } as u64;
+                let dx = ((x - px) as f32 / self.scale).round() as i32;
+                let dy = ((y - py) as f32 / self.scale).round() as i32;
+                if gesture::is_double_click(gap, dx, dy, dbl) {
+                    self.toggle_maximize();
+                    return;
+                }
+            }
+            self.pending_top_click = Some((Instant::now(), x, y));
+            self.on_button_down(Button::Left, x, y, true);
+            return;
+        }
+        self.pending_top_click = None;
+        self.on_button_down(Button::Left, x, y, false);
     }
 
     fn on_timer(&mut self, id: usize) {
@@ -982,7 +1130,9 @@ impl App {
                         self.redraw_ui();
                     }
                 }
-                if self.ui_visible && !self.get_property_flag("pause") {
+                if self.ui_visible {
+                    // Also while paused, so seek-while-paused moves
+                    // the progress bar (no mpv OSD anymore).
                     self.redraw_control();
                 }
             }
@@ -1048,6 +1198,8 @@ impl App {
             click_seek_seconds: self.settings.click_seek_seconds,
             amf_frc_enabled: self.settings.amf_frc_enabled,
             has_file: self.current_file.is_some(),
+            scale: self.scale,
+            maximized: self.is_maximized(),
         }
     }
 
@@ -1065,6 +1217,7 @@ impl App {
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+        if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         if self.settings_open {
             if let Some(panel) = &self.panel_settings { glass.draw_settings(panel, self.layout.settings, &snap); }
         }
@@ -1078,7 +1231,7 @@ impl App {
 
     fn apply_panel_offsets(&self) {
         if let Some(panel) = &self.panel_control {
-            let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + 28.0 };
+            let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + 28.0 * self.scale };
             panel.set_offset(self.layout.control_bar.x, y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
         }
@@ -1090,7 +1243,7 @@ impl App {
             let x = if self.settings.sidebar_visible {
                 self.layout.sidebar.x
             } else {
-                self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN
+                self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale
             };
             panel.set_offset(x, self.layout.sidebar.y);
             panel.set_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
@@ -1098,6 +1251,10 @@ impl App {
         if let Some(panel) = &self.panel_settings {
             panel.set_offset(self.layout.settings.x, self.layout.settings.y);
             panel.set_opacity(if self.settings_open { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_window {
+            panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
+            panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
         }
         unsafe { let _ = self.dcomp_device.Commit(); }
     }
@@ -1111,7 +1268,7 @@ impl App {
         // Control bar rises + fades in; capsule/sidebar fade. DComp
         // compositor animation, interruptible from current value.
         let from_y = self.control_anim.map(|a| a.current())
-            .unwrap_or(self.layout.control_bar.y + 28.0);
+            .unwrap_or(self.layout.control_bar.y + 28.0 * self.scale);
         let to_y = self.layout.control_bar.y;
         if let Some(panel) = &self.panel_control {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS);
@@ -1120,6 +1277,9 @@ impl App {
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
         self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::CONTROL_BAR_MS as u64 + 60));
         if let Some(panel) = &self.panel_capsule {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+        }
+        if let Some(panel) = &self.panel_window {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
         }
         if self.settings.sidebar_visible {
@@ -1136,7 +1296,7 @@ impl App {
         }
         self.ui_visible = false;
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
-        let to_y = self.layout.control_bar.y + 28.0;
+        let to_y = self.layout.control_bar.y + 28.0 * self.scale;
         if let Some(panel) = &self.panel_control {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS);
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
@@ -1144,6 +1304,9 @@ impl App {
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
         self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::CONTROL_BAR_MS as u64 + 60));
         if let Some(panel) = &self.panel_capsule {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+        }
+        if let Some(panel) = &self.panel_window {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
         }
         if let Some(panel) = &self.panel_sidebar {
@@ -1156,7 +1319,7 @@ impl App {
         self.save_settings();
         self.show_ui();
         let shown_x = self.layout.sidebar.x;
-        let hidden_x = shown_x + self.layout.sidebar.w + ui::PANEL_MARGIN;
+        let hidden_x = shown_x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale;
         let from = self.sidebar_anim.map(|a| a.current())
             .unwrap_or(if self.settings.sidebar_visible { hidden_x } else { shown_x });
         let to = if self.settings.sidebar_visible { shown_x } else { hidden_x };
@@ -1187,10 +1350,26 @@ impl App {
         if !self.ui_visible {
             return Hit::Video;
         }
+        // Window buttons: exact rects from ui::window_control_layout
+        // (same geometry glass draws); gaps fall through to Panel,
+        // which on_left_down treats as title-strip blank area.
+        if self.layout.window_bar.contains(x, y) {
+            let w = ui::window_control_layout(self.layout.window_bar, self.scale);
+            if w.min.contains(x, y) {
+                return Hit::WinMin;
+            }
+            if w.max.contains(x, y) {
+                return Hit::WinMax;
+            }
+            if w.close.contains(x, y) {
+                return Hit::WinClose;
+            }
+            return Hit::Panel;
+        }
         if self.settings_open && self.layout.settings.contains(x, y) {
-            let rel = y - self.layout.settings.y - ui::SETTINGS_HEADER_H;
+            let rel = y - self.layout.settings.y - ui::SETTINGS_HEADER_H * self.scale;
             if rel >= 0.0 {
-                let row = (rel / ui::SETTINGS_ROW_H) as usize;
+                let row = (rel / (ui::SETTINGS_ROW_H * self.scale)) as usize;
                 if row < ui::SETTINGS_ROWS {
                     return Hit::SettingsRow(row);
                 }
@@ -1199,19 +1378,20 @@ impl App {
         }
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x, y) {
             let sb = self.layout.sidebar;
-            if ui::Rect::new(sb.right() - 92.0, sb.y + 14.0, 36.0, 36.0).contains(x, y) {
+            let (sort_btn, close_btn) = ui::sidebar_header_buttons(sb, self.scale);
+            if sort_btn.contains(x, y) {
                 return Hit::SidebarSort;
             }
-            if ui::Rect::new(sb.right() - 50.0, sb.y + 14.0, 36.0, 36.0).contains(x, y) {
+            if close_btn.contains(x, y) {
                 return Hit::SidebarClose;
             }
-            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len()) {
+            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len(), self.scale) {
                 return Hit::SidebarItem(i);
             }
             return Hit::Panel;
         }
         if self.layout.control_bar.contains(x, y) {
-            let c = ui::control_layout(self.layout.control_bar);
+            let c = ui::control_layout(self.layout.control_bar, self.scale);
             for (rect, hit) in [
                 (c.play, Hit::Play), (c.prev, Hit::Prev), (c.next, Hit::Next),
                 (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.speed, Hit::Speed),
@@ -1275,7 +1455,7 @@ impl App {
                 } else {
                     self.command("vf clr");
                 }
-                self.osd(if self.settings.amf_frc_enabled { "amf_frc 开" } else { "amf_frc 关" });
+                self.redraw_ui();
             }
             3 => {
                 self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
@@ -1348,6 +1528,11 @@ impl App {
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
                 Hit::SettingsRow(row) => self.settings_row_activate(row),
+                Hit::WinMin => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
+                Hit::WinMax => self.toggle_maximize(),
+                Hit::WinClose => unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
                 _ => {}
             }
         }
@@ -1356,7 +1541,7 @@ impl App {
     }
 
     fn drag_progress(&mut self, x: f32) {
-        let c = ui::control_layout(self.layout.control_bar);
+        let c = ui::control_layout(self.layout.control_bar, self.scale);
         let frac = ui::track_fraction(c.progress, x);
         let dur = self.get_property_double("duration").unwrap_or(0.0);
         if dur > 0.0 {
@@ -1366,17 +1551,32 @@ impl App {
     }
 
     fn drag_volume(&mut self, x: f32) {
-        let c = ui::control_layout(self.layout.control_bar);
-        let track = ui::Rect::new(c.volume.x + 30.0, c.volume.y, c.volume.w - 34.0, c.volume.h);
+        let c = ui::control_layout(self.layout.control_bar, self.scale);
+        let track = ui::Rect::new(
+            c.volume.x + 30.0 * self.scale, c.volume.y,
+            c.volume.w - 34.0 * self.scale, c.volume.h);
         let frac = ui::track_fraction(track, x);
         self.settings.muted = false;
         self.set_property_flag("mute", false);
-        self.set_volume(frac * 130.0, false);
+        self.set_volume(frac * 130.0);
         self.redraw_control();
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.show_ui();
+        // Left-drag on the video area / top strip moves the window
+        // once past the click tolerance; the click never fires.
+        if !self.fullscreen {
+            if let Some(press) = self.press {
+                let tol = (gesture::MOVE_TOLERANCE_PX as f32 * self.scale).round() as i32;
+                if press.button == Button::Left
+                    && ((x - press.x).abs() > tol || (y - press.y).abs() > tol)
+                {
+                    self.start_window_drag(x, y);
+                    return;
+                }
+            }
+        }
         match self.drag_mode {
             DragMode::Progress => { self.drag_progress(x as f32); return; }
             DragMode::Volume => { self.drag_volume(x as f32); return; }
@@ -1394,8 +1594,9 @@ impl App {
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
             self.sidebar_scroll = ui::clamp_scroll(
                 self.layout.sidebar,
-                self.sidebar_scroll - (delta as f32 / 120.0) * 72.0,
+                self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale,
                 self.playlist.len(),
+                self.scale,
             );
             self.redraw_ui();
         } else if delta != 0 {
@@ -1426,7 +1627,86 @@ fn mouse_pos(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Resize-frame thickness (physical px) at the window's DPI.
+fn frame_thickness(hwnd: HWND) -> (i32, i32) {
+    unsafe {
+        let dpi = match GetDpiForWindow(hwnd) { 0 => 96, d => d };
+        let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (
+            (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad).max(1),
+            (GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad).max(1),
+        )
+    }
+}
+
+/// Borderless client area: the window keeps WS_OVERLAPPEDWINDOW (Aero
+/// snap, shadow, Alt-Tab, taskbar all stay native) but the client
+/// rect covers the whole window. When maximized the window rect
+/// overhangs the monitor by the frame thickness, so inset by that
+/// much: client then equals the work area and never covers the
+/// taskbar. Stateless (style + DPI only) because WM_NCCALCSIZE
+/// arrives during CreateWindow, before GWLP_USERDATA is set.
+fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if wparam.0 != 0 {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & WS_MAXIMIZE.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let (fx, fy) = frame_thickness(hwnd);
+                params.rgrc[0].left += fx;
+                params.rgrc[0].top += fy;
+                params.rgrc[0].right -= fx;
+                params.rgrc[0].bottom -= fy;
+            }
+            // Not maximized: leave rgrc[0] (the window rect) as the
+            // client rect — no caption, no frame.
+        }
+    }
+    LRESULT(0)
+}
+
+/// Resize edges for the borderless window. Fullscreen (WS_POPUP) and
+/// maximized windows have no resize border: everything is client.
+fn nc_hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if style & WS_POPUP.0 != 0 || style & WS_MAXIMIZE.0 != 0 {
+            return LRESULT(HTCLIENT as isize);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return LRESULT(HTCLIENT as isize);
+        }
+        let x = (lparam.0 & 0xffff) as i16 as i32 - rect.left;
+        let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32 - rect.top;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (fx, fy) = frame_thickness(hwnd);
+        let left = x < fx;
+        let right = x >= w - fx;
+        let top = y < fy;
+        let bottom = y >= h - fy;
+        let hit = match (top, bottom, left, right) {
+            (true, _, true, _) => HTTOPLEFT,
+            (true, _, _, true) => HTTOPRIGHT,
+            (_, true, true, _) => HTBOTTOMLEFT,
+            (_, true, _, true) => HTBOTTOMRIGHT,
+            (_, _, true, _) => HTLEFT,
+            (_, _, _, true) => HTRIGHT,
+            (true, _, _, _) => HTTOP,
+            (_, true, _, _) => HTBOTTOM,
+            _ => HTCLIENT,
+        };
+        LRESULT(hit as isize)
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Frame messages must work before the App pointer exists.
+    match msg {
+        WM_NCCALCSIZE => return nc_calc_size(hwnd, wparam, lparam),
+        WM_NCHITTEST => return nc_hit_test(hwnd, lparam),
+        _ => {}
+    }
     let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
     if app_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1444,6 +1724,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let width = (lparam.0 & 0xffff) as u32;
             let height = ((lparam.0 >> 16) & 0xffff) as u32;
             app.resize(width, height);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xffff) as u32;
+            if dpi > 0 {
+                app.scale = (dpi as f32 / 96.0).clamp(0.5, 4.0);
+            }
+            // Adopt the system-suggested rect (fires WM_SIZE, which
+            // relayouts at the new scale), then relayout once more in
+            // case the pixel size did not change.
+            let rect = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd, None, rect.left, rect.top,
+                rect.right - rect.left, rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            app.relayout();
+            app.render_frame();
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lparam.0 as *mut MINMAXINFO);
+            info.ptMinTrackSize.x = (640.0 * app.scale).round() as i32;
+            info.ptMinTrackSize.y = (360.0 * app.scale).round() as i32;
             LRESULT(0)
         }
         WM_PAINT | WM_MPV_FRAME => {
@@ -1472,9 +1776,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_pos(lparam);
-            if !app.on_ui_button_down(x, y) {
-                app.on_button_down(Button::Left, x, y);
-            }
+            app.on_left_down(x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1486,7 +1788,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_RBUTTONDOWN => {
             let (x, y) = mouse_pos(lparam);
-            app.on_button_down(Button::Right, x, y);
+            app.on_button_down(Button::Right, x, y, false);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -1496,7 +1798,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MBUTTONDOWN => {
             let (x, y) = mouse_pos(lparam);
-            app.on_button_down(Button::Middle, x, y);
+            app.on_button_down(Button::Middle, x, y, false);
             LRESULT(0)
         }
         WM_MBUTTONUP => {
@@ -1532,6 +1834,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i32 {
     unsafe {
+        // Per-monitor V2 before any window exists: physical pixels
+        // everywhere, WM_DPICHANGED when crossing monitors.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let instance: HINSTANCE = match GetModuleHandleW(None) {
             Ok(module) => HINSTANCE(module.0),
@@ -1557,8 +1862,8 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1280,
-            720,
+            (1280.0 * (GetDpiForSystem().max(96) as f32 / 96.0)) as i32,
+            (720.0 * (GetDpiForSystem().max(96) as f32 / 96.0)) as i32,
             None,
             None,
             Some(instance),
@@ -1568,6 +1873,10 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             Err(_) => return 1,
         };
         DragAcceptFiles(hwnd, true);
+        // Keep the DWM shadow/rounded corners on the borderless
+        // window: extend the frame 1px into the client at the bottom.
+        let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         let mut app = match App::new(hwnd, paths, settings) {
             Ok(app) => Box::new(app),
@@ -1582,6 +1891,12 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         app.redraw_ui();
         app.show_ui(); // visible at startup; starts the auto-hide timer
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
+        // Force WM_NCCALCSIZE now that the app exists, so the client
+        // area is borderless from the first shown frame.
+        let _ = SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
         SetTimer(Some(hwnd), TIMER_TITLE, 500, None);
         SetTimer(Some(hwnd), TIMER_UI, 120, None);
 
