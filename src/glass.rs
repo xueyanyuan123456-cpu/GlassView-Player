@@ -4,14 +4,15 @@
 //!
 //! Glass material: unified modernz dark liquid glass on EVERY
 //! surface (control bar, sidebar, settings, menu, capsule, star,
-//! window buttons, stats): tint #17181C over a TRUE backdrop
-//! blur (video frame sampled at quarter resolution, D2D
-//! Gaussian blur - the in-renderer equivalent of the plugin's
-//! gpu-next downscale + H/V blur + composite shader), hairline
-//! light edge, top sheen, white text. The glass-opacity slider
-//! drives tint alpha on all surfaces at once. Panel radius 34,
-//! margin 20 (modernz geometry). All sizes are physical pixels;
-//! base sizes are multiplied by `UiSnapshot::scale`.
+//! window buttons, stats). Primary path is the D3D11 glass
+//! shader (glass_shader.rs: downscale + H/V Gaussian + SDF
+//! refraction/rim/shadow composite into the video frame, the
+//! ModernGlass four-pass model); panels then draw foreground
+//! only. Fallback (shader unavailable): tint #17181C over a
+//! D2D backdrop blur sampled from the frame. The glass-opacity
+//! slider drives tint alpha on all surfaces at once. Panel
+//! radius 34, margin 20 (modernz geometry). All sizes are
+//! physical pixels; base sizes multiply by `UiSnapshot::scale`.
 
 use crate::gesture::format_time;
 use crate::ui::{self, Hit, PlaylistItem, Rect};
@@ -120,6 +121,12 @@ pub struct UiSnapshot<'a> {
     pub start_fullscreen: bool,
     pub ui_hide_seconds: f64,
     pub glass_opacity: f64,
+    /// True when the D3D11 glass shader composites the glass
+    /// into the video frame: panels then draw foreground only
+    /// (no backdrop/tint of their own, or it would double).
+    pub glass_shader_active: bool,
+    /// Progress knob pressed/dragging (glass knob enlarges).
+    pub seek_active: bool,
     pub has_file: bool,
     /// DPI scale factor (1.0 = 96 DPI); rects are physical pixels.
     pub scale: f32,
@@ -571,8 +578,17 @@ impl GlassRenderer {
     /// hairline light edge (plugin glass_border_opacity 8) +
     /// specular top line. `client` locates the panel over the
     /// video for backdrop sampling; `r` is panel-local.
-    fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) {
+    fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64, shader_active: bool) {
         let s = ui::sane_scale(scale);
+        if shader_active {
+            // The shader already composited blur+refraction+
+            // tint+rim+shadow into the video frame under this
+            // panel; drawing our own backdrop/tint here would
+            // double the glass (build #28 double layer). Keep
+            // only the faintest hairline (plugin ASS edge 8%).
+            self.stroke_rounded(r.inset(0.5 * s, 0.5 * s), radius, white(0.08), 1.0 * s);
+            return;
+        }
         self.draw_backdrop(client, r, radius);
         let a = ui::glass_tint_alpha(opacity);
         let tint = |alpha: f32| color(0x17 as f32 / 255.0, 0x18 as f32 / 255.0, 0x1C as f32 / 255.0, alpha);
@@ -681,7 +697,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, bar.w - 2.0, bar.h - 2.0);
-        self.glass_panel(bar, local, 34.0 * s, s, snap.glass_opacity);
+        self.glass_panel(bar, local, 34.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
         let c = ui::control_layout(Rect::new(0.0, 0.0, bar.w, bar.h), s);
         let fg = white(0.96);
         // Filename row
@@ -702,11 +718,21 @@ impl GlassRenderer {
                 color(0xF7 as f32 / 255.0, 0xE1 as f32 / 255.0, 0xE2 as f32 / 255.0, 0.95),
             );
         }
+        // Glass knob (user build #28, replaces the green dot):
+        // translucent white sphere, soft shadow, bright rim,
+        // specular highlight upper-left; enlarges on hover and
+        // again while pressed/dragging (immediate feedback).
         let knob_x = track.x + track.w * frac;
-        self.fill_circle(knob_x, seek_cy, 8.0 * s,
-            color(0x76 as f32 / 255.0, 0xAC as f32 / 255.0, 0x32 as f32 / 255.0, 1.0));
-        self.fill_circle(knob_x, seek_cy, 6.0 * s,
-            color(0x2E as f32 / 255.0, 0x74 as f32 / 255.0, 0x1B as f32 / 255.0, 1.0));
+        let kr = ui::seek_knob_radius(
+            s, snap.hover == Hit::Progress, snap.seek_active);
+        self.fill_circle(knob_x, seek_cy + 1.5 * s, kr, color(0.0, 0.0, 0.0, 0.35));
+        self.fill_circle(knob_x, seek_cy, kr, white(if snap.seek_active { 0.42 } else { 0.30 }));
+        self.fill_circle(knob_x, seek_cy - kr * 0.35, kr * 0.62, white(0.28));
+        self.stroke_rounded(
+            Rect::new(knob_x - kr, seek_cy - kr, kr * 2.0, kr * 2.0),
+            kr, white(0.85), 1.2 * s);
+        self.fill_circle(
+            knob_x - kr * 0.38, seek_cy - kr * 0.42, kr * 0.20, white(0.95));
         // Button row
         let btn_cy = c.play.y + c.play.h / 2.0;
         // Volume left: speaker glyph + thin track
@@ -780,7 +806,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
-        self.glass_panel(sidebar, local, 30.0 * s, s, snap.glass_opacity);
+        self.glass_panel(sidebar, local, 30.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
         self.end(panel);
     }
 
@@ -792,12 +818,12 @@ impl GlassRenderer {
         let s = ui::sane_scale(snap.scale);
         let header_h = ui::sidebar_header_h(s);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
-        // Frame only: header text/buttons + scrollbar + outline.
-        // The glass itself (blurred backdrop + tint) lives in
-        // the dedicated backdrop panel BELOW the scrolling
-        // content layer, so scrolling rows never drag the
-        // backdrop with them and the frame never washes rows.
-        self.stroke_rounded(local, 30.0 * s, white(0.14), 1.0 * s);
+        // Frame only: header text/buttons + scrollbar. NO
+        // outline stroke here: the backdrop panel (or the
+        // glass shader) already draws the rim, and a second
+        // outline from this layer read as a double UI layer
+        // whenever the two rects differed by a pixel (#28).
+        let _ = local;
         let fg = ink(0.92);
         self.text_shadowed(
             if snap.favorites_mode { "收藏夹" } else { "当前文件夹" },
@@ -1092,7 +1118,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
+        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity, snap.glass_shader_active);
         if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
@@ -1119,7 +1145,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, capsule.w - 2.0, capsule.h - 2.0);
-        self.glass_panel(capsule, local, local.h / 2.0, s, snap.glass_opacity);
+        self.glass_panel(capsule, local, local.h / 2.0, s, snap.glass_opacity, snap.glass_shader_active);
         let fg = ink(0.92);
         self.fill_circle(22.0 * s, capsule.h / 2.0, 11.0 * s, white(0.10));
         self.stroke_rounded(
@@ -1152,7 +1178,7 @@ impl GlassRenderer {
         let header_h = ui::settings_header_h(s);
         let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
+        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
         let fg = ink(0.92);
         self.text_shadowed(
             "设置",
@@ -1343,6 +1369,7 @@ impl GlassRenderer {
         lines: &[(String, String)],
         scale: f32,
         glass_opacity: f64,
+        glass_shader_active: bool,
     ) {
         let Some(fmt) = self.formats(scale) else { return };
         if !self.begin(panel) {
@@ -1350,7 +1377,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 24.0 * s, s, glass_opacity);
+        self.glass_panel(client, local, 24.0 * s, s, glass_opacity, glass_shader_active);
         self.text_shadowed(
             "播放信息",
             Rect::new(18.0 * s, 10.0 * s, rect.w - 90.0 * s, 28.0 * s),
@@ -1404,7 +1431,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
+        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
         let fg = ink(0.92);
         let items: [(String, String); ui::MENU_ITEMS] = [
             (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, "空格".into()),
@@ -1467,7 +1494,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
+        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity, snap.glass_shader_active);
         let w = ui::window_control_layout(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         // (button rect, hit, hover tint)
         let buttons = [
@@ -1651,6 +1678,30 @@ impl DcompDevice {
     }
 }
 
+/// Pin a bare visual's offset/opacity (sidebar root: the
+/// backdrop/content/frame trio share ONE parent visual, so
+/// their geometry can never diverge into a double layer).
+pub fn set_visual_offset(visual: &IDCompositionVisual, x: f32, y: f32, log_path: &std::path::Path) {
+    unsafe {
+        if let Err(e) = visual.SetOffsetX(None::<&IDCompositionAnimation>) {
+            append_log(log_path, &format!("dcomp root clear offset-x failed: {e}"));
+        }
+        if let Err(e) = visual.SetOffsetY(None::<&IDCompositionAnimation>) {
+            append_log(log_path, &format!("dcomp root clear offset-y failed: {e}"));
+        }
+        let _ = visual.SetOffsetX2(x);
+        let _ = visual.SetOffsetY2(y);
+    }
+}
+pub fn set_visual_opacity(visual: &IDCompositionVisual, opacity: f32) {
+    if let Ok(v3) = visual.cast::<IDCompositionVisual3>() {
+        unsafe {
+            let _ = v3.SetOpacity(None::<&IDCompositionAnimation>);
+            let _ = v3.SetOpacity2(opacity.clamp(0.0, 1.0));
+        }
+    }
+}
+
 /// Create a panel visual + swap chain as a child of `root`.
 pub fn create_panel(
     dcomp: &DcompDevice,
@@ -1814,7 +1865,6 @@ impl Panel {
         }
         let size_changed = (rect.w - self.rect.w).abs() > 0.5
             || (content_h - self.rect.h).abs() > 0.5;
-        self.rect = Rect::new(rect.x, rect.y, rect.w, content_h);
         if size_changed {
             unsafe {
                 self.swap_chain.ResizeBuffers(
@@ -1823,46 +1873,13 @@ impl Panel {
                 )?;
             }
         }
+        self.rect = Rect::new(rect.x, rect.y, rect.w, content_h);
         Ok(())
-    }
-
-    pub fn set_parent_offset(&self, x: f32, y: f32) {
-        if let Some(parent) = &self.parent {
-            unsafe {
-                if let Err(e) = parent.SetOffsetX(None::<&IDCompositionAnimation>) {
-                    self.log_failure(1, "clear parent offset-x animation", &e);
-                }
-                if let Err(e) = parent.SetOffsetY(None::<&IDCompositionAnimation>) {
-                    self.log_failure(2, "clear parent offset-y animation", &e);
-                }
-                if let Err(e) = parent.SetOffsetX2(x) {
-                    self.log_failure(4, "parent SetOffsetX2", &e);
-                }
-                if let Err(e) = parent.SetOffsetY2(y) {
-                    self.log_failure(8, "parent SetOffsetY2", &e);
-                }
-            }
-        }
-    }
-
-    pub fn set_parent_opacity(&self, opacity: f32) {
-        if let Some(parent) = &self.parent {
-            match parent.cast::<IDCompositionVisual3>() {
-                Ok(v3) => unsafe {
-                    let _ = v3.SetOpacity(None::<&IDCompositionAnimation>);
-                    if let Err(e) = v3.SetOpacity2(opacity.clamp(0.0, 1.0)) {
-                        self.log_failure(32, "parent SetOpacity2", &e);
-                    }
-                },
-                Err(e) => self.log_failure(64, "cast parent IDCompositionVisual3", &e),
-            }
-        }
     }
 
     pub fn resize(&mut self, rect: Rect) -> windows::core::Result<()> {
         let size_changed =
             (rect.w - self.rect.w).abs() > 0.5 || (rect.h - self.rect.h).abs() > 0.5;
-        self.rect = rect;
         if size_changed {
             unsafe {
                 self.swap_chain.ResizeBuffers(
@@ -1874,6 +1891,7 @@ impl Panel {
                 )?;
             }
         }
+        self.rect = rect;
         Ok(())
     }
     /// Log a DComp failure once per kind per panel. Silent
