@@ -2,7 +2,9 @@
 
 Portable Windows video player: Rust shell + libmpv 0.42, liquid glass UI, DirectComposition native animations at 240Hz.
 
-> 状态：筹备中，尚未开工。需求记录于 2026-12-24。
+> 状态：第一阶段（地基）完成，待审查后推送。需求记录于 2026-12-24。
+>
+> 内核定死 libmpv 0.42.0，不自动更新；以后想更新由维护者手动更新。`amf_frc` 插帧在设置里做开关，默认关。锁定信息见 [docs/libmpv-0.42.md](docs/libmpv-0.42.md)。
 
 ## 定位
 
