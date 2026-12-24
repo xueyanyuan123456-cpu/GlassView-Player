@@ -55,10 +55,10 @@ pub struct Layout {
 }
 
 // Base sizes at scale 1.0 (modernz: panel_margin 20, panel_radius 34).
-pub const CONTROL_BAR_H: f32 = 132.0; // modernz 3-row panel: title / seek / buttons
+pub const CONTROL_BAR_H: f32 = 116.0; // modernz 3-row panel, tightened to plugin proportions
 pub const PANEL_MARGIN: f32 = 20.0;
 pub const SIDEBAR_TOP: f32 = 76.0; // margin + capsule 40 + 16 gap
-pub const SIDEBAR_BOTTOM_GAP: f32 = 164.0; // margin + bar 132 + 12 gap
+pub const SIDEBAR_BOTTOM_GAP: f32 = 148.0; // margin + bar 116 + 12 gap
 pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
@@ -180,9 +180,9 @@ pub struct ControlLayout {
 /// `bar` is physical pixels; inner sizes are base sizes × `scale`.
 pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let s = sane_scale(scale);
-    let pad = 24.0 * s;
-    let title = Rect::new(bar.x + pad, bar.y + 10.0 * s, (bar.w - pad * 2.0).max(0.0), 30.0 * s);
-    let seek_cy = bar.y + 58.0 * s;
+    let pad = 26.0 * s;
+    let title = Rect::new(bar.x + pad, bar.y + 8.0 * s, (bar.w - pad * 2.0).max(0.0), 28.0 * s);
+    let seek_cy = bar.y + 50.0 * s;
     let time_w = 64.0 * s;
     let time_left = Rect::new(bar.x + pad, seek_cy - 14.0 * s, time_w, 28.0 * s);
     let time_right = Rect::new(bar.right() - pad - time_w, seek_cy - 14.0 * s, time_w, 28.0 * s);
@@ -192,7 +192,7 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
         (time_right.x - 10.0 * s - time_left.right() - 10.0 * s).max(0.0),
         28.0 * s,
     );
-    let btn_cy = bar.y + 102.0 * s;
+    let btn_cy = bar.y + 90.0 * s;
     let btn = |cx: f32, size: f32| Rect::new(cx - size / 2.0, btn_cy - size / 2.0, size, size);
     let cx = bar.x + bar.w / 2.0;
     let play = btn(cx, 48.0 * s);
@@ -217,6 +217,14 @@ pub fn glass_slider_track(settings: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
     let row = settings_row_rect(settings, GLASS_SLIDER_ROW, s);
     Rect::new(settings.right() - 176.0 * s, row.y + row.h / 2.0 - 14.0 * s, 152.0 * s, 28.0 * s)
+}
+/// Tint alpha from the glass-opacity slider (0.05..=0.95,
+/// default 0.38 = plugin glass_opacity). With the blurred
+/// backdrop carrying legibility, default lands ~0.45 (the
+/// screenshot read); floor keeps white text readable over
+/// bright video, ceiling approaches solid.
+pub fn glass_tint_alpha(opacity: f64) -> f32 {
+    (0.20 + 0.65 * opacity.clamp(0.05, 0.95) as f32).clamp(0.20, 0.85)
 }
 pub fn glass_opacity_at(settings: Rect, px: f32, scale: f32) -> f64 {
     let track = glass_slider_track(settings, scale);
@@ -706,7 +714,7 @@ pub fn sidebar_visible_range(
 
 /// Right-edge sidebar scrollbar geometry in the same coordinate
 /// space as `sidebar`: `(track, thumb, hit_track)`. The visible
-/// thumb is a slim white-glass pill; `hit_track` is wider so it is
+/// thumb is a slim glass pill; `hit_track` is wider so it is
 /// easy to grab. Returns None when every row already fits.
 pub fn sidebar_scrollbar(
     sidebar: Rect,
@@ -1647,5 +1655,13 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.0 GB");
+    }
+
+    #[test]
+    fn glass_tint_alpha_default_and_bounds() {
+        assert!((glass_tint_alpha(0.38) - 0.447).abs() < 0.01);
+        assert!(glass_tint_alpha(0.05) >= 0.20);
+        assert!(glass_tint_alpha(0.95) <= 0.85);
+        assert!(glass_tint_alpha(0.05) < glass_tint_alpha(0.95));
     }
 }

@@ -195,6 +195,11 @@ struct App {
     /// clipping parent: scroll animates the child offset on
     /// the compositor, redraws only on rebase/thumb arrival.
     panel_sidebar_content: Option<Panel>,
+    /// Sidebar glass backdrop (blur+tint) BELOW the content
+    /// layer; mirrors the sidebar frame's offset/opacity.
+    panel_sidebar_backdrop: Option<Panel>,
+    /// Last backdrop capture instant (throttle ~25Hz).
+    last_backdrop_capture: Option<Instant>,
     panel_capsule: Option<Panel>,
     panel_favorite: Option<Panel>,
     panel_window: Option<Panel>,
@@ -571,6 +576,8 @@ impl App {
             }
         };
         let panel_control = make_panel("control", layout.control_bar);
+        // Backdrop first among sidebar layers (below content).
+        let panel_sidebar_backdrop = make_panel("sidebar-backdrop", layout.sidebar);
         // Content layer first (below the frame): rows slide
         // under the glass frame/header via DComp offset.
         let content_rect = sidebar_content_rect(layout.sidebar, scale);
@@ -613,6 +620,10 @@ impl App {
                 panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale, layout.sidebar.y);
                 panel.set_opacity(0.0);
             }
+            if let Some(panel) = &panel_sidebar_backdrop {
+                panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale, layout.sidebar.y);
+                panel.set_opacity(0.0);
+            }
         }
         if let Err(e) = dcomp_device.commit() {
             glass::append_log(&log_path, &format!("dcomp initial Commit failed: {e}"));
@@ -637,6 +648,8 @@ impl App {
             panel_control,
             panel_sidebar,
             panel_sidebar_content,
+            panel_sidebar_backdrop,
+            last_backdrop_capture: None,
             panel_capsule,
             panel_favorite,
             panel_window,
@@ -1223,7 +1236,7 @@ impl App {
             if self.stats_open {
                 let r = self.layout.stats;
                 let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
-                glass.draw_stats(&popup.panel, local, &self.stats_lines, self.scale, self.settings.glass_opacity);
+                glass.draw_stats(&popup.panel, local, r, &self.stats_lines, self.scale, self.settings.glass_opacity);
             }
         }
     }
@@ -1233,7 +1246,7 @@ impl App {
             if self.settings_open {
                 let r = self.layout.settings;
                 let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
-                glass.draw_settings(&popup.panel, local, &self.snapshot());
+                glass.draw_settings(&popup.panel, local, r, &self.snapshot());
             }
         }
     }
@@ -1548,6 +1561,26 @@ impl App {
             }
         }
 
+        // Backdrop capture: sample the frame just rendered
+        // (before Present flips the back buffer away), throttled
+        // to ~25Hz and only while glass surfaces are on screen.
+        // Quarter-res downscale + Gaussian blur is GPU work on
+        // the D2D context; the 240Hz Present path is untouched
+        // and playback never waits on it beyond the throttle.
+        let mut backdrop_captured = false;
+        if (rendered || force)
+            && (self.ui_visible || self.popup_open().is_some() || self.stats_open)
+            && self.last_backdrop_capture
+                .map(|at| at.elapsed() >= std::time::Duration::from_millis(40))
+                .unwrap_or(true)
+        {
+            if let Some(glass) = &self.glass {
+                backdrop_captured = glass.capture_backdrop(&back_buffer, self.width, self.height);
+                if backdrop_captured {
+                    self.last_backdrop_capture = Some(Instant::now());
+                }
+            }
+        }
         unsafe {
             // Sync interval 0: this is a composition swap chain,
             // DWM composites at vsync anyway (no tearing), and
@@ -1557,6 +1590,9 @@ impl App {
         }
         if let Some(mpv) = &self.mpv {
             unsafe { (mpv.loaded.api.render_context_report_swap)(mpv.render) };
+        }
+        if backdrop_captured {
+            self.redraw_backdrop_panels();
         }
     }
 
@@ -1591,6 +1627,7 @@ impl App {
         for (name, panel, rect) in [
             ("control", &mut self.panel_control, self.layout.control_bar),
             ("sidebar", &mut self.panel_sidebar, self.layout.sidebar),
+            ("sidebar-backdrop", &mut self.panel_sidebar_backdrop, self.layout.sidebar),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("favorite", &mut self.panel_favorite, self.layout.favorite_btn),
             ("window", &mut self.panel_window, self.layout.window_bar),
@@ -1925,7 +1962,7 @@ impl App {
     }
 
     /// Create a popup window on first use. Top-level layered
-    /// WS_POPUP with its own DComp target; the white-glass
+    /// WS_POPUP with its own DComp target; the dark-glass
     /// content is drawn into it exactly like the old in-window
     /// panels, but input and visibility belong to this HWND
     /// alone. All three popups share the window class and
@@ -2102,7 +2139,7 @@ impl App {
             (&self.glass, &self.menu_popup, self.menu_rect)
         {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-            glass.draw_menu(&popup.panel, local, &self.snapshot());
+            glass.draw_menu(&popup.panel, local, rect, &self.snapshot());
         }
     }
 
@@ -2562,6 +2599,7 @@ impl App {
         };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+        if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_sidebar_content {
             glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
                 self.sidebar_scroll_base, sidebar_overscan(self.scale));
@@ -2574,7 +2612,7 @@ impl App {
         self.redraw_stats();
         if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-            glass.draw_menu(&popup.panel, local, &snap);
+            glass.draw_menu(&popup.panel, local, rect, &snap);
         }
     }
 
@@ -2582,6 +2620,26 @@ impl App {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+    }
+
+    /// Redraw only surfaces carrying the blurred backdrop
+    /// (capture tick): control/capsule/star/window/sidebar
+    /// backdrop + open popups. Content/frame are transparent
+    /// over the backdrop and need no per-capture redraw.
+    fn redraw_backdrop_panels(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+        if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+        if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+        if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
+        self.redraw_settings();
+        self.redraw_stats();
+        if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
+            let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+            glass.draw_menu(&popup.panel, local, rect, &snap);
+        }
     }
 
     fn redraw_sidebar_frame(&self) {
@@ -2708,6 +2766,15 @@ impl App {
             panel.set_parent_offset(x, sidebar_content_rect(self.layout.sidebar, self.scale).y);
             panel.set_parent_opacity(if self.sidebar_revealed && self.ui_visible { 1.0 } else { 0.0 });
         }
+        if let Some(panel) = &self.panel_sidebar_backdrop {
+            let x = if self.sidebar_revealed {
+                self.layout.sidebar.x
+            } else {
+                self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale
+            };
+            panel.set_offset(x, self.layout.sidebar.y);
+            panel.set_opacity(if self.sidebar_revealed && self.ui_visible { 1.0 } else { 0.0 });
+        }
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
@@ -2792,6 +2859,9 @@ impl App {
                     glass::animate(&self.dcomp_device, parent, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
                 }
             }
+            if let Some(panel) = &self.panel_sidebar_backdrop {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
         }
         self.redraw_ui();
     }
@@ -2827,6 +2897,9 @@ impl App {
             if let Some(parent) = &panel.parent {
                 glass::animate(&self.dcomp_device, parent, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
+        }
+        if let Some(panel) = &self.panel_sidebar_backdrop {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(panel) = &self.panel_favorite {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
@@ -2882,6 +2955,12 @@ impl App {
                     if revealed { 0.0 } else { 1.0 },
                     if revealed { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
             }
+        }
+        if let Some(panel) = &self.panel_sidebar_backdrop {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
+                if revealed { 0.0 } else { 1.0 },
+                if revealed { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS, linear: false });
         self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
