@@ -254,6 +254,13 @@ struct App {
     right_key: Option<RightKeyState>,
     /// In-memory sidebar thumbnails (never written to disk).
     thumbs: std::collections::HashMap<PathBuf, std::sync::Arc<ThumbPixels>>,
+    /// Video aspect ratios (w/h) by path. Kept apart from the
+    /// pixel LRU: evicting pixels must not reset a row to the
+    /// 16:9 placeholder height (layout jump). Memory only.
+    thumb_aspects: std::collections::HashMap<PathBuf, f32>,
+    /// Variable sidebar row heights (physical px) at native
+    /// thumbnail aspect; single source for draw/hit/scroll.
+    sidebar_row_heights: Vec<f32>,
     /// LRU order (oldest first) + total pixel bytes for the
     /// bounded in-memory thumbnail cache.
     thumb_order: std::collections::VecDeque<PathBuf>,
@@ -529,6 +536,8 @@ impl App {
             last_left_click: None,
             right_key: None,
             thumbs: std::collections::HashMap::new(),
+            thumb_aspects: std::collections::HashMap::new(),
+            sidebar_row_heights: Vec::new(),
             thumb_order: std::collections::VecDeque::new(),
             thumb_bytes: 0,
             thumb_failed: std::collections::HashSet::new(),
@@ -1080,10 +1089,10 @@ impl App {
         self.set_property_flag("pause", false);
         self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
         self.current_index = self.playlist.iter().position(|i| i.path == file);
+        self.refresh_sidebar_row_heights();
         if let Some(idx) = self.current_index {
             self.sidebar_scroll = ui::scroll_to_visible(
-                self.layout.sidebar, self.sidebar_scroll, idx, self.playlist.len(), self.scale,
-                self.settings.thumb_size.row_h());
+                self.layout.sidebar, self.sidebar_scroll, idx, &self.sidebar_row_heights, self.scale);
         }
         self.current_file = Some(file);
         self.thumb_window_key = None;
@@ -1384,9 +1393,7 @@ impl App {
             self.settings.sidebar_width_px as f32, // logical; ui scales it
             self.scale,
         );
-        self.sidebar_scroll = ui::clamp_scroll(
-            self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale,
-            self.settings.thumb_size.row_h());
+        self.refresh_sidebar_row_heights();
         let log_path = self.paths.logs.join("app.log");
         for (name, panel, rect) in [
             ("control", &mut self.panel_control, self.layout.control_bar),
@@ -2262,6 +2269,8 @@ impl App {
             sidebar_visible: self.settings.sidebar_visible,
             fullscreen: self.fullscreen,
             thumbs: &self.thumbs,
+            thumb_aspects: &self.thumb_aspects,
+            sidebar_row_heights: &self.sidebar_row_heights,
             click_seek_seconds: self.settings.click_seek_seconds,
             amf_frc_enabled: self.settings.amf_frc_enabled,
             has_file: self.current_file.is_some(),
@@ -2508,14 +2517,13 @@ impl App {
                 return Hit::SidebarClose;
             }
             if let Some((_track, _thumb, hit_track)) = ui::sidebar_scrollbar(
-                sb, self.sidebar_scroll, self.playlist.len(), self.scale,
-                self.settings.thumb_size.row_h(),
+                sb, self.sidebar_scroll, &self.sidebar_row_heights, self.scale,
             ) {
                 if hit_track.contains(x, y) {
                     return Hit::SidebarScrollbar;
                 }
             }
-            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len(), self.scale, self.settings.thumb_size.row_h()) {
+            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, &self.sidebar_row_heights, self.scale) {
                 return Hit::SidebarItem(i);
             }
             return Hit::Panel;
@@ -2611,6 +2619,7 @@ impl App {
             3 => {
                 self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
                 ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
+                self.refresh_sidebar_row_heights();
                 if let Some(file) = &self.current_file {
                     self.current_index = self.playlist.iter().position(|i| &i.path == file);
                 }
@@ -2619,14 +2628,18 @@ impl App {
             }
             4 => {
                 self.settings.thumb_size = self.settings.thumb_size.next();
-                self.sidebar_scroll = ui::clamp_scroll(
-                    self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale,
-                    self.settings.thumb_size.row_h());
+                self.refresh_sidebar_row_heights();
                 self.thumb_window_key = None;
                 self.request_thumbs();
             }
-            5 => self.settings.show_filename = !self.settings.show_filename,
-            6 => self.settings.show_file_size = !self.settings.show_file_size,
+            5 => {
+                self.settings.show_filename = !self.settings.show_filename;
+                self.refresh_sidebar_row_heights();
+            }
+            6 => {
+                self.settings.show_file_size = !self.settings.show_file_size;
+                self.refresh_sidebar_row_heights();
+            }
             7 => {
                 self.settings.playback_mode = self.settings.playback_mode.toggled();
                 self.apply_playback_mode();
@@ -2674,8 +2687,8 @@ impl App {
             Hit::SidebarScrollbar => {
                 self.drag_mode = DragMode::SidebarScroll;
                 if let Some((_track, thumb, _hit)) = ui::sidebar_scrollbar(
-                    self.layout.sidebar, self.sidebar_scroll, self.playlist.len(),
-                    self.scale, self.settings.thumb_size.row_h(),
+                    self.layout.sidebar, self.sidebar_scroll, &self.sidebar_row_heights,
+                    self.scale,
                 ) {
                     if thumb.contains(x as f32, y as f32) {
                         // Respect the grab point inside the thumb.
@@ -2706,9 +2719,8 @@ impl App {
         let next = ui::sidebar_scroll_from_thumb_top(
             self.layout.sidebar,
             y - self.sidebar_scroll_grab_offset,
-            self.playlist.len(),
+            &self.sidebar_row_heights,
             self.scale,
-            self.settings.thumb_size.row_h(),
         );
         if (next - self.sidebar_scroll).abs() > 0.01 {
             self.sidebar_scroll = next;
@@ -2918,9 +2930,8 @@ impl App {
             self.sidebar_scroll = ui::clamp_scroll(
                 self.layout.sidebar,
                 self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale,
-                self.playlist.len(),
+                &self.sidebar_row_heights,
                 self.scale,
-                self.settings.thumb_size.row_h(),
             );
             self.request_thumbs();
             self.redraw_sidebar();
@@ -2936,6 +2947,51 @@ impl App {
     /// file sequentially, so the first screen waited behind the
     /// whole folder. Scrolling re-ranks/prunes pending work via
     /// `ThumbWorker::prioritize`. Nothing is written to disk.
+    /// Recompute variable sidebar row heights from known aspects
+    /// (16:9 placeholder otherwise), preserving the first visible
+    /// row and its pixel offset so arriving thumbnails above the
+    /// viewport never make the list jump under the user.
+    fn refresh_sidebar_row_heights(&mut self) {
+        let anchor = if self.sidebar_row_heights.len() == self.playlist.len()
+            && !self.playlist.is_empty()
+        {
+            let visible = ui::sidebar_visible_range(
+                self.layout.sidebar,
+                self.sidebar_scroll,
+                &self.sidebar_row_heights,
+                self.scale,
+            );
+            let first = visible.start.min(self.playlist.len() - 1);
+            Some((first, self.sidebar_scroll - ui::sidebar_row_top(&self.sidebar_row_heights, first)))
+        } else {
+            None
+        };
+        self.sidebar_row_heights = self
+            .playlist
+            .iter()
+            .map(|item| {
+                ui::sidebar_row_height(
+                    self.layout.sidebar.w,
+                    self.settings.thumb_size,
+                    self.settings.show_filename,
+                    self.settings.show_file_size,
+                    self.thumb_aspects.get(&item.path).copied(),
+                    self.scale,
+                )
+            })
+            .collect();
+        if let Some((first, offset)) = anchor {
+            self.sidebar_scroll = ui::sidebar_row_top(&self.sidebar_row_heights, first) + offset;
+        }
+        self.sidebar_scroll = ui::clamp_scroll(
+            self.layout.sidebar,
+            self.sidebar_scroll,
+            &self.sidebar_row_heights,
+            self.scale,
+        );
+        self.thumb_window_key = None;
+    }
+
     fn request_thumbs(&mut self) {
         if self.playlist.is_empty() || !self.settings.sidebar_visible {
             return;
@@ -2943,9 +2999,8 @@ impl App {
         let visible = ui::sidebar_visible_range(
             self.layout.sidebar,
             self.sidebar_scroll,
-            self.playlist.len(),
+            &self.sidebar_row_heights,
             self.scale,
-            self.settings.thumb_size.row_h(),
         );
         let key = (visible.start, visible.end, self.playlist.len());
         if self.thumb_window_key == Some(key) {
@@ -2999,9 +3054,8 @@ impl App {
         let visible = ui::sidebar_visible_range(
             self.layout.sidebar,
             self.sidebar_scroll,
-            self.playlist.len(),
+            &self.sidebar_row_heights,
             self.scale,
-            self.settings.thumb_size.row_h(),
         );
         let protected: std::collections::HashSet<PathBuf> = visible
             .map(|i| self.playlist[i].path.clone())
@@ -3012,6 +3066,10 @@ impl App {
                     if let Some(old) = self.thumbs.remove(&path) {
                         self.thumb_bytes = self.thumb_bytes.saturating_sub(old.bgra.len());
                         self.thumb_order.retain(|p| p != &path);
+                    }
+                    if img.height > 0 {
+                        self.thumb_aspects
+                            .insert(path.clone(), img.width as f32 / img.height as f32);
                     }
                     self.thumb_bytes += img.bgra.len();
                     self.thumbs.insert(path.clone(), std::sync::Arc::new(ThumbPixels {
@@ -3044,6 +3102,10 @@ impl App {
                 self.thumb_bytes = self.thumb_bytes.saturating_sub(px.bgra.len());
             }
         }
+        // Row heights follow the newly learned aspects; the
+        // anchor inside refresh keeps the viewport still.
+        self.refresh_sidebar_row_heights();
+        self.request_thumbs();
         self.redraw_sidebar();
     }
 

@@ -91,15 +91,6 @@ impl ThumbSize {
             Self::ExtraLarge | Self::Huge => 0.0,
         }
     }
-    pub fn row_h(self) -> f32 {
-        match self {
-            Self::Small => 52.0,
-            Self::Medium => 66.0,
-            Self::Large => 88.0,
-            Self::ExtraLarge => 132.0,
-            Self::Huge => 178.0,
-        }
-    }
     /// Extra-large sizes put the thumbnail full-width on top with
     /// the text lines below, so the image can actually get big
     /// without squeezing the filename into a sliver.
@@ -244,7 +235,6 @@ mod tests {
         }
         assert_eq!(labels, ["小", "中", "大", "特大", "超大"]);
         assert_eq!(t.next(), ThumbSize::Small);
-        assert!(ThumbSize::Huge.row_h() > ThumbSize::Large.row_h() * 1.8);
         assert!(ThumbSize::ExtraLarge.stacked() && ThumbSize::Huge.stacked());
         assert!(!ThumbSize::Large.stacked());
         assert_eq!(PlaybackMode::Sequential.toggled(), PlaybackMode::LoopOne);

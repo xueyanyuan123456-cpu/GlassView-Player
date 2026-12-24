@@ -88,6 +88,13 @@ pub struct UiSnapshot<'a> {
     pub fullscreen: bool,
     /// In-memory thumbnails by file path (never written to disk).
     pub thumbs: &'a std::collections::HashMap<std::path::PathBuf, std::sync::Arc<ThumbPixels>>,
+    /// Video aspect ratios (w/h) by path, kept separately from
+    /// the pixel LRU so row heights never jump back to the
+    /// placeholder when pixels are evicted.
+    pub thumb_aspects: &'a std::collections::HashMap<std::path::PathBuf, f32>,
+    /// Variable sidebar row heights (physical px), shared by
+    /// drawing, hit testing, scrolling and the scrollbar.
+    pub sidebar_row_heights: &'a [f32],
     pub click_seek_seconds: f64,
     pub amf_frc_enabled: bool,
     pub has_file: bool,
@@ -597,7 +604,6 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let header_h = ui::sidebar_header_h(s);
-        let item_h = ui::sidebar_row_h(snap.thumb_size.row_h(), s);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
         self.glass_panel(local, 30.0 * s, s);
         let fg = ink(0.92);
@@ -647,13 +653,22 @@ impl GlassRenderer {
         let visible = ui::sidebar_visible_range(
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
             snap.scroll_px,
-            snap.playlist.len(),
+            snap.sidebar_row_heights,
             s,
-            snap.thumb_size.row_h(),
         );
         for i in visible {
             let item = &snap.playlist[i];
-            let y = header_h + i as f32 * item_h - snap.scroll_px;
+            let item_h = snap.sidebar_row_heights.get(i).copied().unwrap_or_else(|| {
+                ui::sidebar_row_height(
+                    sidebar.w,
+                    snap.thumb_size,
+                    snap.show_filename,
+                    snap.show_file_size,
+                    snap.thumb_aspects.get(&item.path).copied(),
+                    s,
+                )
+            });
+            let y = header_h + ui::sidebar_row_top(snap.sidebar_row_heights, i) - snap.scroll_px;
             // Right gutter reserved for the scrollbar thumb.
             let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
@@ -663,27 +678,18 @@ impl GlassRenderer {
             } else if snap.hover == Hit::SidebarItem(i) {
                 self.fill_rounded(row, 14.0 * s, ink(0.06));
             }
-            // Thumbnail: real frame from memory when decoded, light
-            // placeholder tile + play glyph until then / on failure.
-            // Extra-large sizes stack: full-width image on top, text
-            // below (reserve 50 logical px for the two text lines).
+            // Thumbnail at the video's OWN aspect ratio, whole
+            // frame: width fixed (content width when stacked),
+            // height = width / aspect. No crop, no stretch, no
+            // frosted bars. Unknown aspect uses a 16:9 placeholder
+            // box until the frame arrives.
             let stacked = snap.thumb_size.stacked();
-            let thumb = if stacked {
-                Rect::new(
-                    row.x + 8.0 * s,
-                    row.y + 6.0 * s,
-                    (row.w - 16.0 * s).max(0.0),
-                    (row.h - 56.0 * s).max(20.0 * s),
-                )
-            } else {
-                let thumb_w = snap.thumb_size.thumb_w() * s;
-                Rect::new(
-                    row.x + 8.0 * s,
-                    row.y + 6.0 * s,
-                    thumb_w.min((row.w - 16.0 * s).max(0.0)),
-                    row.h - 12.0 * s,
-                )
-            };
+            let aspect = snap
+                .thumbs
+                .get(&item.path)
+                .map(|px| px.width as f32 / px.height.max(1) as f32)
+                .or_else(|| snap.thumb_aspects.get(&item.path).copied());
+            let thumb = ui::sidebar_thumb_rect(row, snap.thumb_size, aspect, s);
             let drew_thumb = snap
                 .thumbs
                 .get(&item.path)
@@ -719,7 +725,11 @@ impl GlassRenderer {
                     thumb.bottom() + 4.0 * s,
                 )
             } else {
-                let text_x = thumb.right() + 12.0 * s;
+                // Text starts after the full slot (not the possibly
+                // cap-shrunk image) so it never overlaps or jumps.
+                let text_x = row.x + 8.0 * s
+                    + ui::sidebar_thumb_slot_w(sidebar.w, snap.thumb_size, s)
+                    + 12.0 * s;
                 (
                     text_x,
                     (row.right() - text_x - 10.0 * s).max(0.0),
@@ -760,9 +770,8 @@ impl GlassRenderer {
         if let Some((track, thumb, _hit)) = ui::sidebar_scrollbar(
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
             snap.scroll_px,
-            snap.playlist.len(),
+            snap.sidebar_row_heights,
             s,
-            snap.thumb_size.row_h(),
         ) {
             self.fill_rounded(track, track.w / 2.0, ink(0.08));
             let thumb_color = if snap.pressed == Hit::SidebarScrollbar {
@@ -890,9 +899,9 @@ impl GlassRenderer {
     }
 
 
-    /// Draw an in-memory thumbnail filling `dest` completely
-    /// (cover): center-crop the source to the box aspect, never
-    /// stretch, never leave pillar/letterbox bars. Creates/caches
+    /// Draw an in-memory thumbnail whole into `dest`, which the
+    /// caller sized to the video's native aspect ratio: full
+    /// source frame, no crop, no stretch, no bars. Creates/caches
     /// the D2D bitmap on first use (LRU, bounded).
     fn draw_thumb_bitmap(
         &self,
@@ -965,7 +974,7 @@ impl GlassRenderer {
                 }
             }
         };
-        let src = ui::cover_source_rect(dest, px.width as f32, px.height as f32);
+        let src = Rect::new(0.0, 0.0, px.width as f32, px.height as f32);
         unsafe {
             // Axis clip to the thumb rect; rim stroke drawn by caller.
             let _ = radius;

@@ -3,7 +3,7 @@
 //! No Win32 types here so everything is unit-testable on any host.
 //! Coordinates are client-area pixels (f32), origin top-left.
 
-use crate::settings::SidebarSort;
+use crate::settings::{SidebarSort, ThumbSize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -243,10 +243,6 @@ pub const SETTINGS_ROWS: usize = 8; // hold speed, seek, amf_frc, sort, thumb si
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
 }
-/// Row height for a thumbnail-size setting (logical row_h from settings).
-pub fn sidebar_row_h(row_h_logical: f32, scale: f32) -> f32 {
-    row_h_logical.max(40.0) * sane_scale(scale)
-}
 pub fn settings_header_h(scale: f32) -> f32 {
     SETTINGS_HEADER_H * sane_scale(scale)
 }
@@ -287,14 +283,123 @@ pub fn stats_row_h(panel_h: f32, rows: usize, scale: f32) -> f32 {
     (23.0 * s).min(avail / rows as f32)
 }
 
+/// Placeholder aspect (w/h) before a thumbnail is decoded. Most
+/// files are 16:9, so the row barely moves when the real frame
+/// (and its true aspect) arrives.
+pub const SIDEBAR_PLACEHOLDER_ASPECT: f32 = 16.0 / 9.0;
+
+fn sane_aspect(aspect: Option<f32>) -> f32 {
+    match aspect {
+        Some(a) if a.is_finite() && a > 0.0 => a.clamp(0.1, 10.0),
+        _ => SIDEBAR_PLACEHOLDER_ASPECT,
+    }
+}
+
+/// Thumbnail slot width (physical px): stacked sizes span the
+/// sidebar content width; side-by-side sizes use their fixed
+/// logical width. Row rect is sidebar.w-28s, thumb inset 8s.
+pub fn sidebar_thumb_slot_w(sidebar_w: f32, thumb_size: ThumbSize, scale: f32) -> f32 {
+    let s = sane_scale(scale);
+    let content_w = (sidebar_w - 44.0 * s).max(0.0);
+    if thumb_size.stacked() {
+        content_w
+    } else {
+        (thumb_size.thumb_w() * s).min(content_w)
+    }
+}
+
+/// Display size of a thumbnail at the video's OWN aspect ratio:
+/// width is the slot width, height = width / aspect. The whole
+/// frame is shown — never cropped, never stretched, no bars.
+/// Only a height cap (portrait/extreme ratios) shrinks BOTH axes
+/// together, so the aspect is still exact and the row cannot
+/// grow without bound.
+pub fn sidebar_thumb_size(
+    sidebar_w: f32,
+    thumb_size: ThumbSize,
+    aspect: Option<f32>,
+    scale: f32,
+) -> (f32, f32) {
+    let s = sane_scale(scale);
+    let aspect = sane_aspect(aspect);
+    let slot_w = sidebar_thumb_slot_w(sidebar_w, thumb_size, s);
+    let max_h = match thumb_size {
+        ThumbSize::Small => 72.0,
+        ThumbSize::Medium => 96.0,
+        ThumbSize::Large => 150.0,
+        ThumbSize::ExtraLarge => 300.0,
+        ThumbSize::Huge => 420.0,
+    } * s;
+    let h = slot_w / aspect;
+    if h > max_h {
+        (max_h * aspect, max_h)
+    } else {
+        (slot_w, h)
+    }
+}
+
+/// Thumbnail rect inside `row` (row is the inset row rect used by
+/// glass.rs). Centered in its slot when the height cap shrank it.
+pub fn sidebar_thumb_rect(
+    row: Rect,
+    thumb_size: ThumbSize,
+    aspect: Option<f32>,
+    scale: f32,
+) -> Rect {
+    let s = sane_scale(scale);
+    let sidebar_w = row.w + 28.0 * s;
+    let slot_w = sidebar_thumb_slot_w(sidebar_w, thumb_size, s);
+    let (w, h) = sidebar_thumb_size(sidebar_w, thumb_size, aspect, s);
+    Rect::new(
+        row.x + 8.0 * s + ((slot_w - w) / 2.0).max(0.0),
+        row.y + 6.0 * s,
+        w,
+        h,
+    )
+}
+
+/// Variable row height (physical px, incl. the 6px inter-row gap)
+/// for one playlist item: thumbnail at native aspect + text lines.
+pub fn sidebar_row_height(
+    sidebar_w: f32,
+    thumb_size: ThumbSize,
+    show_filename: bool,
+    show_file_size: bool,
+    aspect: Option<f32>,
+    scale: f32,
+) -> f32 {
+    let s = sane_scale(scale);
+    let (_, thumb_h) = sidebar_thumb_size(sidebar_w, thumb_size, aspect, s);
+    let text_h = (if show_filename { 25.0 } else { 0.0 }
+        + if show_file_size { 20.0 } else { 0.0 })
+        * s;
+    if thumb_size.stacked() {
+        // gap3 + pad6 + thumb + (4 + text) + pad6 + gap3
+        thumb_h + text_h + if text_h > 0.0 { 22.0 * s } else { 18.0 * s }
+    } else {
+        (thumb_h + 18.0 * s)
+            .max(text_h + 16.0 * s)
+            .max(44.0 * s)
+    }
+}
+
+/// Total list content height for variable row heights.
+pub fn sidebar_content_h(row_heights: &[f32]) -> f32 {
+    row_heights.iter().map(|h| h.max(1.0)).sum()
+}
+
+/// Top offset of row `index` within the list content.
+pub fn sidebar_row_top(row_heights: &[f32], index: usize) -> f32 {
+    row_heights.iter().take(index).map(|h| h.max(1.0)).sum()
+}
+
 pub fn sidebar_item_at(
     sidebar: Rect,
     scroll_px: f32,
     px: f32,
     py: f32,
-    count: usize,
+    row_heights: &[f32],
     scale: f32,
-    row_h_logical: f32,
 ) -> Option<usize> {
     let header = sidebar_header_h(scale);
     if !sidebar.contains(px, py) || py < sidebar.y + header {
@@ -304,12 +409,15 @@ pub fn sidebar_item_at(
     if rel < 0.0 {
         return None;
     }
-    let idx = (rel / sidebar_row_h(row_h_logical, scale)) as usize;
-    if idx < count {
-        Some(idx)
-    } else {
-        None
+    let mut top = 0.0f32;
+    for (i, h) in row_heights.iter().enumerate() {
+        let h = h.max(1.0);
+        if rel < top + h {
+            return Some(i);
+        }
+        top += h;
     }
+    None
 }
 
 /// Scroll offset that keeps `index` visible inside the sidebar list area.
@@ -317,28 +425,33 @@ pub fn scroll_to_visible(
     sidebar: Rect,
     scroll_px: f32,
     index: usize,
-    count: usize,
+    row_heights: &[f32],
     scale: f32,
-    row_h_logical: f32,
 ) -> f32 {
-    let item_h = sidebar_row_h(row_h_logical, scale);
+    if index >= row_heights.len() {
+        return clamp_scroll(sidebar, scroll_px, row_heights, scale);
+    }
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
-    let max_scroll = ((count as f32 * item_h) - view_h).max(0.0);
-    let top = index as f32 * item_h;
-    let bottom = top + item_h;
+    let top = sidebar_row_top(row_heights, index);
+    let bottom = top + row_heights[index].max(1.0);
     let mut s = scroll_px;
     if top < s {
         s = top;
     } else if bottom > s + view_h {
-        s = bottom - view_h;
+        // A row taller than the viewport pins its top instead.
+        s = if bottom - top > view_h { top } else { bottom - view_h };
     }
-    s.clamp(0.0, max_scroll)
+    clamp_scroll(sidebar, s, row_heights, scale)
 }
 
-pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32, row_h_logical: f32) -> f32 {
+pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, row_heights: &[f32], scale: f32) -> f32 {
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
-    let max_scroll = ((count as f32 * sidebar_row_h(row_h_logical, scale)) - view_h).max(0.0);
-    scroll_px.clamp(0.0, max_scroll)
+    let max_scroll = (sidebar_content_h(row_heights) - view_h).max(0.0);
+    if scroll_px.is_finite() {
+        scroll_px.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    }
 }
 
 /// Inclusive-exclusive sidebar rows intersecting the list viewport.
@@ -348,19 +461,37 @@ pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32, row
 pub fn sidebar_visible_range(
     sidebar: Rect,
     scroll_px: f32,
-    count: usize,
+    row_heights: &[f32],
     scale: f32,
-    row_h_logical: f32,
 ) -> std::ops::Range<usize> {
+    let count = row_heights.len();
     if count == 0 {
         return 0..0;
     }
-    let item_h = sidebar_row_h(row_h_logical, scale).max(1.0);
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
-    let scroll = clamp_scroll(sidebar, scroll_px, count, scale, row_h_logical);
-    let first = ((scroll / item_h).floor() as usize).min(count - 1);
-    let last = (((scroll + view_h) / item_h).ceil() as usize).clamp(first + 1, count);
-    first..last
+    let scroll = clamp_scroll(sidebar, scroll_px, row_heights, scale);
+    let mut top = 0.0f32;
+    let mut first = count - 1;
+    let mut last = count;
+    for (i, h) in row_heights.iter().enumerate() {
+        let h = h.max(1.0);
+        if top + h > scroll {
+            first = i;
+            // Continue to find the first row starting past the view.
+            let mut t = top;
+            last = count;
+            for (j, hj) in row_heights.iter().enumerate().skip(i) {
+                if t >= scroll + view_h {
+                    last = j;
+                    break;
+                }
+                t += hj.max(1.0);
+            }
+            break;
+        }
+        top += h;
+    }
+    first..last.max(first + 1).min(count)
 }
 
 /// Right-edge sidebar scrollbar geometry in the same coordinate
@@ -370,15 +501,13 @@ pub fn sidebar_visible_range(
 pub fn sidebar_scrollbar(
     sidebar: Rect,
     scroll_px: f32,
-    count: usize,
+    row_heights: &[f32],
     scale: f32,
-    row_h_logical: f32,
 ) -> Option<(Rect, Rect, Rect)> {
     let s = sane_scale(scale);
-    let item_h = sidebar_row_h(row_h_logical, scale);
-    let content_h = count as f32 * item_h;
+    let content_h = sidebar_content_h(row_heights);
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
-    if count == 0 || content_h <= view_h + 0.5 || view_h <= 0.0 {
+    if row_heights.is_empty() || content_h <= view_h + 0.5 || view_h <= 0.0 {
         return None;
     }
     let track = Rect::new(
@@ -395,7 +524,7 @@ pub fn sidebar_scrollbar(
         .clamp((36.0 * s).min(track.h), track.h);
     let travel = (track.h - thumb_h).max(0.0);
     let frac = if max_scroll > 0.0 {
-        clamp_scroll(sidebar, scroll_px, count, scale, row_h_logical) / max_scroll
+        clamp_scroll(sidebar, scroll_px, row_heights, scale) / max_scroll
     } else {
         0.0
     };
@@ -415,18 +544,16 @@ pub fn sidebar_scrollbar(
 pub fn sidebar_scroll_from_thumb_top(
     sidebar: Rect,
     thumb_top: f32,
-    count: usize,
+    row_heights: &[f32],
     scale: f32,
-    row_h_logical: f32,
 ) -> f32 {
     let Some((track, thumb, _)) =
-        sidebar_scrollbar(sidebar, 0.0, count, scale, row_h_logical)
+        sidebar_scrollbar(sidebar, 0.0, row_heights, scale)
     else {
         return 0.0;
     };
-    let item_h = sidebar_row_h(row_h_logical, scale);
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
-    let max_scroll = ((count as f32 * item_h) - view_h).max(0.0);
+    let max_scroll = (sidebar_content_h(row_heights) - view_h).max(0.0);
     let travel = (track.h - thumb.h).max(0.0);
     if travel <= 0.0 || max_scroll <= 0.0 {
         return 0.0;
@@ -611,25 +738,6 @@ pub fn framedrop_mode(speed: f64) -> &'static str {
         "decoder+vo"
     } else {
         "vo"
-    }
-}
-
-/// Center-crop source rect that fills `dest` exactly (cover):
-/// the drawn image covers the whole thumbnail box with no bars
-/// and no stretching; only the overflowing axis is cropped,
-/// symmetrically. Coordinates are in source-image pixels.
-pub fn cover_source_rect(dest: Rect, src_w: f32, src_h: f32) -> Rect {
-    if dest.w <= 0.0 || dest.h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
-        return Rect::new(0.0, 0.0, src_w.max(0.0), src_h.max(0.0));
-    }
-    let dest_aspect = dest.w / dest.h;
-    let src_aspect = src_w / src_h;
-    if src_aspect > dest_aspect {
-        let w = src_h * dest_aspect;
-        Rect::new((src_w - w) / 2.0, 0.0, w, src_h)
-    } else {
-        let h = src_w / dest_aspect;
-        Rect::new(0.0, (src_h - h) / 2.0, src_w, h)
     }
 }
 
@@ -891,14 +999,21 @@ mod tests {
     #[test]
     fn sidebar_hit_and_scroll() {
         let sb = Rect::new(1000.0, 76.0, 340.0, 600.0);
-        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 5.0, 20, 1.0, SIDEBAR_ITEM_H), Some(0));
-        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 80.0, 20, 1.0, SIDEBAR_ITEM_H), None); // header
-        assert_eq!(sidebar_item_at(sb, 0.0, 100.0, 300.0, 20, 1.0, SIDEBAR_ITEM_H), None); // outside
-        let s = scroll_to_visible(sb, 0.0, 19, 20, 1.0, SIDEBAR_ITEM_H);
+        // Variable heights: alternating short/tall rows.
+        let heights: Vec<f32> = (0..20).map(|i| if i % 2 == 0 { 60.0 } else { 180.0 }).collect();
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 5.0, &heights, 1.0), Some(0));
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 65.0, &heights, 1.0), Some(1));
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 80.0, &heights, 1.0), None); // header
+        assert_eq!(sidebar_item_at(sb, 0.0, 100.0, 300.0, &heights, 1.0), None); // outside
+        let s = scroll_to_visible(sb, 0.0, 19, &heights, 1.0);
         assert!(s > 0.0);
-        assert_eq!(sidebar_item_at(sb, s, 1100.0, sb.bottom() - 5.0, 20, 1.0, SIDEBAR_ITEM_H), Some(19));
-        assert_eq!(clamp_scroll(sb, 1e9, 20, 1.0, SIDEBAR_ITEM_H), s);
-        assert_eq!(clamp_scroll(sb, -5.0, 20, 1.0, SIDEBAR_ITEM_H), 0.0);
+        assert_eq!(sidebar_item_at(sb, s, 1100.0, sb.bottom() - 5.0, &heights, 1.0), Some(19));
+        assert_eq!(clamp_scroll(sb, 1e9, &heights, 1.0), s);
+        assert_eq!(clamp_scroll(sb, -5.0, &heights, 1.0), 0.0);
+        // Visible range follows variable heights.
+        let range = sidebar_visible_range(sb, 0.0, &heights, 1.0);
+        assert_eq!(range.start, 0);
+        assert!(range.end < 20);
     }
 
     #[test]
@@ -907,15 +1022,16 @@ mod tests {
         let sb = Rect::new(2000.0, 152.0, 680.0, 1200.0);
         let header = sidebar_header_h(2.0);
         assert_eq!(header, SIDEBAR_HEADER_H * 2.0);
-        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + 10.0, 20, 2.0, SIDEBAR_ITEM_H), Some(0));
+        let heights = vec![SIDEBAR_ITEM_H * 2.0; 20];
+        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + 10.0, &heights, 2.0), Some(0));
         assert_eq!(
-            sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + SIDEBAR_ITEM_H * 2.0 + 10.0, 20, 2.0, SIDEBAR_ITEM_H),
+            sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + SIDEBAR_ITEM_H * 2.0 + 10.0, &heights, 2.0),
             Some(1)
         );
-        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header - 2.0, 20, 2.0, SIDEBAR_ITEM_H), None);
-        let s = scroll_to_visible(sb, 0.0, 19, 20, 2.0, SIDEBAR_ITEM_H);
-        assert_eq!(sidebar_item_at(sb, s, 2200.0, sb.bottom() - 10.0, 20, 2.0, SIDEBAR_ITEM_H), Some(19));
-        assert_eq!(clamp_scroll(sb, 1e9, 20, 2.0, SIDEBAR_ITEM_H), s);
+        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header - 2.0, &heights, 2.0), None);
+        let s = scroll_to_visible(sb, 0.0, 19, &heights, 2.0);
+        assert_eq!(sidebar_item_at(sb, s, 2200.0, sb.bottom() - 10.0, &heights, 2.0), Some(19));
+        assert_eq!(clamp_scroll(sb, 1e9, &heights, 2.0), s);
         // Bad scale values fall back to 1.0.
         assert_eq!(sane_scale(0.0), 1.0);
         assert_eq!(sane_scale(f32::NAN), 1.0);
@@ -1008,53 +1124,65 @@ mod tests {
     }
 
     #[test]
-    fn cover_source_rect_center_crops_to_fill() {
-        let dest = Rect::new(10.0, 20.0, 300.0, 120.0); // 2.5:1 thumb box
-        // 16:9 source is taller than the box: crop top/bottom,
-        // keep full width, crop is vertically centered.
-        let r = cover_source_rect(dest, 1920.0, 1080.0);
-        assert_eq!((r.x, r.w), (0.0, 1920.0));
-        assert!((r.h - 768.0).abs() < 0.01);
-        assert!((r.y - (1080.0 - r.h) / 2.0).abs() < 0.01);
-        assert!((r.w / r.h - dest.w / dest.h).abs() < 0.001);
-        // Portrait source in a wide box: crop top/bottom harder.
-        let r = cover_source_rect(dest, 1080.0, 1920.0);
-        assert_eq!((r.x, r.w), (0.0, 1080.0));
-        assert!((r.h - 432.0).abs() < 0.01);
-        assert!((r.y - 744.0).abs() < 0.01);
-        // Source wider than dest: crop left/right symmetrically.
-        let r = cover_source_rect(Rect::new(0.0, 0.0, 100.0, 300.0), 480.0, 480.0);
-        assert_eq!((r.y, r.h), (0.0, 480.0));
-        assert!((r.w - 160.0).abs() < 0.01 && (r.x - 160.0).abs() < 0.01);
-        // Degenerate inputs return the full source.
-        assert_eq!(cover_source_rect(dest, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0));
+    fn thumb_keeps_native_aspect_whole_frame() {
+        // Stacked Huge, sidebar 500 wide: content width 456.
+        // 16:9 -> height exactly width/aspect, whole frame.
+        let (w, h) = sidebar_thumb_size(500.0, ThumbSize::Huge, Some(16.0 / 9.0), 1.0);
+        assert!((w - 456.0).abs() < 0.01);
+        assert!((h - 456.0 * 9.0 / 16.0).abs() < 0.01);
+        assert!((w / h - 16.0 / 9.0).abs() < 0.001);
+        // 4:3 and 21:9 likewise exact.
+        for aspect in [4.0 / 3.0, 21.0 / 9.0] {
+            let (w, h) = sidebar_thumb_size(500.0, ThumbSize::Huge, Some(aspect), 1.0);
+            assert!((w / h - aspect).abs() < 0.001, "aspect {aspect}");
+            assert!((w - 456.0).abs() < 0.01);
+        }
+        // Portrait 9:16 hits the height cap: both axes shrink
+        // together, aspect still exact, never cropped/stretched.
+        let (w, h) = sidebar_thumb_size(500.0, ThumbSize::Huge, Some(9.0 / 16.0), 1.0);
+        assert_eq!(h, 420.0);
+        assert!((w / h - 9.0 / 16.0).abs() < 0.001);
+        assert!(w < 456.0);
+        // Unknown aspect: 16:9 placeholder.
+        let (w, h) = sidebar_thumb_size(500.0, ThumbSize::Huge, None, 1.0);
+        assert!((w / h - 16.0 / 9.0).abs() < 0.001);
+        // Row height grows with portrait, shrinks with ultrawide.
+        let wide = sidebar_row_height(500.0, ThumbSize::Huge, true, true, Some(21.0 / 9.0), 1.0);
+        let std = sidebar_row_height(500.0, ThumbSize::Huge, true, true, Some(16.0 / 9.0), 1.0);
+        let tall = sidebar_row_height(500.0, ThumbSize::Huge, true, true, Some(9.0 / 16.0), 1.0);
+        assert!(wide < std && std < tall);
+        // Side-by-side sizes keep native aspect too.
+        let (w, h) = sidebar_thumb_size(500.0, ThumbSize::Medium, Some(4.0 / 3.0), 1.0);
+        assert_eq!(w, 80.0);
+        assert!((h - 60.0).abs() < 0.01);
     }
 
     #[test]
     fn sidebar_scrollbar_geometry_and_drag_mapping() {
         let sb = Rect::new(1000.0, 76.0, 340.0, 600.0);
         // Everything fits: no scrollbar.
-        assert!(sidebar_scrollbar(sb, 0.0, 3, 1.0, SIDEBAR_ITEM_H).is_none());
+        assert!(sidebar_scrollbar(sb, 0.0, &[SIDEBAR_ITEM_H; 3], 1.0).is_none());
+        let heights = vec![178.0; 1164];
         // 1164 rows: thumb is minimum-size, pinned top at scroll 0
         // and bottom at max scroll; drag mapping round-trips.
         let (track, thumb, hit) =
-            sidebar_scrollbar(sb, 0.0, 1164, 1.0, 178.0).unwrap();
+            sidebar_scrollbar(sb, 0.0, &heights, 1.0).unwrap();
         assert_eq!(thumb.y, track.y);
         assert_eq!(thumb.h, 36.0);
         assert!(hit.w > thumb.w && hit.contains(thumb.x + 1.0, thumb.y + 1.0));
-        let max = clamp_scroll(sb, 1e9, 1164, 1.0, 178.0);
-        let (_, thumb_end, _) = sidebar_scrollbar(sb, max, 1164, 1.0, 178.0).unwrap();
+        let max = clamp_scroll(sb, 1e9, &heights, 1.0);
+        let (_, thumb_end, _) = sidebar_scrollbar(sb, max, &heights, 1.0).unwrap();
         assert!((thumb_end.bottom() - track.bottom()).abs() < 0.01);
-        assert_eq!(sidebar_scroll_from_thumb_top(sb, track.y, 1164, 1.0, 178.0), 0.0);
-        assert!((sidebar_scroll_from_thumb_top(sb, thumb_end.y, 1164, 1.0, 178.0) - max).abs() < 0.01);
+        assert_eq!(sidebar_scroll_from_thumb_top(sb, track.y, &heights, 1.0), 0.0);
+        assert!((sidebar_scroll_from_thumb_top(sb, thumb_end.y, &heights, 1.0) - max).abs() < 0.01);
         // Out-of-range drags clamp instead of overscrolling.
-        assert_eq!(sidebar_scroll_from_thumb_top(sb, -9999.0, 1164, 1.0, 178.0), 0.0);
-        assert!((sidebar_scroll_from_thumb_top(sb, 99999.0, 1164, 1.0, 178.0) - max).abs() < 0.01);
+        assert_eq!(sidebar_scroll_from_thumb_top(sb, -9999.0, &heights, 1.0), 0.0);
+        assert!((sidebar_scroll_from_thumb_top(sb, 99999.0, &heights, 1.0) - max).abs() < 0.01);
         // Visible range is a small window, not the whole folder.
-        let range = sidebar_visible_range(sb, 0.0, 1164, 1.0, 178.0);
+        let range = sidebar_visible_range(sb, 0.0, &heights, 1.0);
         assert_eq!(range.start, 0);
         assert!(range.end - range.start <= 5);
-        let range = sidebar_visible_range(sb, max, 1164, 1.0, 178.0);
+        let range = sidebar_visible_range(sb, max, &heights, 1.0);
         assert_eq!(range.end, 1164);
     }
 

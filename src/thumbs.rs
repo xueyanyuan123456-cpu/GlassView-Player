@@ -935,11 +935,11 @@ mod win {
 
             let duration = self.get_double("duration").filter(|d| *d > 0.0);
             let target = match duration {
-                // 10% in, clamped to 1..=5 s: representative enough
-                // without a long HDD seek into the file. For very
-                // short files the lower clamp shrinks so we never
-                // seek past the end.
-                Some(d) => (d * 0.1).clamp(1.0f64.min(d * 0.5), 5.0),
+                // 40% into the video (user spec): past intros /
+                // logos that dominate the first frames. Keyframe
+                // seek below lands near it, exactness not needed.
+                // Clamped inside the file for very short clips.
+                Some(d) => (d * 0.4).clamp(0.0, (d - 0.1).max(0.0)),
                 None => 1.0,
             };
 
