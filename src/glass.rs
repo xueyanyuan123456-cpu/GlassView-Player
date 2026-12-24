@@ -122,6 +122,12 @@ pub struct Panel {
     pub visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
     pub rect: Rect, // current layout rect in client coordinates
+    name: &'static str,
+    log_path: std::path::PathBuf,
+    /// Bitmask of DComp failure kinds already logged for this
+    /// panel, so a persistent failure is recorded once instead
+    /// of flooding app.log on every settle/toggle.
+    logged_failures: std::cell::Cell<u8>,
 }
 
 /// Text formats for one DPI scale. The *_ellipsis variants are
@@ -794,6 +800,15 @@ impl GlassRenderer {
             fg,
             s,
         );
+        // Header close (x) button; geometry shared with hit
+        // testing via ui::settings_close_rect (panel-local here).
+        let close = ui::settings_close_rect(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+        if snap.hover == Hit::SettingsClose || snap.pressed == Hit::SettingsClose {
+            self.fill_rounded(close, close.h / 2.0, ink(0.08));
+        }
+        let (cx, cy, g) = (close.x + close.w / 2.0, close.y + close.h / 2.0, 6.0 * s);
+        self.line(cx - g, cy - g, cx + g, cy + g, fg, 1.8 * s);
+        self.line(cx + g, cy - g, cx - g, cy + g, fg, 1.8 * s);
         let rows: [(&str, String, &str); ui::SETTINGS_ROWS] = [
             ("长按→键倍速", format!("{:.2}x", snap.hold_speed), "点击切换"),
             ("方向键快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换"),
@@ -985,13 +1000,13 @@ impl GlassRenderer {
             ink(0.10),
             1.0 * s,
         );
-        let row_h = 23.0 * s; // 21 rows fit the 548px panel
+        // Adaptive row height: every row always fits; the old
+        // fixed 23px silently truncated bottom rows on short
+        // windows / scale > 1 (ui::stats_row_h).
+        let row_h = ui::stats_row_h(rect.h, lines.len(), s);
         let label_w = 108.0 * s;
         for (i, (label, value)) in lines.iter().enumerate() {
             let y = 50.0 * s + i as f32 * row_h;
-            if y + row_h > rect.h - 8.0 * s {
-                break;
-            }
             self.text(
                 label,
                 Rect::new(18.0 * s, y, label_w, row_h),
@@ -1156,6 +1171,8 @@ pub fn create_panel(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     root: &IDCompositionVisual,
     rect: Rect,
+    name: &'static str,
+    log_path: std::path::PathBuf,
 ) -> windows::core::Result<Panel> {
     unsafe {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -1181,7 +1198,14 @@ pub fn create_panel(
         // (MSDN IDCompositionVisual::AddVisual). Panels must be on top
         // of the video visual, so insertAbove=FALSE here.
         root.AddVisual(&visual, false, None)?;
-        Ok(Panel { visual, swap_chain, rect })
+        Ok(Panel {
+            visual,
+            swap_chain,
+            rect,
+            name,
+            log_path,
+            logged_failures: std::cell::Cell::new(0),
+        })
     }
 }
 
@@ -1203,6 +1227,26 @@ impl Panel {
         }
         Ok(())
     }
+    /// Log a DComp failure once per kind per panel. Silent
+    /// failure here is what made ghost panels undiagnosable:
+    /// logic closed, pixels stayed, nothing in the log.
+    fn log_failure(&self, bit: u8, what: &str, err: &windows::core::Error) {
+        if self.logged_failures.get() & bit == 0 {
+            self.logged_failures.set(self.logged_failures.get() | bit);
+            append_log(
+                &self.log_path,
+                &format!("dcomp panel={} {what} failed: {err}", self.name),
+            );
+        }
+    }
+
+    /// Startup self-check: does this visual support the
+    /// IDCompositionVisual3 interface that opacity/visibility
+    /// depend on? Logged by the app for every panel.
+    pub fn visual3_ok(&self) -> bool {
+        self.visual.cast::<IDCompositionVisual3>().is_ok()
+    }
+
     pub fn set_offset(&self, x: f32, y: f32) {
         unsafe {
             // Clear any running animation first: a static value set
@@ -1210,29 +1254,45 @@ impl Panel {
             // by the compositor, leaving the visual at the
             // animation's end value (ghost panel: logic closed,
             // pixels still on screen — build #9 menu).
-            let _ = self.visual.SetOffsetX(None::<&IDCompositionAnimation>);
-            let _ = self.visual.SetOffsetY(None::<&IDCompositionAnimation>);
-            let _ = self.visual.SetOffsetX2(x);
-            let _ = self.visual.SetOffsetY2(y);
+            if let Err(e) = self.visual.SetOffsetX(None::<&IDCompositionAnimation>) {
+                self.log_failure(1, "clear offset-x animation", &e);
+            }
+            if let Err(e) = self.visual.SetOffsetY(None::<&IDCompositionAnimation>) {
+                self.log_failure(2, "clear offset-y animation", &e);
+            }
+            if let Err(e) = self.visual.SetOffsetX2(x) {
+                self.log_failure(4, "SetOffsetX2", &e);
+            }
+            if let Err(e) = self.visual.SetOffsetY2(y) {
+                self.log_failure(8, "SetOffsetY2", &e);
+            }
         }
     }
     pub fn set_opacity(&self, opacity: f32) {
-        if let Ok(visual2) = self.visual.cast::<IDCompositionVisual3>() {
-            unsafe {
-                let _ = visual2.SetOpacity(None::<&IDCompositionAnimation>);
-                let _ = visual2.SetOpacity2(opacity.clamp(0.0, 1.0));
-            }
+        match self.visual.cast::<IDCompositionVisual3>() {
+            Ok(visual3) => unsafe {
+                if let Err(e) = visual3.SetOpacity(None::<&IDCompositionAnimation>) {
+                    self.log_failure(16, "clear opacity animation", &e);
+                }
+                if let Err(e) = visual3.SetOpacity2(opacity.clamp(0.0, 1.0)) {
+                    self.log_failure(32, "SetOpacity2", &e);
+                }
+            },
+            Err(e) => self.log_failure(64, "cast IDCompositionVisual3 (opacity)", &e),
         }
     }
     /// Hard visibility switch, independent of opacity/animation
-    /// state. The settle path pins closed modal panels invisible
-    /// so a failed fade can never leave a ghost menu/settings
-    /// panel painted over the video.
+    /// state. Closed modal panels are pinned invisible
+    /// synchronously so a failed fade can never leave a ghost
+    /// settings/stats panel painted over the video.
     pub fn set_visible(&self, visible: bool) {
-        if let Ok(visual3) = self.visual.cast::<IDCompositionVisual3>() {
-            unsafe {
-                let _ = visual3.SetVisible(visible);
-            }
+        match self.visual.cast::<IDCompositionVisual3>() {
+            Ok(visual3) => unsafe {
+                if let Err(e) = visual3.SetVisible(visible) {
+                    self.log_failure(128, "SetVisible", &e);
+                }
+            },
+            Err(e) => self.log_failure(64, "cast IDCompositionVisual3 (visible)", &e),
         }
     }
 }
@@ -1284,13 +1344,14 @@ pub fn animate(
     from: f32,
     to: f32,
     duration_ms: u32,
+    log_path: &std::path::Path,
 ) {
     // Never swallow a failed animation silently: if setting the
     // animation or committing fails, pin the static final value so
     // visual state cannot diverge from logical state (the
     // "ghost menu" failure: closed in logic, still on screen).
     let set_static = |visual: &IDCompositionVisual| unsafe {
-        let _ = match prop {
+        let result = match prop {
             AnimProp::OffsetX => visual.SetOffsetX2(to),
             AnimProp::OffsetY => visual.SetOffsetY2(to),
             AnimProp::Opacity => match visual.cast::<IDCompositionVisual3>() {
@@ -1298,6 +1359,9 @@ pub fn animate(
                 Err(e) => Err(e),
             },
         };
+        if let Err(e) = result {
+            append_log(log_path, &format!("dcomp animate set_static failed: {e}"));
+        }
     };
     unsafe {
         match ease_out_animation(dcomp, from, to, duration_ms) {
@@ -1310,15 +1374,19 @@ pub fn animate(
                         Err(e) => Err(e),
                     },
                 };
-                if result.is_err() {
+                if let Err(e) = result {
+                    append_log(log_path, &format!("dcomp animate set failed: {e}"));
                     set_static(visual);
                 }
             }
             None => set_static(visual),
         }
-        if dcomp.Commit().is_err() {
+        if let Err(e) = dcomp.Commit() {
+            append_log(log_path, &format!("dcomp animate Commit failed: {e}"));
             set_static(visual);
-            let _ = dcomp.Commit();
+            if let Err(e) = dcomp.Commit() {
+                append_log(log_path, &format!("dcomp animate retry Commit failed: {e}"));
+            }
         }
     }
 }

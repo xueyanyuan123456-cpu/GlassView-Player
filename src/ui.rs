@@ -221,6 +221,7 @@ pub enum Hit {
     SidebarSort,
     SidebarClose,
     SettingsRow(usize),
+    SettingsClose,
     MenuItem(usize),
     SidebarResize,
     WinMin,
@@ -250,6 +251,39 @@ pub fn settings_header_h(scale: f32) -> f32 {
 }
 pub fn settings_row_h(scale: f32) -> f32 {
     SETTINGS_ROW_H * sane_scale(scale)
+}
+
+/// Settings header close (x) button rect, in the same coordinate
+/// space as `settings` (client coords in app, panel-local in
+/// glass when passed a local rect). Shared so drawing and hit
+/// testing can never disagree.
+pub fn settings_close_rect(settings: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    Rect::new(settings.right() - 50.0 * s, settings.y + 6.0 * s, 36.0 * s, 36.0 * s)
+}
+
+/// Playback speed cap (user decision: 4x dropped, max 3x).
+pub const MAX_SPEED: f64 = 3.0;
+
+pub fn clamp_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(0.25, MAX_SPEED)
+    } else {
+        1.0
+    }
+}
+
+/// F5 overlay row height: 23 logical px when they fit, otherwise
+/// shrunk so EVERY row fits the panel. The old fixed height
+/// silently truncated the bottom rows (speed/avsync/cache) on
+/// short windows or scale > 1.
+pub fn stats_row_h(panel_h: f32, rows: usize, scale: f32) -> f32 {
+    let s = sane_scale(scale);
+    if rows == 0 {
+        return 23.0 * s;
+    }
+    let avail = (panel_h - 58.0 * s).max(rows as f32);
+    (23.0 * s).min(avail / rows as f32)
 }
 
 pub fn sidebar_item_at(
@@ -375,6 +409,11 @@ pub enum ClickRoute {
     MenuDismiss,
     /// Settings open and click inside it (row index if on a row).
     Settings(Option<usize>),
+    /// Settings open and click on its header x button.
+    SettingsClose,
+    /// Settings open, click outside it: close settings only,
+    /// swallow the click (never pause / activate underneath).
+    SettingsDismiss,
     /// No modal panel claims the click.
     Normal,
 }
@@ -396,6 +435,9 @@ pub fn route_click(
         return ClickRoute::MenuDismiss;
     }
     if let Some(settings) = settings {
+        if settings_close_rect(settings, scale).contains(px, py) {
+            return ClickRoute::SettingsClose;
+        }
         if settings.contains(px, py) {
             let s = sane_scale(scale);
             let rel = py - settings.y - SETTINGS_HEADER_H * s;
@@ -407,6 +449,7 @@ pub fn route_click(
             };
             return ClickRoute::Settings(row);
         }
+        return ClickRoute::SettingsDismiss;
     }
     ClickRoute::Normal
 }
@@ -851,7 +894,7 @@ mod tests {
             route_click(None, Some(settings), settings.x + 50.0, settings.y + 10.0, 1.0),
             ClickRoute::Settings(None)
         );
-        assert_eq!(route_click(None, Some(settings), 10.0, 10.0, 1.0), ClickRoute::Normal);
+        assert_eq!(route_click(None, Some(settings), 10.0, 10.0, 1.0), ClickRoute::SettingsDismiss);
         assert_eq!(route_click(None, None, 10.0, 10.0, 1.0), ClickRoute::Normal);
         // Same overlap at 150% DPI.
         let s = 1.5;
@@ -945,6 +988,41 @@ mod tests {
         assert!(!drag_window_allowed(10.0, 1000.0, true));
         // Degenerate height never drags.
         assert!(!drag_window_allowed(0.0, 0.0, false));
+    }
+
+    #[test]
+    fn settings_close_and_dismiss_routing() {
+        let settings = Rect::new(700.0, 300.0, SETTINGS_W, SETTINGS_H);
+        let close = settings_close_rect(settings, 1.0);
+        assert_eq!(
+            route_click(None, Some(settings), close.x + close.w / 2.0, close.y + close.h / 2.0, 1.0),
+            ClickRoute::SettingsClose
+        );
+        // Anywhere outside the open settings panel dismisses it.
+        assert_eq!(
+            route_click(None, Some(settings), settings.x - 5.0, settings.y + 100.0, 1.0),
+            ClickRoute::SettingsDismiss
+        );
+    }
+
+    #[test]
+    fn stats_rows_never_truncate() {
+        // 22 rows in a short panel at 150% DPI: row height shrinks
+        // so header + all rows fit inside the panel.
+        for (h, rows, s) in [(548.0, 22, 1.0), (400.0, 22, 1.5), (300.0, 22, 2.0)] {
+            let row_h = stats_row_h(h, rows, s);
+            assert!(50.0 * s + rows as f32 * row_h <= h - 8.0 * s + 0.01,
+                "rows must fit: h={h} rows={rows} s={s} row_h={row_h}");
+        }
+        assert_eq!(stats_row_h(548.0, 10, 1.0), 23.0);
+    }
+
+    #[test]
+    fn speed_capped_at_3x() {
+        assert_eq!(clamp_speed(4.0), 3.0);
+        assert_eq!(clamp_speed(3.0), 3.0);
+        assert_eq!(clamp_speed(1.0), 1.0);
+        assert_eq!(clamp_speed(f64::NAN), 1.0);
     }
 
     #[test]

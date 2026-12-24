@@ -190,7 +190,10 @@ impl Settings {
 
     /// Clamp values coming from disk / UI into sane ranges.
     pub fn sanitized(mut self) -> Self {
-        self.hold_speed = self.hold_speed.clamp(0.25, 8.0);
+        // Speed cap is 3x (user decision build #13: 4x could not be
+        // made smooth on this hardware); old configs with 4.0
+        // migrate down here on load.
+        self.hold_speed = self.hold_speed.clamp(0.25, 3.0);
         self.click_seek_seconds = self.click_seek_seconds.clamp(0.5, 120.0);
         self.sidebar_width_px = self.sidebar_width_px.clamp(200, 640);
         self.volume = self.volume.clamp(0.0, 130.0);
@@ -216,7 +219,7 @@ mod tests {
             ..Settings::default()
         }
         .sanitized();
-        assert_eq!(s.hold_speed, 8.0);
+        assert_eq!(s.hold_speed, 3.0);
         assert_eq!(s.click_seek_seconds, 0.5);
         assert_eq!(s.sidebar_width_px, 200);
         assert_eq!(s.volume, 130.0);

@@ -179,6 +179,18 @@ struct App {
     stats_refreshed: Option<Instant>,
     drag_mode: DragMode,
     speed: f64,
+    /// framedrop mode last sent to mpv; set_speed only sends
+    /// the command when the mode actually changes (flipping it
+    /// mid-GOP on every speed change stuttered).
+    framedrop_mode: &'static str,
+    /// Progress-bar drag preview position (seconds). While
+    /// dragging, only the bar/time label move; the exact seek
+    /// fires once on release (HDD: per-mousemove exact seeks
+    /// thrashed the head). None when not dragging.
+    seek_preview: Option<f64>,
+    /// mpv property names whose read error was already logged
+    /// for the F5 overlay (first failure only, no log flood).
+    stats_rc_logged: std::cell::RefCell<std::collections::HashSet<&'static str>>,
     sidebar_anim: Option<AnimState>,
     settle_at: Option<Instant>,
     logged_no_glass: std::cell::Cell<bool>,
@@ -372,11 +384,15 @@ impl App {
                 None
             }
         };
-        let make_panel = |name: &str, rect: ui::Rect| match glass::create_panel(
-            &dcomp_device, &factory, &device, &root_visual, rect,
+        let make_panel = |name: &'static str, rect: ui::Rect| match glass::create_panel(
+            &dcomp_device, &factory, &device, &root_visual, rect, name, log_path.clone(),
         ) {
             Ok(panel) => {
-                glass::append_log(&log_path, &format!("panel {name} created"));
+                // Startup self-check: opacity/visibility need
+                // IDCompositionVisual3; if QI fails here, ghost
+                // panels are guaranteed and the log must say so.
+                glass::append_log(&log_path, &format!(
+                    "panel {name} created visual3_ok={}", panel.visual3_ok()));
                 Some(panel)
             }
             Err(e) => {
@@ -391,12 +407,14 @@ impl App {
         let panel_stats = make_panel("stats", layout.stats);
         if let Some(panel) = &panel_stats {
             panel.set_opacity(0.0);
+            panel.set_visible(false);
         }
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
         if let Some(panel) = &panel_settings {
             panel.set_opacity(0.0);
+            panel.set_visible(false);
         }
         if !settings.sidebar_visible {
             if let Some(panel) = &panel_sidebar {
@@ -404,7 +422,9 @@ impl App {
                 panel.set_opacity(0.0);
             }
         }
-        unsafe { let _ = dcomp_device.Commit(); }
+        if let Err(e) = unsafe { dcomp_device.Commit() } {
+            glass::append_log(&log_path, &format!("dcomp initial Commit failed: {e}"));
+        }
 
         Ok(Self {
             paths,
@@ -442,6 +462,9 @@ impl App {
             stats_refreshed: None,
             drag_mode: DragMode::None,
             speed: 1.0,
+            framedrop_mode: ui::framedrop_mode(1.0),
+            seek_preview: None,
+            stats_rc_logged: std::cell::RefCell::new(std::collections::HashSet::new()),
             sidebar_anim: None,
             settle_at: None,
             logged_no_glass: std::cell::Cell::new(false),
@@ -547,6 +570,22 @@ impl App {
             ("video-sync", "display-resample".to_string()),
             ("framedrop", ui::framedrop_mode(self.speed).to_string()),
             ("interpolation", "no".to_string()),
+            // Resident scaletempo2: mpv's pitch correction
+            // otherwise inserts/removes the filter at every
+            // speed!=1 transition, rebuilding the audio chain
+            // and stuttering video on hold-speed engage/release
+            // (mpv-skipsilence's documented fix). With it already
+            // in af, mpv does not insert a second copy.
+            ("af", "scaletempo2".to_string()),
+            // HDD: deep in-memory demuxer cache so seeks and
+            // high-speed playback ride RAM, not head seeks.
+            // cache-on-disk stays OFF (portable, no disk writes
+            // beyond the app folder's own logs/config).
+            ("cache", "yes".to_string()),
+            ("cache-on-disk", "no".to_string()),
+            ("demuxer-readahead-secs", "25".to_string()),
+            ("demuxer-max-bytes", "419430400".to_string()), // 400 MiB
+            ("demuxer-max-back-bytes", "104857600".to_string()), // 100 MiB
         ] {
             let rc = set_option(&api, handle, name, &value);
             if rc < 0 {
@@ -623,6 +662,8 @@ impl App {
         }
 
         self.mpv = Some(MpvPlayer { loaded, handle, render });
+        glass::append_log(&log_path, &format!(
+            "mpv af chain: {}", self.get_property_string("af").unwrap_or_else(|| "<unavailable>".into())));
         self.apply_playback_mode();
         self.set_volume(self.settings.volume);
         if self.settings.muted {
@@ -655,6 +696,18 @@ impl App {
             }
         }
         false
+    }
+
+    fn log(&self, msg: &str) {
+        glass::append_log(&self.paths.logs.join("app.log"), msg);
+    }
+
+    /// DComp Commit with failure logging. A silently failed
+    /// Commit is exactly how closed panels stayed on screen.
+    fn commit_dcomp(&self, context: &str) {
+        if let Err(e) = unsafe { self.dcomp_device.Commit() } {
+            self.log(&format!("dcomp Commit failed ({context}): {e}"));
+        }
     }
 
     fn set_property_double(&self, name: &str, value: f64) {
@@ -690,8 +743,15 @@ impl App {
     }
 
     fn get_property_double(&self, name: &str) -> Option<f64> {
-        let mpv = self.mpv.as_ref()?;
-        let n = CString::new(name).ok()?;
+        self.get_property_double_rc(name).0
+    }
+
+    /// Same read, but also returns the mpv return code so the
+    /// F5 overlay can log WHY a value shows as missing
+    /// (unavailable vs unknown property) instead of a bare dash.
+    fn get_property_double_rc(&self, name: &str) -> (Option<f64>, i32) {
+        let Some(mpv) = self.mpv.as_ref() else { return (None, -1) };
+        let Ok(n) = CString::new(name) else { return (None, -1) };
         let mut v: f64 = 0.0;
         let rc = unsafe {
             (mpv.loaded.api.get_property)(
@@ -701,11 +761,7 @@ impl App {
                 &mut v as *mut _ as *mut c_void,
             )
         };
-        if rc < 0 {
-            None
-        } else {
-            Some(v)
-        }
+        if rc < 0 { (None, rc) } else { (Some(v), rc) }
     }
 
     fn get_property_flag(&self, name: &str) -> bool {
@@ -727,8 +783,12 @@ impl App {
     }
 
     fn get_property_string(&self, name: &str) -> Option<String> {
-        let mpv = self.mpv.as_ref()?;
-        let n = CString::new(name).ok()?;
+        self.get_property_string_rc(name).0
+    }
+
+    fn get_property_string_rc(&self, name: &str) -> (Option<String>, i32) {
+        let Some(mpv) = self.mpv.as_ref() else { return (None, -1) };
+        let Ok(n) = CString::new(name) else { return (None, -1) };
         let mut ptr: *mut std::ffi::c_char = std::ptr::null_mut();
         let rc = unsafe {
             (mpv.loaded.api.get_property)(
@@ -739,18 +799,22 @@ impl App {
             )
         };
         if rc < 0 || ptr.is_null() {
-            return None;
+            return (None, rc);
         }
         let value = unsafe { std::ffi::CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned();
         unsafe { (mpv.loaded.api.free)(ptr as *mut c_void) };
-        if value.is_empty() { None } else { Some(value) }
+        if value.is_empty() { (None, rc) } else { (Some(value), rc) }
     }
 
     fn get_property_int(&self, name: &str) -> Option<i64> {
-        let mpv = self.mpv.as_ref()?;
-        let n = CString::new(name).ok()?;
+        self.get_property_int_rc(name).0
+    }
+
+    fn get_property_int_rc(&self, name: &str) -> (Option<i64>, i32) {
+        let Some(mpv) = self.mpv.as_ref() else { return (None, -1) };
+        let Ok(n) = CString::new(name) else { return (None, -1) };
         let mut v: i64 = 0;
         let rc = unsafe {
             (mpv.loaded.api.get_property)(
@@ -760,13 +824,26 @@ impl App {
                 &mut v as *mut _ as *mut c_void,
             )
         };
-        if rc < 0 { None } else { Some(v) }
+        if rc < 0 { (None, rc) } else { (Some(v), rc) }
+    }
+
+    /// Log an F5 property read failure the first time it happens
+    /// for that property (rc distinguishes unavailable from
+    /// unknown); later refreshes stay quiet.
+    fn log_stat_rc(&self, name: &'static str, rc: i32) {
+        if rc < 0 && self.stats_rc_logged.borrow_mut().insert(name) {
+            let text = match &self.mpv {
+                Some(mpv) => error_text(&mpv.loaded.api, rc),
+                None => "no mpv".to_string(),
+            };
+            self.log(&format!("stats property {name} unavailable rc={rc} {text}"));
+        }
     }
 
     /// F5 overlay data: everything mpv exposes that PotPlayer's
     /// overlay shows. Missing properties render as "—" rather
     /// than hiding the row, so the panel shape stays stable.
-    fn collect_stats(&self) -> Vec<(String, String)> {
+    fn collect_stats(&mut self) -> Vec<(String, String)> {
         let dash = || "—".to_string();
         let fps = |name: &str| match self.get_property_double(name) {
             Some(v) if v > 0.0 => format!("{v:.2} fps"),
@@ -782,10 +859,15 @@ impl App {
             }
             _ => dash(),
         };
-        let w = self.get_property_int("video-params/w")
-            .or_else(|| self.get_property_int("width"));
-        let h = self.get_property_int("video-params/h")
-            .or_else(|| self.get_property_int("height"));
+        // dw/dh are display dimensions (aspect-corrected);
+        // w/h are storage dimensions and misreport anamorphic
+        // or rotated video.
+        let (dw, rc) = self.get_property_int_rc("video-params/dw");
+        self.log_stat_rc("video-params/dw", rc);
+        let (dh, rc) = self.get_property_int_rc("video-params/dh");
+        self.log_stat_rc("video-params/dh", rc);
+        let w = dw.or_else(|| self.get_property_int("width"));
+        let h = dh.or_else(|| self.get_property_int("height"));
         let resolution = match (w, h) {
             (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w} × {h}"),
             _ => dash(),
@@ -796,7 +878,10 @@ impl App {
         let hwdec = self.get_property_string("hwdec-current")
             .map(|v| if v == "no" { "软解".to_string() } else { v })
             .unwrap_or_else(dash);
-        let drops = self.get_property_int("frame-drop-count");
+        let (drops, rc) = self.get_property_int_rc("frame-drop-count");
+        self.log_stat_rc("frame-drop-count", rc);
+        let (decoder_drops, rc) = self.get_property_int_rc("decoder-frame-drop-count");
+        self.log_stat_rc("decoder-frame-drop-count", rc);
         let mistimed = self.get_property_int("mistimed-frame-count");
         let audio_codec = self.get_property_string("audio-codec-name")
             .unwrap_or_else(dash);
@@ -834,21 +919,29 @@ impl App {
             )),
             ("容器帧率".into(), fps("container-fps")),
             ("实际帧率".into(), fps("estimated-vf-fps")),
-            ("显示刷新".into(), fps("display-fps")),
+            // display-fps is unavailable under vo=libmpv (it
+            // needs a real VO); estimated-display-fps is the
+            // value mpv actually paces display-resample with.
+            ("显示刷新".into(), fps("estimated-display-fps")),
             ("分辨率".into(), resolution),
             ("视频编码".into(), codec),
             ("视频码率".into(), bitrate("video-bitrate")),
             ("音频码率".into(), bitrate("audio-bitrate")),
             ("硬解".into(), hwdec),
-            ("丢帧".into(), match (drops, mistimed) {
-                (Some(d), Some(m)) => format!("{d}（mistimed {m}）"),
-                (Some(d), None) => format!("{d}"),
+            ("丢帧".into(), match (drops, decoder_drops, mistimed) {
+                (Some(d), Some(dd), Some(m)) => format!("{d}（解码 {dd}，mistimed {m}）"),
+                (Some(d), Some(dd), None) => format!("{d}（解码 {dd}）"),
+                (Some(d), None, Some(m)) => format!("{d}（mistimed {m}）"),
+                (Some(d), None, None) => format!("{d}"),
                 _ => dash(),
             }),
             ("音频编码".into(), audio_codec),
             ("采样率".into(), samplerate),
             ("声道".into(), channels),
-            ("播放速度".into(), format!("{:.2}x", self.speed)),
+            // Read speed back from mpv, not local state: if the
+            // two ever diverge the overlay must show mpv's truth.
+            ("播放速度".into(), format!("{:.2}x",
+                self.get_property_double("speed").unwrap_or(self.speed))),
             ("视频同步".into(), self.get_property_string("video-sync").unwrap_or_else(dash)),
             ("丢帧策略".into(), self.get_property_string("framedrop").unwrap_or_else(dash)),
             ("刷新率覆盖".into(), match self.get_property_double("display-fps-override") {
@@ -856,12 +949,17 @@ impl App {
                 _ => dash(),
             }),
             ("音视频同步".into(), avsync),
+            ("音频滤镜".into(), self.get_property_string("af").unwrap_or_else(dash)),
             ("缓存".into(), cache),
         ]
     }
 
     fn toggle_stats(&mut self) {
-        // Keyboard-initiated: instant, no animation (animate skill).
+        // Keyboard-initiated: instant, no animation (animate
+        // skill). Close is synchronous: apply_panel_offsets pins
+        // opacity 0 + SetVisible(false) + Commit in this call,
+        // so pixels cannot outlive the logical state.
+        let before = self.stats_open;
         self.stats_open = !self.stats_open;
         if self.stats_open {
             self.stats_lines = self.collect_stats();
@@ -869,6 +967,7 @@ impl App {
         }
         self.apply_panel_offsets();
         self.redraw_ui();
+        self.log(&format!("stats toggle {before} -> {}", self.stats_open));
     }
 
     fn load_file(&mut self, file: PathBuf) {
@@ -959,17 +1058,30 @@ impl App {
     }
 
     fn set_speed(&mut self, speed: f64) {
-        self.speed = speed;
-        self.set_property_double("speed", speed);
+        // Hard cap 3x at the single entry point, whatever the
+        // caller (menu cycle, hold-speed, restore) asks for.
+        let speed = ui::clamp_speed(speed);
         // Escalate framedrop with speed: above 1.5x the decoder
         // is the bottleneck, so drop there too instead of
-        // stalling audio/pacing (ui::framedrop_mode).
-        self.command(&format!("set framedrop {}", ui::framedrop_mode(speed)));
+        // stalling audio/pacing (ui::framedrop_mode). Only send
+        // when the mode actually changes, and send it BEFORE
+        // the speed change so the decoder is already dropping
+        // when the faster stream arrives; flipping framedrop
+        // mid-GOP on every call stuttered hold-speed transitions.
+        let mode = ui::framedrop_mode(speed);
+        if mode != self.framedrop_mode {
+            if self.command(&format!("set framedrop {mode}")) {
+                self.framedrop_mode = mode;
+            }
+        }
+        self.speed = speed;
+        self.set_property_double("speed", speed);
         // Thumbnail extraction is soft-decode on a background
         // thread; at high speed it competes for CPU with the
-        // decoder, so pause it until speed returns to normal.
+        // decoder, so pause it until speed returns to normal
+        // (and never resume it mid progress-drag).
         if let Some(worker) = &self.thumb_worker {
-            worker.set_paused(speed > 1.5);
+            worker.set_paused(speed > 1.5 || self.seek_preview.is_some());
         }
         self.redraw_control();
     }
@@ -1455,6 +1567,7 @@ impl App {
         let home = ui::Rect::new(0.0, 0.0, ui::MENU_W * self.scale, ui::menu_height(self.scale));
         let panel = match glass::create_panel(
             &self.dcomp_device, &self.factory, &self.device, &root, home,
+            "menu", self.paths.logs.join("app.log"),
         ) {
             Ok(panel) => panel,
             Err(e) => {
@@ -1465,7 +1578,7 @@ impl App {
         };
         panel.set_opacity(1.0);
         panel.set_visible(true);
-        unsafe { let _ = self.dcomp_device.Commit(); }
+        self.commit_dcomp("menu popup create");
         glass::append_log(&self.paths.logs.join("app.log"), "menu popup created");
         self.menu_popup = Some(MenuPopup { hwnd, _target: target, _root: root, panel });
         true
@@ -1476,8 +1589,7 @@ impl App {
         // hold-speed restore: same hygiene as before, but the
         // menu itself is now the popup HWND.
         if self.settings_open {
-            self.settings_open = false;
-            self.apply_panel_offsets();
+            self.set_settings_open(false, "menu open");
         }
         self.press = None;
         self.pressed_hit = Hit::None;
@@ -1521,9 +1633,9 @@ impl App {
                     rect.w.round() as i32, rect.h.round() as i32,
                     SWP_SHOWWINDOW | SWP_NOACTIVATE,
                 );
-                let _ = self.dcomp_device.Commit();
             }
         }
+        self.commit_dcomp("menu open");
         self.redraw_menu();
         if let Some(popup) = &self.menu_popup {
             unsafe {
@@ -1671,8 +1783,20 @@ impl App {
             self.close_menu();
             return;
         }
+        // Settings open: a click outside the panel closes it
+        // and is swallowed whole (no pause, no control under
+        // it fires). Previously the route result was computed
+        // and discarded, so point-outside did nothing and the
+        // panel felt stuck.
         let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
-        let _ = ui::route_click(None, settings_rect, x as f32, y as f32, self.scale);
+        if ui::route_click(None, settings_rect, x as f32, y as f32, self.scale)
+            == ui::ClickRoute::SettingsDismiss
+        {
+            self.swallow_left_up = true;
+            self.press = None;
+            self.set_settings_open(false, "click outside");
+            return;
+        }
         let hit = self.hit_test(x as f32, y as f32);
         let on_top_panel = hit == Hit::Panel
             && (self.layout.capsule.contains(x as f32, y as f32)
@@ -1829,6 +1953,7 @@ impl App {
     /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
         self.close_menu();
+        self.cancel_seek_preview();
         self.press = None;
         self.pressed_hit = Hit::None;
         self.drag_mode = DragMode::None;
@@ -1845,7 +1970,11 @@ impl App {
     fn snapshot(&self) -> UiSnapshot<'_> {
         UiSnapshot {
             paused: self.get_property_flag("pause"),
-            pos: self.get_property_double("time-pos").unwrap_or(0.0),
+            // While dragging the progress bar the bar/label show
+            // the pointer's preview position, not mpv's (the
+            // seek only fires on release).
+            pos: self.seek_preview
+                .unwrap_or_else(|| self.get_property_double("time-pos").unwrap_or(0.0)),
             dur: self.get_property_double("duration").unwrap_or(0.0),
             volume: self.settings.volume,
             muted: self.settings.muted,
@@ -1946,7 +2075,7 @@ impl App {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
         }
-        unsafe { let _ = self.dcomp_device.Commit(); }
+        self.commit_dcomp("apply panel offsets");
     }
 
     /// Arm the settle safety net, keeping the EARLIEST deadline:
@@ -1973,20 +2102,20 @@ impl App {
             .unwrap_or(self.layout.control_bar.y + 28.0 * self.scale);
         let to_y = self.layout.control_bar.y;
         if let Some(panel) = &self.panel_control {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS);
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
         self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(panel) = &self.panel_window {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if self.settings.sidebar_visible {
             if let Some(panel) = &self.panel_sidebar {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
         }
         self.redraw_ui();
@@ -2000,19 +2129,19 @@ impl App {
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
         let to_y = self.layout.control_bar.y + 28.0 * self.scale;
         if let Some(panel) = &self.panel_control {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS);
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
         self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(panel) = &self.panel_window {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(panel) = &self.panel_sidebar {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
     }
 
@@ -2027,10 +2156,10 @@ impl App {
         let to = if self.settings.sidebar_visible { shown_x } else { hidden_x };
         if let Some(panel) = &self.panel_sidebar {
             // Drawer: slides along its own axis, exits the way it entered.
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
                 if self.settings.sidebar_visible { 0.0 } else { 1.0 },
-                if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS);
+                if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
         self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
@@ -2038,25 +2167,41 @@ impl App {
     }
 
     fn toggle_settings(&mut self) {
-        if !self.settings_open {
+        self.set_settings_open(!self.settings_open, "toggle");
+    }
+
+    /// Single entry for settings visibility. CLOSE IS
+    /// SYNCHRONOUS: opacity 0 + SetVisible(false) + Commit in
+    /// this call, no fade-out, no settle timer — the old
+    /// fade+settle path is what left a ghost panel that
+    /// swallowed clicks while logic said closed. Open keeps a
+    /// short fade-in (occasional popover, emil-design-eng) but
+    /// visibility is pinned true first. Every transition logs.
+    fn set_settings_open(&mut self, open: bool, reason: &str) {
+        let before = self.settings_open;
+        if open && !before {
             // Mutual exclusion: opening settings closes the menu.
             self.close_menu();
         }
-        self.settings_open = !self.settings_open;
+        self.settings_open = open;
         self.show_ui();
-        if self.settings_open {
+        if open {
             if let Some(panel) = &self.panel_settings {
+                panel.set_offset(self.layout.settings.x, self.layout.settings.y);
                 panel.set_visible(true);
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
+                    0.0, 1.0, motion::POPOVER_MS, &self.paths.logs.join("app.log"));
             }
+            self.commit_dcomp("settings open");
+            // Settle remains only as an entrance safety net.
+            self.arm_settle(motion::POPOVER_MS as u64 + 60);
+        } else if let Some(panel) = &self.panel_settings {
+            panel.set_opacity(0.0);
+            panel.set_visible(false);
+            self.commit_dcomp("settings close");
         }
-        if let Some(panel) = &self.panel_settings {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
-                if self.settings_open { 0.0 } else { 1.0 },
-                if self.settings_open { 1.0 } else { 0.0 }, motion::POPOVER_MS);
-        }
-        // Same ghost-panel guard as the menu.
-        self.arm_settle(motion::POPOVER_MS as u64 + 60);
         self.redraw_ui();
+        self.log(&format!("settings {before} -> {open} ({reason})"));
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Hit {
@@ -2075,6 +2220,10 @@ impl App {
                     None => Hit::Panel,
                 };
             }
+            ui::ClickRoute::SettingsClose => return Hit::SettingsClose,
+            // Pointer outside the open settings panel: no hover
+            // highlight underneath; the click will dismiss only.
+            ui::ClickRoute::SettingsDismiss => return Hit::None,
             // Menu open, pointer outside it: no hover highlight on
             // anything underneath (modal menu).
             ui::ClickRoute::MenuDismiss => return Hit::None,
@@ -2189,7 +2338,7 @@ impl App {
     fn settings_row_activate(&mut self, row: usize) {
         match row {
             0 => {
-                const V: [f64; 5] = [1.5, 2.0, 2.5, 3.0, 4.0];
+                const V: [f64; 4] = [1.5, 2.0, 2.5, 3.0]; // cap 3x
                 let i = V.iter().position(|v| (*v - self.settings.hold_speed).abs() < 0.01).unwrap_or(1);
                 self.settings.hold_speed = V[(i + 1) % V.len()];
             }
@@ -2250,6 +2399,11 @@ impl App {
             }
             Hit::Progress => {
                 self.drag_mode = DragMode::Progress;
+                // Thumbnail extraction reads the same HDD;
+                // pause it for the whole drag + seek.
+                if let Some(worker) = &self.thumb_worker {
+                    worker.set_paused(true);
+                }
                 self.drag_progress(x as f32);
             }
             Hit::Volume => {
@@ -2276,6 +2430,20 @@ impl App {
             if pressed == Hit::SidebarResize {
                 self.save_settings();
             }
+            if pressed == Hit::Progress {
+                // One exact seek, on release, to the previewed
+                // position (even if released outside the bar:
+                // capture kept the drag ours). This replaces
+                // dozens of exact seeks per drag that thrashed
+                // the HDD head.
+                if let Some(target) = self.seek_preview.take() {
+                    self.command(&format!("seek {target:.3} absolute exact"));
+                    self.log(&format!("progress seek on release to {target:.3}s"));
+                }
+                if let Some(worker) = &self.thumb_worker {
+                    worker.set_paused(self.speed > 1.5);
+                }
+            }
             self.redraw_ui();
             return true;
         }
@@ -2300,6 +2468,7 @@ impl App {
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
                 Hit::SettingsRow(row) => self.settings_row_activate(row),
+                Hit::SettingsClose => self.set_settings_open(false, "close button"),
                 Hit::MenuItem(i) => self.menu_activate(i),
                 Hit::WinMin => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
                 Hit::WinMax => self.toggle_maximize(),
@@ -2313,14 +2482,30 @@ impl App {
         true
     }
 
+    /// Progress drag = preview only (1:1 pointer tracking of
+    /// the bar + time label, apple-design direct manipulation);
+    /// NO seek command here. The single exact seek fires in
+    /// on_ui_button_up. Per-mousemove exact seeks made HDD
+    /// scrubbing load for seconds.
     fn drag_progress(&mut self, x: f32) {
         let c = ui::control_layout(self.layout.control_bar, self.scale);
         let frac = ui::track_fraction(c.progress, x);
         let dur = self.get_property_double("duration").unwrap_or(0.0);
         if dur > 0.0 {
-            self.command(&format!("seek {:.3} absolute exact", frac * dur));
+            self.seek_preview = Some(frac * dur);
         }
         self.redraw_control();
+    }
+
+    /// Cancel an in-flight progress preview without seeking
+    /// (capture/focus stolen mid-drag) and un-pause thumbnails.
+    fn cancel_seek_preview(&mut self) {
+        if self.seek_preview.take().is_some() {
+            if let Some(worker) = &self.thumb_worker {
+                worker.set_paused(self.speed > 1.5);
+            }
+            self.redraw_control();
+        }
     }
 
     fn drag_volume(&mut self, x: f32) {
@@ -2751,6 +2936,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.press = None;
             app.pressed_hit = Hit::None;
             app.drag_mode = DragMode::None;
+            app.cancel_seek_preview();
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
