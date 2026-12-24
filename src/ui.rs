@@ -445,6 +445,43 @@ pub fn autoscroll_velocity(dy: f32, scale: f32) -> f32 {
     speed * s * logical.signum()
 }
 
+/// Smooth autoscroll velocity toward the distance-mapped target:
+/// exponential approach (tau ~90ms) so speed ramps up/down with
+/// inertia instead of stepping when the pointer crosses distance
+/// bands (build #23: middle-click scroll felt stepped/janky).
+pub fn autoscroll_smooth_velocity(current: f32, target: f32, dt_s: f32) -> f32 {
+    if !current.is_finite() {
+        return target;
+    }
+    let dt = dt_s.clamp(0.0, 0.1);
+    let k = 1.0 - (-dt / 0.09).exp();
+    let v = current + (target - current) * k;
+    if target == 0.0 && v.abs() < 4.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Floating favorite button rect from persisted logical
+/// position/size (QuickView drag/wheel-resize), clamped fully
+/// inside the client area. x/y < 0 keeps the default rect's
+/// origin. Pure geometry, unit-tested.
+pub fn favorite_btn_rect(
+    default: Rect, x: f32, y: f32, size: f32, client_w: f32, client_h: f32, scale: f32,
+) -> Rect {
+    let s = sane_scale(scale);
+    let edge = (size.clamp(28.0, 120.0) * s).min(client_w.max(1.0)).min(client_h.max(1.0));
+    let px = if x >= 0.0 { x * s } else { default.x };
+    let py = if y >= 0.0 { y * s } else { default.y };
+    Rect::new(
+        px.clamp(0.0, (client_w - edge).max(0.0)),
+        py.clamp(0.0, (client_h - edge).max(0.0)),
+        edge,
+        edge,
+    )
+}
+
 /// Total list content height for variable row heights.
 pub fn sidebar_content_h(row_heights: &[f32]) -> f32 {
     row_heights.iter().map(|h| h.max(1.0)).sum()
@@ -1361,6 +1398,35 @@ mod tests {
         assert!(autoscroll_velocity(5000.0, 1.0) <= 2400.0);
         // DPI: same logical offset, physical velocity scales.
         assert!((autoscroll_velocity(80.0, 2.0) - 2.0 * slow).abs() < 0.01);
+    }
+
+    #[test]
+    fn autoscroll_velocity_smooths_with_inertia() {
+        // Ramps up gradually, decays to exact zero in deadzone.
+        let mut v = 0.0;
+        for _ in 0..10 {
+            v = autoscroll_smooth_velocity(v, 1000.0, 0.016);
+        }
+        assert!(v > 500.0 && v < 1000.0, "v={v}");
+        for _ in 0..60 {
+            v = autoscroll_smooth_velocity(v, 0.0, 0.016);
+        }
+        assert_eq!(v, 0.0);
+        assert_eq!(autoscroll_smooth_velocity(f32::NAN, 42.0, 0.016), 42.0);
+    }
+
+    #[test]
+    fn favorite_btn_rect_persisted_and_clamped() {
+        let def = Rect::new(20.0, 76.0, 46.0, 46.0);
+        // Default when unset.
+        assert_eq!(favorite_btn_rect(def, -1.0, -1.0, 46.0, 1280.0, 720.0, 1.0).x, 20.0);
+        // Persisted logical pos/size at 150% DPI.
+        let r = favorite_btn_rect(def, 100.0, 50.0, 60.0, 1920.0, 1080.0, 1.5);
+        assert_eq!((r.x, r.y, r.w), (150.0, 75.0, 90.0));
+        // Clamped inside client; size clamped 28..120.
+        let r = favorite_btn_rect(def, 5000.0, -5.0, 999.0, 800.0, 600.0, 1.0);
+        assert_eq!((r.x, r.w), (680.0, 120.0));
+        assert!(r.bottom() <= 600.0);
     }
 
     #[test]

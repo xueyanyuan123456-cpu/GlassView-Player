@@ -956,7 +956,8 @@ impl GlassRenderer {
         } else {
             1.0
         };
-        self.draw_star(rect.w / 2.0, rect.h / 2.0, 13.0 * s * pop, t);
+        // Star scales with the (user-resizable) button edge.
+        self.draw_star(rect.w / 2.0, rect.h / 2.0, rect.w * (13.0 / 46.0) * pop, t);
         self.end(panel);
     }
 
@@ -1753,6 +1754,40 @@ pub enum AnimProp {
     Opacity,
 }
 
+fn linear_animation(
+    dcomp: &DcompDevice,
+    from: f32,
+    to: f32,
+    duration_ms: u32,
+) -> Option<IDCompositionAnimation> {
+    let t = duration_ms as f64 / 1000.0;
+    if t <= 0.0 {
+        return None;
+    }
+    unsafe {
+        let anim = dcomp.create_animation().ok()?;
+        // Constant velocity segment (autoscroll): the compositor
+        // interpolates at refresh rate between retargets.
+        anim.AddCubic(0.0, from, ((to - from) as f64 / t) as f32, 0.0, 0.0).ok()?;
+        anim.End(t, to).ok()?;
+        Some(anim)
+    }
+}
+
+/// Linear compositor segment (constant velocity), retargeted
+/// each autoscroll tick from the current presentation value.
+pub fn animate_linear(
+    dcomp: &DcompDevice,
+    visual: &IDCompositionVisual,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+    duration_ms: u32,
+    log_path: &std::path::Path,
+) {
+    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, true);
+}
+
 /// Animate one visual property on the compositor thread.
 pub fn animate(
     dcomp: &DcompDevice,
@@ -1762,6 +1797,19 @@ pub fn animate(
     to: f32,
     duration_ms: u32,
     log_path: &std::path::Path,
+) {
+    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, false);
+}
+
+fn animate_inner(
+    dcomp: &DcompDevice,
+    visual: &IDCompositionVisual,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+    duration_ms: u32,
+    log_path: &std::path::Path,
+    linear: bool,
 ) {
     // Never swallow a failed animation silently: if setting the
     // animation or committing fails, pin the static final value so
@@ -1781,7 +1829,11 @@ pub fn animate(
         }
     };
     unsafe {
-        match ease_out_animation(dcomp, from, to, duration_ms) {
+        match if linear {
+            linear_animation(dcomp, from, to, duration_ms)
+        } else {
+            ease_out_animation(dcomp, from, to, duration_ms)
+        } {
             Some(anim) => {
                 let result = match prop {
                     AnimProp::OffsetX => visual.SetOffsetX(&anim),

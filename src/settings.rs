@@ -132,6 +132,12 @@ pub struct Settings {
     /// Playback volume 0..=130 (mpv scale).
     pub volume: f64,
     pub muted: bool,
+    /// Floating favorite button position/size, LOGICAL px
+    /// (QuickView drag-to-move + wheel-to-resize). x/y < 0 =
+    /// default top-left spot; size is the square edge.
+    pub favorite_btn_x: f32,
+    pub favorite_btn_y: f32,
+    pub favorite_btn_size: f32,
 }
 
 impl Default for Settings {
@@ -151,6 +157,9 @@ impl Default for Settings {
             wheel_scroll_multiplier: 1.0,
             volume: 100.0,
             muted: false,
+            favorite_btn_x: -1.0,
+            favorite_btn_y: -1.0,
+            favorite_btn_size: 46.0,
         }
     }
 }
@@ -208,6 +217,16 @@ impl Settings {
         } else {
             1.0
         };
+        self.favorite_btn_size = if self.favorite_btn_size.is_finite() {
+            self.favorite_btn_size.clamp(28.0, 120.0)
+        } else {
+            46.0
+        };
+        for v in [&mut self.favorite_btn_x, &mut self.favorite_btn_y] {
+            if !v.is_finite() {
+                *v = -1.0;
+            }
+        }
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }

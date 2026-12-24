@@ -103,20 +103,33 @@ const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 
 #[derive(Clone, Copy, PartialEq)]
-enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll }
+enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn }
 
 /// Sidebar middle-click autoscroll (QuickView style): anchor
 /// fixed at press point, pointer distance drives velocity.
 #[derive(Clone, Copy)]
-struct Autoscroll { anchor_x: f32, anchor_y: f32, cur_y: f32, last: Instant }
+struct Autoscroll {
+    anchor_x: f32, anchor_y: f32, cur_y: f32, last: Instant,
+    /// Smoothed velocity (px/s) + integrated scroll position:
+    /// timer only updates these; presentation is a DComp linear
+    /// segment retargeted per tick (compositor interpolates at
+    /// refresh rate, zero D2D redraw while scrolling).
+    vel: f32, pos: f32, last_frame: Instant,
+}
 
 /// In-flight DComp animation, tracked so interruption resumes from
 /// the current presentation value instead of jumping.
 #[derive(Clone, Copy)]
-struct AnimState { started: Instant, from: f32, to: f32, duration_ms: u32 }
+struct AnimState { started: Instant, from: f32, to: f32, duration_ms: u32, linear: bool }
 impl AnimState {
     fn current(&self) -> f32 {
-        glass::ease_out_value(self.from, self.to, self.started.elapsed().as_secs_f32(), self.duration_ms as f32 / 1000.0)
+        if self.linear {
+            let u = (self.started.elapsed().as_secs_f32()
+                / (self.duration_ms as f32 / 1000.0)).clamp(0.0, 1.0);
+            self.from + (self.to - self.from) * u
+        } else {
+            glass::ease_out_value(self.from, self.to, self.started.elapsed().as_secs_f32(), self.duration_ms as f32 / 1000.0)
+        }
     }
 }
 
@@ -302,6 +315,12 @@ struct App {
     autoscroll: Option<Autoscroll>,
     /// Star transition start; progress derived in snapshot.
     favorite_anim: Option<Instant>,
+    /// Favorite button drag (QuickView): grab offset inside the
+    /// button + press point; movement past threshold = drag
+    /// (move + persist), below = click (toggle favorite).
+    fav_grab: Option<(f32, f32)>,
+    fav_press: (i32, i32),
+    fav_dragged: bool,
     /// eof-reached edge latch (keep-open swallows END_FILE).
     eof_seen: bool,
     /// The next left-button-up belongs to a menu click that was
@@ -410,7 +429,7 @@ fn sidebar_content_rect(sidebar: ui::Rect, scale: f32) -> ui::Rect {
 /// one big wheel step (72 * 5x multiplier) fits inside, so
 /// normal scrolling never rebases mid-animation.
 fn sidebar_overscan(scale: f32) -> f32 {
-    480.0 * ui::sane_scale(scale)
+    900.0 * ui::sane_scale(scale)
 }
 
 impl App {
@@ -483,8 +502,11 @@ impl App {
             dcomp_target.SetRoot(&root_visual)?;
             dcomp_device.commit()?;
         }
-        let layout = ui::compute_layout(
+        let mut layout = ui::compute_layout(
             init_w as f32, init_h as f32, settings.sidebar_width_px as f32, scale);
+        layout.favorite_btn = ui::favorite_btn_rect(
+            layout.favorite_btn, settings.favorite_btn_x, settings.favorite_btn_y,
+            settings.favorite_btn_size, init_w as f32, init_h as f32, scale);
         let glass = match GlassRenderer::new(&dxgi_device, log_path.clone()) {
             Ok(g) => Some(g),
             Err(e) => {
@@ -634,6 +656,9 @@ impl App {
             folder_playlist: Vec::new(),
             autoscroll: None,
             favorite_anim: None,
+            fav_grab: None,
+            fav_press: (0, 0),
+            fav_dragged: false,
             eof_seen: false,
             swallow_left_up: false,
         })
@@ -1506,6 +1531,10 @@ impl App {
             self.settings.sidebar_width_px as f32, // logical; ui scales it
             self.scale,
         );
+        self.layout.favorite_btn = ui::favorite_btn_rect(
+            self.layout.favorite_btn, self.settings.favorite_btn_x,
+            self.settings.favorite_btn_y, self.settings.favorite_btn_size,
+            self.width as f32, self.height as f32, self.scale);
         self.refresh_sidebar_row_heights();
         let log_path = self.paths.logs.join("app.log");
         for (name, panel, rect) in [
@@ -2547,7 +2576,7 @@ impl App {
                 duration, &self.paths.logs.join("app.log"));
         }
         self.sidebar_scroll_anim = Some(AnimState {
-            started: Instant::now(), from, to: target, duration_ms: duration });
+            started: Instant::now(), from, to: target, duration_ms: duration, linear: false });
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.redraw_sidebar_frame();
     }
@@ -2627,7 +2656,7 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
+        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS, linear: false });
         self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
@@ -2664,7 +2693,7 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
+        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS, linear: false });
         self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
@@ -2709,7 +2738,7 @@ impl App {
                     if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
             }
         }
-        self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
+        self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS, linear: false });
         self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
         if self.settings.sidebar_visible {
             self.request_thumbs();
@@ -3027,6 +3056,16 @@ impl App {
                     }
                 }
             }
+            Hit::FavoriteButton => {
+                // Arm drag; click-vs-drag decided by threshold
+                // on move/up (QuickView floating button).
+                self.drag_mode = DragMode::FavoriteBtn;
+                self.fav_grab = Some((
+                    x as f32 - self.layout.favorite_btn.x,
+                    y as f32 - self.layout.favorite_btn.y));
+                self.fav_press = (x, y);
+                self.fav_dragged = false;
+            }
             _ => {}
         }
         unsafe { SetCapture(self.hwnd); }
@@ -3074,6 +3113,21 @@ impl App {
         };
         unsafe { let _ = ReleaseCapture(); }
         if was_drag {
+            if pressed == Hit::FavoriteButton {
+                if self.fav_dragged {
+                    self.save_settings();
+                    self.log(&format!(
+                        "favorite button moved x={:.0} y={:.0} size={:.0}",
+                        self.settings.favorite_btn_x, self.settings.favorite_btn_y,
+                        self.settings.favorite_btn_size));
+                } else {
+                    self.toggle_favorite_current();
+                }
+                self.fav_grab = None;
+                self.fav_dragged = false;
+                self.redraw_ui();
+                return true;
+            }
             if pressed == Hit::SidebarResize {
                 self.save_settings();
             }
@@ -3178,6 +3232,33 @@ impl App {
         }
     }
 
+    /// Favorite button drag: 1:1 pointer tracking past the
+    /// click threshold; position persists on release.
+    fn drag_favorite_btn(&mut self, x: i32, y: i32) {
+        let tol = 4.0 * self.scale;
+        if !self.fav_dragged
+            && ((x - self.fav_press.0) as f32).hypot((y - self.fav_press.1) as f32) <= tol
+        {
+            return;
+        }
+        self.fav_dragged = true;
+        let Some((gx, gy)) = self.fav_grab else { return };
+        self.settings.favorite_btn_x = (x as f32 - gx) / self.scale;
+        self.settings.favorite_btn_y = (y as f32 - gy) / self.scale;
+        self.layout.favorite_btn = ui::favorite_btn_rect(
+            self.layout.favorite_btn, self.settings.favorite_btn_x,
+            self.settings.favorite_btn_y, self.settings.favorite_btn_size,
+            self.width as f32, self.height as f32, self.scale);
+        // Keep persisted values in sync with the clamped rect.
+        self.settings.favorite_btn_x = self.layout.favorite_btn.x / self.scale;
+        self.settings.favorite_btn_y = self.layout.favorite_btn.y / self.scale;
+        if let Some(panel) = &self.panel_favorite {
+            panel.set_offset(self.layout.favorite_btn.x, self.layout.favorite_btn.y);
+            panel.set_opacity(1.0);
+        }
+        self.commit_dcomp("favorite button drag");
+    }
+
     fn drag_volume(&mut self, x: f32) {
         let c = ui::control_layout(self.layout.control_bar, self.scale);
         let track = ui::Rect::new(
@@ -3231,6 +3312,7 @@ impl App {
                 return;
             }
             DragMode::SidebarScroll => { self.drag_sidebar_scroll(y as f32); return; }
+            DragMode::FavoriteBtn => { self.drag_favorite_btn(x, y); return; }
             DragMode::None => {}
         }
         // Resize/scroll cursors over the sidebar edge + scrollbar.
@@ -3258,6 +3340,23 @@ impl App {
             return;
         }
         self.show_ui();
+        if self.current_file.is_some() && self.layout.favorite_btn.contains(x as f32, y as f32) {
+            // Wheel over the star resizes it (QuickView), center
+            // pinned, persisted immediately.
+            let notches = delta as f32 / 120.0;
+            let old = self.layout.favorite_btn;
+            let center = (old.x + old.w / 2.0, old.y + old.h / 2.0);
+            self.settings.favorite_btn_size =
+                (self.settings.favorite_btn_size * 1.1f32.powf(notches)).clamp(28.0, 120.0);
+            let edge = self.settings.favorite_btn_size * self.scale;
+            self.settings.favorite_btn_x = (center.0 - edge / 2.0) / self.scale;
+            self.settings.favorite_btn_y = (center.1 - edge / 2.0) / self.scale;
+            self.save_settings();
+            self.relayout();
+            self.log(&format!(
+                "favorite button resized size={:.0}", self.settings.favorite_btn_size));
+            return;
+        }
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
             let target = self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
                 * self.settings.wheel_scroll_multiplier as f32;
@@ -3513,6 +3612,8 @@ impl App {
         self.autoscroll = Some(Autoscroll {
             anchor_x: x as f32, anchor_y: y as f32,
             cur_y: y as f32, last: Instant::now(),
+            vel: 0.0, pos: self.sidebar_display_scroll(),
+            last_frame: Instant::now(),
         });
         unsafe {
             SetCapture(self.hwnd);
@@ -3523,16 +3624,84 @@ impl App {
     }
 
     fn stop_autoscroll(&mut self) {
-        if self.autoscroll.take().is_some() {
+        if let Some(auto) = self.autoscroll.take() {
             unsafe { let _ = ReleaseCapture(); }
+            // Pin at the presented position (no jump), refresh
+            // thumbs/frame once now that scrolling stopped.
+            self.sidebar_scroll = ui::clamp_scroll(
+                self.layout.sidebar, auto.pos, &self.sidebar_row_heights, self.scale);
+            self.sync_sidebar_scroll(false);
+            self.request_thumbs();
             self.redraw_sidebar();
+        }
+    }
+
+    /// Autoscroll tick: smooth velocity (inertia) + integrate
+    /// position, then hand presentation to a DComp LINEAR
+    /// segment aimed slightly ahead; compositor interpolates
+    /// at 240Hz between ticks. No D2D redraw while scrolling
+    /// except rebase when leaving the overscan buffer and a
+    /// throttled scrollbar-frame refresh (build #23 jank:
+    /// 16ms steps + full frame redraw every tick).
+    fn tick_autoscroll(&mut self) {
+        let (target_v, dt) = {
+            let Some(auto) = &mut self.autoscroll else { return };
+            let now = Instant::now();
+            let dt = now.duration_since(auto.last).as_secs_f32().clamp(0.001, 0.1);
+            auto.last = now;
+            (ui::autoscroll_velocity(auto.cur_y - auto.anchor_y, self.scale), dt)
+        };
+        let (pos, vel) = {
+            let auto = self.autoscroll.as_mut().unwrap();
+            auto.vel = ui::autoscroll_smooth_velocity(auto.vel, target_v, dt);
+            auto.pos += auto.vel * dt;
+            let clamped = ui::clamp_scroll(
+                self.layout.sidebar, auto.pos, &self.sidebar_row_heights, self.scale);
+            if (clamped - auto.pos).abs() > 0.01 {
+                auto.pos = clamped;
+                auto.vel = 0.0;
+            }
+            (auto.pos, auto.vel)
+        };
+        self.sidebar_scroll = pos;
+        // Rebase only when the presented window leaves overscan.
+        let over = sidebar_overscan(self.scale);
+        if (pos - self.sidebar_scroll_base).abs() > over - 60.0 * self.scale {
+            self.sidebar_scroll_base = pos + vel * 0.25;
+            self.redraw_sidebar_content();
+        }
+        // Linear segment to the predicted position 32ms ahead,
+        // retargeted from current presentation: constant-velocity
+        // motion on the compositor, no step at tick boundaries.
+        let from = self.sidebar_display_scroll();
+        let to = ui::clamp_scroll(
+            self.layout.sidebar, pos + vel * 0.032, &self.sidebar_row_heights, self.scale);
+        if let Some(panel) = &self.panel_sidebar_content {
+            glass::animate_linear(&self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                -(over + (from - self.sidebar_scroll_base)),
+                -(over + (to - self.sidebar_scroll_base)),
+                32, &self.paths.logs.join("app.log"));
+        }
+        self.sidebar_scroll_anim = Some(AnimState {
+            started: Instant::now(), from, to, duration_ms: 32, linear: true });
+        // Scrollbar thumb refresh throttled to ~10Hz; rows move
+        // on the compositor regardless.
+        let frame_due = self.autoscroll.as_ref()
+            .map(|a| a.last_frame.elapsed().as_millis() >= 100).unwrap_or(false);
+        if frame_due {
+            if let Some(auto) = &mut self.autoscroll {
+                auto.last_frame = Instant::now();
+            }
+            self.redraw_sidebar_frame();
+            self.request_thumbs();
         }
     }
 
     /// 16ms tick: autoscroll integration + star transition.
     fn on_anim_timer(&mut self) {
         let mut active = false;
-        if let Some(anim) = self.sidebar_scroll_anim {
+        if self.autoscroll.is_none() {
+            if let Some(anim) = self.sidebar_scroll_anim {
             if anim.started.elapsed() >= std::time::Duration::from_millis(anim.duration_ms as u64) {
                 self.sidebar_scroll_display = anim.to;
                 self.sidebar_scroll_anim = None;
@@ -3543,19 +3712,11 @@ impl App {
                 // rows themselves move on the compositor.
                 self.redraw_sidebar_frame();
             }
-        }
-        if let Some(auto) = &mut self.autoscroll {
-            active = true;
-            let now = Instant::now();
-            let dt = now.duration_since(auto.last).as_secs_f32().min(0.1);
-            auto.last = now;
-            let v = ui::autoscroll_velocity(auto.cur_y - auto.anchor_y, self.scale);
-            if v != 0.0 {
-                let target = self.sidebar_scroll + v * dt;
-                self.set_sidebar_scroll(target, false);
-            } else {
-                self.redraw_sidebar_frame();
             }
+        }
+        if self.autoscroll.is_some() {
+            active = true;
+            self.tick_autoscroll();
         }
         if let Some(at) = self.favorite_anim {
             if at.elapsed().as_secs_f32() >= 0.28 {
