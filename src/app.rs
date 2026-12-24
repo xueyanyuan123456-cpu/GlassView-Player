@@ -1713,6 +1713,17 @@ impl App {
             }
         }
         self.apply_panel_offsets();
+        {
+            let wb = self.layout.window_bar;
+            let w = ui::window_control_layout(
+                ui::Rect::new(0.0, 0.0, wb.w, wb.h), self.scale);
+            glass::append_log(&log_path, &format!(
+                "geometry scale={:.3} window root_offset=({:.1},{:.1}) panel_rect={:?} pill_local=(1,1,{:.1}x{:.1}) btns min={:?} max={:?} close={:?} capsule={:?} favorite={:?} sidebar={:?}",
+                self.scale, wb.x, wb.y,
+                self.panel_window.as_ref().map(|p| p.rect),
+                wb.w - 2.0, wb.h - 2.0, w.min, w.max, w.close,
+                self.layout.capsule, self.layout.favorite_btn, self.layout.sidebar));
+        }
         self.sync_sidebar_scroll(true);
         self.request_thumbs();
         self.redraw_ui();
@@ -2832,6 +2843,13 @@ impl App {
                 &self.paths.logs.join("app.log"));
             glass::set_visual_opacity(root, if self.ui_visible { 1.0 } else { 0.0 });
         }
+        // Single geometry source: child panels of a root stay at
+        // local (0,0); only the root carries client offset. Pin
+        // every relayout so a stray offset can never reappear as
+        // a misaligned second pill (build #30).
+        if let Some(panel) = &self.panel_window { panel.set_offset(0.0, 0.0); }
+        if let Some(panel) = &self.panel_sidebar_backdrop { panel.set_offset(0.0, 0.0); }
+        if let Some(panel) = &self.panel_sidebar { panel.set_offset(0.0, 0.0); }
         self.commit_dcomp("apply panel offsets");
     }
 

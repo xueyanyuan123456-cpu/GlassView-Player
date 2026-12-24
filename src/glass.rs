@@ -395,17 +395,6 @@ impl GlassRenderer {
         }
     }
 
-    fn stroke_rounded_gradient(
-        &self,
-        r: Rect,
-        radius: f32,
-        stops: &[D2D1_GRADIENT_STOP],
-        width: f32,
-    ) {
-        if let Some(brush) = self.gradient_brush(r, stops) {
-            unsafe { self.d2d.DrawRoundedRectangle(&rounded(r, radius), &brush, width, None) };
-        }
-    }
     /// Capture the current video frame as the blurred glass
     /// backdrop: downscale the swap-chain back buffer to
     /// quarter resolution, then D2D Gaussian blur (D2D effects
@@ -565,37 +554,32 @@ impl GlassRenderer {
         }
     }
 
-    /// Unified modernz dark glass for every surface: blurred
-    /// backdrop + #17181C tint (slider alpha) + top sheen +
-    /// hairline light edge (plugin glass_border_opacity 8) +
-    /// specular top line. `client` locates the panel over the
-    /// video for backdrop sampling; `r` is panel-local.
+    /// Unified modernz dark glass, ONE geometry layer: blurred
+    /// backdrop clipped to `r`, ONE tint fill (sheen folded into
+    /// the gradient stops), ONE concentric hairline stroke.
+    /// Build #30 window pill read as a double layer because this
+    /// drew backdrop + tint + sheen fills, two rim strokes and a
+    /// specular line, all near-coincident on a 40px pill.
+    /// `client` locates the panel over the video for backdrop
+    /// sampling; `r` is panel-local. Single source: every layer
+    /// below uses exactly `r` / `radius`.
     fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) {
         let s = ui::sane_scale(scale);
         self.draw_backdrop(client, r, radius);
         let a = ui::glass_tint_alpha(opacity);
-        let tint = |alpha: f32| color(0x17 as f32 / 255.0, 0x18 as f32 / 255.0, 0x1C as f32 / 255.0, alpha);
+        // Top stop lightened (sheen), bottom stop deeper tint.
+        let top = color(0.16, 0.17, 0.20, a);
+        let bottom = color(0x17 as f32 / 255.0, 0x18 as f32 / 255.0, 0x1C as f32 / 255.0,
+            (a + 0.05).min(0.92));
         self.fill_rounded_gradient(r, radius, &[
-            D2D1_GRADIENT_STOP { position: 0.0, color: tint(a) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: tint((a + 0.05).min(0.92)) },
+            D2D1_GRADIENT_STOP { position: 0.0, color: top },
+            D2D1_GRADIENT_STOP { position: 1.0, color: bottom },
         ]);
-        // Specular sheen fading by mid-height.
-        self.fill_rounded_gradient(r, radius, &[
-            D2D1_GRADIENT_STOP { position: 0.0, color: white(0.13) },
-            D2D1_GRADIENT_STOP { position: 0.4, color: white(0.04) },
-            D2D1_GRADIENT_STOP { position: 0.7, color: white(0.0) },
-        ]);
-        // Hairline light edge + brighter inner rim at top.
-        self.stroke_rounded(r.inset(0.5 * s, 0.5 * s), radius, white(0.14), 1.0 * s);
-        self.stroke_rounded_gradient(
-            r.inset(1.3 * s, 1.3 * s), (radius - 1.3 * s).max(0.0),
-            &[
-                D2D1_GRADIENT_STOP { position: 0.0, color: white(0.32) },
-                D2D1_GRADIENT_STOP { position: 0.4, color: white(0.10) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: white(0.05) },
-            ], 1.1 * s);
-        let inset = radius * 0.85;
-        self.line(r.x + inset, r.y + 1.2 * s, r.right() - inset, r.y + 1.2 * s, white(0.38), 1.2 * s);
+        // Single concentric hairline: inset rect, radius shrunk
+        // by the same inset so arcs stay concentric.
+        let inset = 0.5 * s;
+        self.stroke_rounded(
+            r.inset(inset, inset), (radius - inset).max(0.0), white(0.20), 1.0 * s);
     }
 
 
@@ -825,7 +809,7 @@ impl GlassRenderer {
         let fav_btn = ui::sidebar_favorites_button(
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
         self.button_bg(fav_btn, Hit::SidebarFavorites, snap);
-        self.stroke_rounded(fav_btn, 18.0 * s, ink(0.18), 1.0 * s);
+        self.stroke_rounded(fav_btn, 18.0 * s, white(0.18), 1.0 * s);
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
@@ -839,13 +823,13 @@ impl GlassRenderer {
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
         self.button_bg(sort_btn, Hit::SidebarSort, snap);
-        self.stroke_rounded(sort_btn, 18.0 * s, ink(0.18), 1.0 * s);
+        self.stroke_rounded(sort_btn, 18.0 * s, white(0.18), 1.0 * s);
         let (cx, cy) = (sort_btn.x + 18.0 * s, sort_btn.y + 18.0 * s);
         self.line(cx - 7.0 * s, cy - 5.0 * s, cx + 7.0 * s, cy - 5.0 * s, fg, 2.2 * s);
         self.line(cx - 4.0 * s, cy, cx + 4.0 * s, cy, fg, 2.2 * s);
         self.line(cx - 1.5 * s, cy + 5.0 * s, cx + 1.5 * s, cy + 5.0 * s, fg, 2.2 * s);
         self.button_bg(close_btn, Hit::SidebarClose, snap);
-        self.stroke_rounded(close_btn, 18.0 * s, ink(0.18), 1.0 * s);
+        self.stroke_rounded(close_btn, 18.0 * s, white(0.18), 1.0 * s);
         let (cx, cy) = (close_btn.x + 18.0 * s, close_btn.y + 18.0 * s);
         self.line(cx - 5.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
         self.line(cx + 5.0 * s, cy - 5.0 * s, cx - 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
@@ -1130,13 +1114,8 @@ impl GlassRenderer {
         let local = Rect::new(1.0, 1.0, capsule.w - 2.0, capsule.h - 2.0);
         self.glass_panel(capsule, local, local.h / 2.0, s, snap.glass_opacity);
         let fg = ink(0.92);
+        // Fill only, no stroke rim (double-ring, build #30).
         self.fill_circle(22.0 * s, capsule.h / 2.0, 11.0 * s, white(0.10));
-        self.stroke_rounded(
-            Rect::new(11.0 * s, capsule.h / 2.0 - 11.0 * s, 22.0 * s, 22.0 * s),
-            11.0 * s,
-            white(0.25),
-            1.0 * s,
-        );
         let (cx, cy) = (22.0 * s, capsule.h / 2.0);
         self.line(cx - 3.0 * s, cy - 5.0 * s, cx - 3.0 * s, cy + 5.0 * s, fg, 2.2 * s);
         self.line(cx - 3.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy, fg, 2.2 * s);
@@ -1502,12 +1481,8 @@ impl GlassRenderer {
             } else {
                 self.fill_circle(cx, cy, radius, white(0.08));
             }
-            self.stroke_rounded(
-                Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
-                radius,
-                white(if hovered || pressed { 0.40 } else { 0.22 }),
-                1.0 * s,
-            );
+            // No circle stroke: fill edge is the only rim
+            // (fill+stroke read as a double ring, build #30).
             // Glyphs white on dark glass (plugin window controls).
             let fg = white(0.95);
             let _ = fg;
