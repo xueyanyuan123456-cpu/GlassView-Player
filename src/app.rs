@@ -56,7 +56,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, HDROP,
-    SIGDN_FILESYSPATH,
+    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -224,6 +224,10 @@ impl App {
         }
 
         // Portable: every mpv-generated file stays in the app folder.
+        // Redirect XDG/fontconfig caches too, so libass/fontconfig do not
+        // fall back to %LOCALAPPDATA% or the user profile.
+        std::env::set_var("XDG_CACHE_HOME", &self.paths.cache);
+        std::env::set_var("XDG_CONFIG_HOME", &self.paths.config);
         set_option(&api, handle, "config", "yes");
         set_option(&api, handle, "config-dir", &self.paths.config.to_string_lossy());
         set_option(
@@ -237,6 +241,30 @@ impl App {
             handle,
             "log-file",
             &self.paths.logs.join("mpv.log").to_string_lossy(),
+        );
+        set_option(
+            &api,
+            handle,
+            "gpu-shader-cache-dir",
+            &self.paths.cache.join("shaders").to_string_lossy(),
+        );
+        set_option(
+            &api,
+            handle,
+            "icc-cache-dir",
+            &self.paths.cache.join("icc").to_string_lossy(),
+        );
+        set_option(
+            &api,
+            handle,
+            "cache-dir",
+            &self.paths.cache.join("demuxer").to_string_lossy(),
+        );
+        set_option(
+            &api,
+            handle,
+            "screenshot-dir",
+            &self.paths.root.join("screenshots").to_string_lossy(),
         );
         set_option(&api, handle, "vo", "libmpv");
         set_option(&api, handle, "hwdec", "d3d11va");
@@ -675,6 +703,10 @@ impl App {
                 },
             ];
             let _ = dialog.SetFileTypes(&filters);
+            // Portable: do not add opened files to Windows recent docs.
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(opts | FOS_DONTADDTORECENT | FOS_FILEMUSTEXIST);
+            }
             if dialog.Show(Some(self.hwnd)).is_err() {
                 return; // cancelled
             }
