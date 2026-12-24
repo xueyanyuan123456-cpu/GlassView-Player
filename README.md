@@ -2,7 +2,7 @@
 
 Portable Windows video player: Rust shell + libmpv 0.42, liquid glass UI, DirectComposition native animations at 240Hz.
 
-> 状态：第二阶段（最小可播原型）完成，待实机验证播放链路。需求记录于 2026-12-24。
+> 状态：第三阶段（液态玻璃 UI）完成，待实机验证动画手感。最小可播版已实测能播放、便携排查通过。需求记录于 2026-12-24。
 >
 > 当前操作：拖文件到窗口 / Ctrl+O 打开；空格或中键暂停；左键单击快退、右键单击快进（秒数见设置）；长按右键加速、松开恢复；方向键快退快进/音量；滚轮音量；M 静音；F 或双击全屏，Esc 退出。
 >
@@ -29,3 +29,11 @@ Portable Windows video player: Rust shell + libmpv 0.42, liquid glass UI, Direct
 2. 再推送到本仓库，由 GitHub Actions 编译 Windows 版
 3. 打包为便携 zip 发布，用户下载解压即用
 4. 240Hz 动画手感与显卡实际表现由用户在实机上验证，反馈后迭代下一版
+
+## 操作
+
+- 拖文件 / Ctrl+O：打开；空格：暂停；单击左/右键：快退/快进；长按右键：加速；双击：全屏
+- 底部玻璃控制条：播放/暂停、上一曲/下一曲、进度拖动、音量、倍速、全屏、侧边栏、设置
+- Tab / L：右侧文件夹侧边栏开关；S：设置面板；Esc：关设置/退出全屏
+- 侧边栏：同文件夹视频列表，排序可切换，点击切换播放，滚轮滚动
+- 设置：长按倍速、单击快进秒数、amf_frc 开关、排序，保存到 `data/config/settings.json`

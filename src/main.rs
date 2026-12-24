@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod gesture;
+mod ui;
 mod motion;
 mod mpv_ffi;
 mod paths;
@@ -8,6 +9,8 @@ mod settings;
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod glass;
 
 use paths::PortablePaths;
 use settings::Settings;

@@ -13,6 +13,9 @@
 //! - Title bar shows file + position; mpv OSD shows volume/speed/seek
 
 use crate::gesture::{self, Button, Gesture, Press};
+use crate::glass::{self, AnimProp, GlassRenderer, Panel, UiSnapshot};
+use crate::motion;
+use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
 use crate::paths::PortablePaths;
 use crate::settings::Settings;
@@ -41,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, UpdateWindow, ValidateRect, MONITORINFO,
+    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, UpdateWindow, ValidateRect, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
@@ -51,7 +54,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_F, VK_K, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_F, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -65,6 +68,21 @@ const WM_MPV_EVENT: u32 = WM_APP + 2;
 const TIMER_PENDING_LEFT_CLICK: usize = 1;
 const TIMER_RIGHT_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
+const TIMER_UI: usize = 4;
+const TIMER_HIDE_UI: usize = 5;
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode { None, Progress, Volume }
+
+/// In-flight DComp animation, tracked so interruption resumes from
+/// the current presentation value instead of jumping.
+#[derive(Clone, Copy)]
+struct AnimState { started: Instant, from: f32, to: f32, duration_ms: u32 }
+impl AnimState {
+    fn current(&self) -> f32 {
+        glass::ease_out_value(self.from, self.to, self.started.elapsed().as_secs_f32(), self.duration_ms as f32 / 1000.0)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PressState {
@@ -83,9 +101,27 @@ struct App {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
-    _dcomp_device: IDCompositionDevice,
+    dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _root_visual: IDCompositionVisual,
+    _video_visual: IDCompositionVisual,
+    glass: Option<GlassRenderer>,
+    panel_control: Option<Panel>,
+    panel_sidebar: Option<Panel>,
+    panel_capsule: Option<Panel>,
+    panel_settings: Option<Panel>,
+    layout: Layout,
+    playlist: Vec<PlaylistItem>,
+    current_index: Option<usize>,
+    sidebar_scroll: f32,
+    hover: Hit,
+    pressed_hit: Hit,
+    ui_visible: bool,
+    settings_open: bool,
+    drag_mode: DragMode,
+    speed: f64,
+    sidebar_anim: Option<AnimState>,
+    control_anim: Option<AnimState>,
     mpv: Option<MpvPlayer>,
     width: u32,
     height: u32,
@@ -180,11 +216,29 @@ impl App {
         let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device)? };
         let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true)? };
         let root_visual = unsafe { dcomp_device.CreateVisual()? };
+        let video_visual = unsafe { dcomp_device.CreateVisual()? };
         unsafe {
-            root_visual.SetContent(&swap_chain)?;
+            video_visual.SetContent(&swap_chain)?;
+            root_visual.AddVisual(&video_visual, false, None)?;
             dcomp_target.SetRoot(&root_visual)?;
             dcomp_device.Commit()?;
         }
+        let layout = ui::compute_layout(1280.0, 720.0, settings.sidebar_width_px as f32);
+        let glass = GlassRenderer::new(&dxgi_device).ok();
+        let panel_control = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.control_bar).ok();
+        let panel_sidebar = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.sidebar).ok();
+        let panel_capsule = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.capsule).ok();
+        let panel_settings = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.settings).ok();
+        if let Some(panel) = &panel_settings {
+            panel.set_opacity(0.0);
+        }
+        if !settings.sidebar_visible {
+            if let Some(panel) = &panel_sidebar {
+                panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN, layout.sidebar.y);
+                panel.set_opacity(0.0);
+            }
+        }
+        unsafe { let _ = dcomp_device.Commit(); }
 
         Ok(Self {
             paths,
@@ -193,9 +247,27 @@ impl App {
             device,
             context,
             swap_chain,
-            _dcomp_device: dcomp_device,
+            dcomp_device,
             _dcomp_target: dcomp_target,
             _root_visual: root_visual,
+            _video_visual: video_visual,
+            glass,
+            panel_control,
+            panel_sidebar,
+            panel_capsule,
+            panel_settings,
+            layout,
+            playlist: Vec::new(),
+            current_index: None,
+            sidebar_scroll: 0.0,
+            hover: Hit::None,
+            pressed_hit: Hit::None,
+            ui_visible: true,
+            settings_open: false,
+            drag_mode: DragMode::None,
+            speed: 1.0,
+            sidebar_anim: None,
+            control_anim: None,
             mpv: None,
             width: 1280,
             height: 720,
@@ -433,7 +505,15 @@ impl App {
             .replace('"', "\\\"");
         self.command(&format!("loadfile \"{escaped}\" replace"));
         self.set_property_flag("pause", false);
+        self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
+        self.current_index = self.playlist.iter().position(|i| i.path == file);
+        if let Some(idx) = self.current_index {
+            self.sidebar_scroll = ui::scroll_to_visible(
+                self.layout.sidebar, self.sidebar_scroll, idx, self.playlist.len());
+        }
         self.current_file = Some(file);
+        self.show_ui();
+        self.redraw_ui();
         self.set_title(&format!("{name} - GlassView Player"));
         self.osd(&name);
     }
@@ -508,7 +588,8 @@ impl App {
         self.osd(if muted { "静音" } else { "取消静音" });
     }
 
-    fn set_speed(&self, speed: f64) {
+    fn set_speed(&mut self, speed: f64) {
+        self.speed = speed;
         self.set_property_double("speed", speed);
         self.osd(&format!("{speed:.2}x"));
     }
@@ -635,6 +716,14 @@ impl App {
                 DXGI_SWAP_CHAIN_FLAG(0),
             );
         }
+        self.layout = ui::compute_layout(
+            width as f32, height as f32, self.settings.sidebar_width_px as f32);
+        if let Some(panel) = &mut self.panel_control { panel.resize(self.layout.control_bar); }
+        if let Some(panel) = &mut self.panel_sidebar { panel.resize(self.layout.sidebar); }
+        if let Some(panel) = &mut self.panel_capsule { panel.resize(self.layout.capsule); }
+        if let Some(panel) = &mut self.panel_settings { panel.resize(self.layout.settings); }
+        self.apply_panel_offsets();
+        self.redraw_ui();
         self.render_frame();
     }
 
@@ -845,6 +934,17 @@ impl App {
                 }
             }
             TIMER_TITLE => self.update_title(),
+            TIMER_UI => {
+                if self.ui_visible && !self.get_property_flag("pause") {
+                    self.redraw_control();
+                }
+            }
+            TIMER_HIDE_UI => {
+                unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
+                if self.drag_mode == DragMode::None && !self.settings_open {
+                    self.hide_ui();
+                }
+            }
             _ => {}
         }
     }
@@ -860,15 +960,389 @@ impl App {
             v if v == VK_M.0 => self.toggle_mute(),
             v if v == VK_F.0 => self.toggle_fullscreen(),
             v if v == VK_ESCAPE.0 => {
-                if self.fullscreen {
+                if self.settings_open {
+                    self.toggle_settings();
+                } else if self.fullscreen {
                     self.toggle_fullscreen();
                 }
             }
+            v if v == VK_TAB.0 || v == VK_L.0 => self.toggle_sidebar(),
+            v if v == VK_S.0 => self.toggle_settings(),
             v if v == VK_O.0 => {
                 let _ = ctrl;
                 self.open_file_dialog();
             }
             _ => {}
+        }
+    }
+
+
+    // ---- glass UI ------------------------------------------------------
+
+    fn snapshot(&self) -> UiSnapshot<'_> {
+        UiSnapshot {
+            paused: self.get_property_flag("pause"),
+            pos: self.get_property_double("time-pos").unwrap_or(0.0),
+            dur: self.get_property_double("duration").unwrap_or(0.0),
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            speed: self.speed,
+            filename: self.current_file.as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            playlist: &self.playlist,
+            current_index: self.current_index,
+            sort_label: ui::sort_label(self.settings.sidebar_sort),
+            scroll_px: self.sidebar_scroll,
+            hover: self.hover,
+            pressed: self.pressed_hit,
+            hold_speed: self.settings.hold_speed,
+            click_seek_seconds: self.settings.click_seek_seconds,
+            amf_frc_enabled: self.settings.amf_frc_enabled,
+            has_file: self.current_file.is_some(),
+        }
+    }
+
+    fn redraw_ui(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+        if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
+        if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+        if self.settings_open {
+            if let Some(panel) = &self.panel_settings { glass.draw_settings(panel, self.layout.settings, &snap); }
+        }
+    }
+
+    fn redraw_control(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+    }
+
+    fn apply_panel_offsets(&self) {
+        if let Some(panel) = &self.panel_control {
+            let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + 28.0 };
+            panel.set_offset(self.layout.control_bar.x, y);
+            panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_capsule {
+            panel.set_offset(self.layout.capsule.x, self.layout.capsule.y);
+            panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_sidebar {
+            let x = if self.settings.sidebar_visible {
+                self.layout.sidebar.x
+            } else {
+                self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN
+            };
+            panel.set_offset(x, self.layout.sidebar.y);
+            panel.set_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_settings {
+            panel.set_offset(self.layout.settings.x, self.layout.settings.y);
+            panel.set_opacity(if self.settings_open { 1.0 } else { 0.0 });
+        }
+        unsafe { let _ = self.dcomp_device.Commit(); }
+    }
+
+    fn show_ui(&mut self) {
+        unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 2600, None); }
+        if self.ui_visible {
+            return;
+        }
+        self.ui_visible = true;
+        // Control bar rises + fades in; capsule/sidebar fade. DComp
+        // compositor animation, interruptible from current value.
+        let from_y = self.control_anim.map(|a| a.current())
+            .unwrap_or(self.layout.control_bar.y + 28.0);
+        let to_y = self.layout.control_bar.y;
+        if let Some(panel) = &self.panel_control {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+        }
+        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
+        if let Some(panel) = &self.panel_capsule {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+        }
+        if self.settings.sidebar_visible {
+            if let Some(panel) = &self.panel_sidebar {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
+            }
+        }
+        self.redraw_ui();
+    }
+
+    fn hide_ui(&mut self) {
+        if !self.ui_visible {
+            return;
+        }
+        self.ui_visible = false;
+        let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
+        let to_y = self.layout.control_bar.y + 28.0;
+        if let Some(panel) = &self.panel_control {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+        }
+        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
+        if let Some(panel) = &self.panel_capsule {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+        }
+        if let Some(panel) = &self.panel_sidebar {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.settings.sidebar_visible = !self.settings.sidebar_visible;
+        self.save_settings();
+        self.show_ui();
+        let shown_x = self.layout.sidebar.x;
+        let hidden_x = shown_x + self.layout.sidebar.w + ui::PANEL_MARGIN;
+        let from = self.sidebar_anim.map(|a| a.current())
+            .unwrap_or(if self.settings.sidebar_visible { hidden_x } else { shown_x });
+        let to = if self.settings.sidebar_visible { shown_x } else { hidden_x };
+        if let Some(panel) = &self.panel_sidebar {
+            // Drawer: slides along its own axis, exits the way it entered.
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS);
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
+                if self.settings.sidebar_visible { 0.0 } else { 1.0 },
+                if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS);
+        }
+        self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
+        self.redraw_ui();
+    }
+
+    fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        self.show_ui();
+        if let Some(panel) = &self.panel_settings {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
+                if self.settings_open { 0.0 } else { 1.0 },
+                if self.settings_open { 1.0 } else { 0.0 }, motion::POPOVER_MS);
+        }
+        self.redraw_ui();
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Hit {
+        if !self.ui_visible {
+            return Hit::Video;
+        }
+        if self.settings_open && self.layout.settings.contains(x, y) {
+            let rel = y - self.layout.settings.y - ui::SETTINGS_HEADER_H;
+            if rel >= 0.0 {
+                let row = (rel / ui::SETTINGS_ROW_H) as usize;
+                if row < ui::SETTINGS_ROWS {
+                    return Hit::SettingsRow(row);
+                }
+            }
+            return Hit::Panel;
+        }
+        if self.settings.sidebar_visible && self.layout.sidebar.contains(x, y) {
+            let sb = self.layout.sidebar;
+            if ui::Rect::new(sb.right() - 92.0, sb.y + 14.0, 36.0, 36.0).contains(x, y) {
+                return Hit::SidebarSort;
+            }
+            if ui::Rect::new(sb.right() - 50.0, sb.y + 14.0, 36.0, 36.0).contains(x, y) {
+                return Hit::SidebarClose;
+            }
+            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len()) {
+                return Hit::SidebarItem(i);
+            }
+            return Hit::Panel;
+        }
+        if self.layout.control_bar.contains(x, y) {
+            let c = ui::control_layout(self.layout.control_bar);
+            for (rect, hit) in [
+                (c.play, Hit::Play), (c.prev, Hit::Prev), (c.next, Hit::Next),
+                (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.speed, Hit::Speed),
+                (c.sidebar_toggle, Hit::SidebarToggle), (c.settings_btn, Hit::SettingsButton),
+                (c.fullscreen, Hit::Fullscreen),
+            ] {
+                if rect.contains(x, y) {
+                    return hit;
+                }
+            }
+            return Hit::Panel;
+        }
+        if self.layout.capsule.contains(x, y) {
+            return Hit::Panel;
+        }
+        Hit::Video
+    }
+
+    fn play_index(&mut self, index: usize) {
+        if let Some(item) = self.playlist.get(index).cloned() {
+            self.load_file(item.path);
+        }
+    }
+
+    fn play_relative(&mut self, delta: i32) {
+        if self.playlist.is_empty() {
+            return;
+        }
+        let cur = self.current_index.unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, self.playlist.len() as i32 - 1) as usize;
+        if Some(next) != self.current_index {
+            self.play_index(next);
+        }
+    }
+
+    fn cycle_speed(&mut self) {
+        const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+        let idx = SPEEDS.iter().position(|s| (*s - self.speed).abs() < 0.01).unwrap_or(2);
+        self.speed = SPEEDS[(idx + 1) % SPEEDS.len()];
+        self.set_speed(self.speed);
+        self.redraw_control();
+    }
+
+    fn settings_row_activate(&mut self, row: usize) {
+        match row {
+            0 => {
+                const V: [f64; 5] = [1.5, 2.0, 2.5, 3.0, 4.0];
+                let i = V.iter().position(|v| (*v - self.settings.hold_speed).abs() < 0.01).unwrap_or(1);
+                self.settings.hold_speed = V[(i + 1) % V.len()];
+            }
+            1 => {
+                const V: [f64; 5] = [3.0, 5.0, 10.0, 15.0, 30.0];
+                let i = V.iter().position(|v| (*v - self.settings.click_seek_seconds).abs() < 0.01).unwrap_or(1);
+                self.settings.click_seek_seconds = V[(i + 1) % V.len()];
+            }
+            2 => {
+                self.settings.amf_frc_enabled = !self.settings.amf_frc_enabled;
+                // Apply live; if the filter fails mpv keeps playing.
+                if self.settings.amf_frc_enabled {
+                    self.command(&format!("vf set amf_frc=profile={}", self.settings.amf_frc_profile));
+                } else {
+                    self.command("vf clr");
+                }
+                self.osd(if self.settings.amf_frc_enabled { "amf_frc 开" } else { "amf_frc 关" });
+            }
+            3 => {
+                self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
+                ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
+                if let Some(file) = &self.current_file {
+                    self.current_index = self.playlist.iter().position(|i| &i.path == file);
+                }
+            }
+            _ => {}
+        }
+        self.save_settings();
+        self.redraw_ui();
+    }
+
+    /// Returns true when the press landed on UI (video gestures skipped).
+    fn on_ui_button_down(&mut self, x: i32, y: i32) -> bool {
+        let hit = self.hit_test(x as f32, y as f32);
+        if hit == Hit::Video || hit == Hit::None {
+            return false;
+        }
+        self.show_ui();
+        self.pressed_hit = hit;
+        match hit {
+            Hit::Progress => {
+                self.drag_mode = DragMode::Progress;
+                self.drag_progress(x as f32);
+            }
+            Hit::Volume => {
+                self.drag_mode = DragMode::Volume;
+                self.drag_volume(x as f32);
+            }
+            _ => {}
+        }
+        unsafe { SetCapture(self.hwnd); }
+        self.redraw_ui();
+        true
+    }
+
+    fn on_ui_button_up(&mut self, x: i32, y: i32) -> bool {
+        if self.pressed_hit == Hit::None && self.drag_mode == DragMode::None {
+            return false;
+        }
+        let pressed = self.pressed_hit;
+        self.pressed_hit = Hit::None;
+        let was_drag = self.drag_mode != DragMode::None;
+        self.drag_mode = DragMode::None;
+        unsafe { let _ = ReleaseCapture(); }
+        if was_drag {
+            self.redraw_ui();
+            return true;
+        }
+        // Activate only if released over the same control.
+        if self.hit_test(x as f32, y as f32) == pressed {
+            match pressed {
+                Hit::Play => self.toggle_pause(),
+                Hit::Prev => self.play_relative(-1),
+                Hit::Next => self.play_relative(1),
+                Hit::Speed => self.cycle_speed(),
+                Hit::SidebarToggle => self.toggle_sidebar(),
+                Hit::SettingsButton => self.toggle_settings(),
+                Hit::Fullscreen => self.toggle_fullscreen(),
+                Hit::SidebarClose => self.toggle_sidebar(),
+                Hit::SidebarSort => {
+                    self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
+                    ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
+                    if let Some(file) = &self.current_file {
+                        self.current_index = self.playlist.iter().position(|i| &i.path == file);
+                    }
+                    self.save_settings();
+                }
+                Hit::SidebarItem(i) => self.play_index(i),
+                Hit::SettingsRow(row) => self.settings_row_activate(row),
+                _ => {}
+            }
+        }
+        self.redraw_ui();
+        true
+    }
+
+    fn drag_progress(&mut self, x: f32) {
+        let c = ui::control_layout(self.layout.control_bar);
+        let frac = ui::track_fraction(c.progress, x);
+        let dur = self.get_property_double("duration").unwrap_or(0.0);
+        if dur > 0.0 {
+            self.command(&format!("seek {:.3} absolute exact", frac * dur));
+        }
+        self.redraw_control();
+    }
+
+    fn drag_volume(&mut self, x: f32) {
+        let c = ui::control_layout(self.layout.control_bar);
+        let track = ui::Rect::new(c.volume.x + 30.0, c.volume.y, c.volume.w - 34.0, c.volume.h);
+        let frac = ui::track_fraction(track, x);
+        self.settings.muted = false;
+        self.set_property_flag("mute", false);
+        self.set_volume(frac * 130.0, false);
+        self.redraw_control();
+    }
+
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.show_ui();
+        match self.drag_mode {
+            DragMode::Progress => { self.drag_progress(x as f32); return; }
+            DragMode::Volume => { self.drag_volume(x as f32); return; }
+            DragMode::None => {}
+        }
+        let hit = self.hit_test(x as f32, y as f32);
+        if hit != self.hover {
+            self.hover = hit;
+            self.redraw_ui();
+        }
+    }
+
+    fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
+        self.show_ui();
+        if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
+            self.sidebar_scroll = ui::clamp_scroll(
+                self.layout.sidebar,
+                self.sidebar_scroll - (delta as f32 / 120.0) * 72.0,
+                self.playlist.len(),
+            );
+            self.redraw_ui();
+        } else if delta != 0 {
+            self.adjust_volume((delta as f64 / 120.0) * 5.0);
+            self.redraw_control();
         }
     }
 
@@ -933,14 +1407,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.on_drop_files(HDROP(wparam.0 as *mut c_void));
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_pos(lparam);
+            app.on_mouse_move(x, y);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_pos(lparam);
-            app.on_button_down(Button::Left, x, y);
+            if !app.on_ui_button_down(x, y) {
+                app.on_button_down(Button::Left, x, y);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let (x, y) = mouse_pos(lparam);
-            app.on_button_up(Button::Left, x, y);
+            if !app.on_ui_button_up(x, y) {
+                app.on_button_up(Button::Left, x, y);
+            }
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -965,9 +1448,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
-            if delta != 0 {
-                app.adjust_volume((delta as f64 / 120.0) * 5.0);
-            }
+            // Wheel coordinates are screen-space; convert to client.
+            let mut pt = windows::Win32::Foundation::POINT {
+                x: (lparam.0 & 0xffff) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            app.on_wheel(pt.x, pt.y, delta);
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -975,7 +1462,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // for seek/volume so holding the key keeps stepping.
             let repeat = (lparam.0 >> 30) & 1 == 1;
             let vk = wparam.0 as u16;
-            let toggle_key = vk == VK_SPACE.0 || vk == VK_K.0 || vk == VK_F.0 || vk == VK_M.0 || vk == VK_O.0;
+            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0);
             if !(repeat && toggle_key) {
                 app.on_key(vk);
             }
@@ -1033,8 +1520,10 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             let _ = std::fs::write(&log, format!("libmpv init failed: {err}\n"));
             app.set_title(&format!("libmpv 初始化失败：{err}"));
         }
+        app.redraw_ui();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
         SetTimer(Some(hwnd), TIMER_TITLE, 500, None);
+        SetTimer(Some(hwnd), TIMER_UI, 120, None);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);

@@ -9,6 +9,7 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]
