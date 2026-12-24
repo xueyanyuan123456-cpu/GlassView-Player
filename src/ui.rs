@@ -220,6 +220,7 @@ pub enum Hit {
     SidebarItem(usize),
     SidebarSort,
     SidebarClose,
+    SidebarScrollbar,
     SettingsRow(usize),
     SettingsClose,
     MenuItem(usize),
@@ -338,6 +339,100 @@ pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32, row
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
     let max_scroll = ((count as f32 * sidebar_row_h(row_h_logical, scale)) - view_h).max(0.0);
     scroll_px.clamp(0.0, max_scroll)
+}
+
+/// Inclusive-exclusive sidebar rows intersecting the list viewport.
+/// Drawing and thumbnail prioritisation share this range so a
+/// 1000+ item folder never walks/queues the whole playlist just to
+/// paint or fill the first screen.
+pub fn sidebar_visible_range(
+    sidebar: Rect,
+    scroll_px: f32,
+    count: usize,
+    scale: f32,
+    row_h_logical: f32,
+) -> std::ops::Range<usize> {
+    if count == 0 {
+        return 0..0;
+    }
+    let item_h = sidebar_row_h(row_h_logical, scale).max(1.0);
+    let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
+    let scroll = clamp_scroll(sidebar, scroll_px, count, scale, row_h_logical);
+    let first = ((scroll / item_h).floor() as usize).min(count - 1);
+    let last = (((scroll + view_h) / item_h).ceil() as usize).clamp(first + 1, count);
+    first..last
+}
+
+/// Right-edge sidebar scrollbar geometry in the same coordinate
+/// space as `sidebar`: `(track, thumb, hit_track)`. The visible
+/// thumb is a slim white-glass pill; `hit_track` is wider so it is
+/// easy to grab. Returns None when every row already fits.
+pub fn sidebar_scrollbar(
+    sidebar: Rect,
+    scroll_px: f32,
+    count: usize,
+    scale: f32,
+    row_h_logical: f32,
+) -> Option<(Rect, Rect, Rect)> {
+    let s = sane_scale(scale);
+    let item_h = sidebar_row_h(row_h_logical, scale);
+    let content_h = count as f32 * item_h;
+    let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
+    if count == 0 || content_h <= view_h + 0.5 || view_h <= 0.0 {
+        return None;
+    }
+    let track = Rect::new(
+        sidebar.right() - 10.0 * s,
+        sidebar.y + sidebar_header_h(scale) + 8.0 * s,
+        6.0 * s,
+        (sidebar.h - sidebar_header_h(scale) - 16.0 * s).max(0.0),
+    );
+    if track.h <= 0.0 {
+        return None;
+    }
+    let max_scroll = (content_h - view_h).max(0.0);
+    let thumb_h = (track.h * (view_h / content_h))
+        .clamp((36.0 * s).min(track.h), track.h);
+    let travel = (track.h - thumb_h).max(0.0);
+    let frac = if max_scroll > 0.0 {
+        clamp_scroll(sidebar, scroll_px, count, scale, row_h_logical) / max_scroll
+    } else {
+        0.0
+    };
+    let thumb = Rect::new(track.x, track.y + travel * frac, track.w, thumb_h);
+    let hit_track = Rect::new(
+        sidebar.right() - 18.0 * s,
+        track.y,
+        18.0 * s,
+        track.h,
+    );
+    Some((track, thumb, hit_track))
+}
+
+/// Convert a dragged scrollbar thumb top (same coords as sidebar)
+/// back to a clamped sidebar scroll offset. Direct 1:1 mapping:
+/// no easing/spring while the pointer is down.
+pub fn sidebar_scroll_from_thumb_top(
+    sidebar: Rect,
+    thumb_top: f32,
+    count: usize,
+    scale: f32,
+    row_h_logical: f32,
+) -> f32 {
+    let Some((track, thumb, _)) =
+        sidebar_scrollbar(sidebar, 0.0, count, scale, row_h_logical)
+    else {
+        return 0.0;
+    };
+    let item_h = sidebar_row_h(row_h_logical, scale);
+    let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
+    let max_scroll = ((count as f32 * item_h) - view_h).max(0.0);
+    let travel = (track.h - thumb.h).max(0.0);
+    if travel <= 0.0 || max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let frac = ((thumb_top - track.y) / travel).clamp(0.0, 1.0);
+    frac * max_scroll
 }
 
 // ---- context menu ------------------------------------------------------
@@ -519,18 +614,23 @@ pub fn framedrop_mode(speed: f64) -> &'static str {
     }
 }
 
-/// Fit `src_w`×`src_h` inside `dest` preserving aspect ratio
-/// (contain, never crop/stretch), centered. Used for sidebar
-/// thumbnails: the whole frame stays visible, leftover space is
-/// filled by the caller (glass tint / dimmed backdrop).
-pub fn contain_rect(dest: Rect, src_w: f32, src_h: f32) -> Rect {
+/// Center-crop source rect that fills `dest` exactly (cover):
+/// the drawn image covers the whole thumbnail box with no bars
+/// and no stretching; only the overflowing axis is cropped,
+/// symmetrically. Coordinates are in source-image pixels.
+pub fn cover_source_rect(dest: Rect, src_w: f32, src_h: f32) -> Rect {
     if dest.w <= 0.0 || dest.h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
-        return dest;
+        return Rect::new(0.0, 0.0, src_w.max(0.0), src_h.max(0.0));
     }
-    let scale = (dest.w / src_w).min(dest.h / src_h);
-    let w = src_w * scale;
-    let h = src_h * scale;
-    Rect::new(dest.x + (dest.w - w) / 2.0, dest.y + (dest.h - h) / 2.0, w, h)
+    let dest_aspect = dest.w / dest.h;
+    let src_aspect = src_w / src_h;
+    if src_aspect > dest_aspect {
+        let w = src_h * dest_aspect;
+        Rect::new((src_w - w) / 2.0, 0.0, w, src_h)
+    } else {
+        let h = src_w / dest_aspect;
+        Rect::new(0.0, (src_h - h) / 2.0, src_w, h)
+    }
 }
 
 /// Next index for sequential playback: the following item in
@@ -908,24 +1008,54 @@ mod tests {
     }
 
     #[test]
-    fn contain_preserves_aspect() {
-        let dest = Rect::new(10.0, 20.0, 300.0, 120.0);
-        // Wide 16:9 into a wider box: height-bound, pillarboxed.
-        let r = contain_rect(dest, 1920.0, 1080.0);
-        assert!((r.h - 120.0).abs() < 0.01);
-        assert!((r.w - 120.0 * 16.0 / 9.0).abs() < 0.01);
-        assert!((r.x - (10.0 + (300.0 - r.w) / 2.0)).abs() < 0.01);
-        // Vertical 9:16: full height, narrow, centered — whole
-        // frame visible, no crop.
-        let r = contain_rect(dest, 1080.0, 1920.0);
-        assert!((r.h - 120.0).abs() < 0.01);
-        assert!((r.w - 120.0 * 9.0 / 16.0).abs() < 0.01);
-        // Square source in a tall box: width-bound, letterboxed.
-        let r = contain_rect(Rect::new(0.0, 0.0, 100.0, 300.0), 480.0, 480.0);
-        assert_eq!((r.w, r.h), (100.0, 100.0));
-        assert_eq!(r.y, 100.0);
-        // Degenerate inputs return dest unchanged.
-        assert_eq!(contain_rect(dest, 0.0, 0.0), dest);
+    fn cover_source_rect_center_crops_to_fill() {
+        let dest = Rect::new(10.0, 20.0, 300.0, 120.0); // 2.5:1 thumb box
+        // 16:9 source is taller than the box: crop top/bottom,
+        // keep full width, crop is vertically centered.
+        let r = cover_source_rect(dest, 1920.0, 1080.0);
+        assert_eq!((r.x, r.w), (0.0, 1920.0));
+        assert!((r.h - 768.0).abs() < 0.01);
+        assert!((r.y - (1080.0 - r.h) / 2.0).abs() < 0.01);
+        assert!((r.w / r.h - dest.w / dest.h).abs() < 0.001);
+        // Portrait source in a wide box: crop top/bottom harder.
+        let r = cover_source_rect(dest, 1080.0, 1920.0);
+        assert_eq!((r.x, r.w), (0.0, 1080.0));
+        assert!((r.h - 432.0).abs() < 0.01);
+        assert!((r.y - 744.0).abs() < 0.01);
+        // Source wider than dest: crop left/right symmetrically.
+        let r = cover_source_rect(Rect::new(0.0, 0.0, 100.0, 300.0), 480.0, 480.0);
+        assert_eq!((r.y, r.h), (0.0, 480.0));
+        assert!((r.w - 160.0).abs() < 0.01 && (r.x - 160.0).abs() < 0.01);
+        // Degenerate inputs return the full source.
+        assert_eq!(cover_source_rect(dest, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn sidebar_scrollbar_geometry_and_drag_mapping() {
+        let sb = Rect::new(1000.0, 76.0, 340.0, 600.0);
+        // Everything fits: no scrollbar.
+        assert!(sidebar_scrollbar(sb, 0.0, 3, 1.0, SIDEBAR_ITEM_H).is_none());
+        // 1164 rows: thumb is minimum-size, pinned top at scroll 0
+        // and bottom at max scroll; drag mapping round-trips.
+        let (track, thumb, hit) =
+            sidebar_scrollbar(sb, 0.0, 1164, 1.0, 178.0).unwrap();
+        assert_eq!(thumb.y, track.y);
+        assert_eq!(thumb.h, 36.0);
+        assert!(hit.w > thumb.w && hit.contains(thumb.x + 1.0, thumb.y + 1.0));
+        let max = clamp_scroll(sb, 1e9, 1164, 1.0, 178.0);
+        let (_, thumb_end, _) = sidebar_scrollbar(sb, max, 1164, 1.0, 178.0).unwrap();
+        assert!((thumb_end.bottom() - track.bottom()).abs() < 0.01);
+        assert_eq!(sidebar_scroll_from_thumb_top(sb, track.y, 1164, 1.0, 178.0), 0.0);
+        assert!((sidebar_scroll_from_thumb_top(sb, thumb_end.y, 1164, 1.0, 178.0) - max).abs() < 0.01);
+        // Out-of-range drags clamp instead of overscrolling.
+        assert_eq!(sidebar_scroll_from_thumb_top(sb, -9999.0, 1164, 1.0, 178.0), 0.0);
+        assert!((sidebar_scroll_from_thumb_top(sb, 99999.0, 1164, 1.0, 178.0) - max).abs() < 0.01);
+        // Visible range is a small window, not the whole folder.
+        let range = sidebar_visible_range(sb, 0.0, 1164, 1.0, 178.0);
+        assert_eq!(range.start, 0);
+        assert!(range.end - range.start <= 5);
+        let range = sidebar_visible_range(sb, max, 1164, 1.0, 178.0);
+        assert_eq!(range.end, 1164);
     }
 
     #[test]

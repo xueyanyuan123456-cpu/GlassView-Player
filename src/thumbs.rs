@@ -1,41 +1,34 @@
 //! Sidebar video thumbnails, extracted in memory only.
 //!
-//! A single background thread owns one reusable libmpv instance (software
-//! decode, its own D3D11 device) and processes thumbnail requests
-//! sequentially: load file paused, seek to 10% of the duration (clamped to
-//! 1..=10 s), render one frame into an offscreen BGRA8 texture fitted into
-//! a 480x480 box, copy it to a staging texture and read the pixels back.
+//! Two or three below-normal-priority background threads each own a
+//! reusable libmpv instance (software decode, own D3D11 device).
+//! The app submits only the visible sidebar window plus a prefetch
+//! margin, in priority order; scrolling re-ranks the pending queue
+//! and prunes stale off-screen work, so opening a 1000+ file folder
+//! never queues the whole folder behind the first screen. Each job
+//! loads paused, keyframe-seeks near the start, renders one frame
+//! into an offscreen BGRA8 texture fitted into a 576x576 box, copies
+//! it to a staging texture and reads the pixels back.
 //!
-//! Nothing is ever written to disk: the mpv instance runs with
-//! `config=no`, no subtitle/audio tracks, empty shader/ICC cache dirs and
-//! no log file, and the resulting pixels live only in [`ThumbImage`]
-//! buffers handed to the UI thread via [`ThumbWorker::drain`]. The worker
-//! keeps no pixel data after a result is drained.
-//!
-//! Integration: declare `mod thumbs;` in main.rs (unconditional is fine —
-//! non-Windows builds get a stub that reports every thumbnail as `None`),
-//! create one [`ThumbWorker`] with the libmpv DLL path and the main
-//! window handle + a `WM_APP`-range message id, call
-//! [`ThumbWorker::request`] for each sidebar entry, and on that message
-//! call [`ThumbWorker::drain`] and upload the pixels (e.g. to a D2D
-//! bitmap). Requests are deduplicated for the lifetime of the worker, so
-//! re-requesting the same folder is free; create a fresh worker if a
-//! folder's contents changed and thumbnails must be re-extracted.
+//! Nothing is ever written to disk: the mpv instances run with
+//! `config=no`, no subtitle/audio tracks, empty shader/ICC cache
+//! dirs and no log file, and pixels live only in [`ThumbImage`]
+//! buffers handed to the UI thread via [`ThumbWorker::drain`]. The
+//! workers keep no pixel data after a result is drained; the app
+//! owns the bounded in-memory cache and may re-request an evicted
+//! thumbnail when it scrolls back into view.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// One extracted thumbnail frame.
 ///
 /// `bgra` is tightly packed BGRA8 (B, G, R, A byte order, matching
-/// `DXGI_FORMAT_B8G8R8A8_UNORM`), row stride `width * 4`, top row first.
-/// Alpha is forced to 255 for every pixel: video frames are opaque and
-/// mpv does not guarantee meaningful alpha in the render target, so the
-/// buffer is valid both as straight-alpha and as premultiplied (they are
-/// identical at alpha = 255) and can be uploaded as-is to a premultiplied
-/// D2D/DComp surface. No vertical flip is needed: D3D11 textures are
-/// stored top-row-first and mpv's D3D11 render API draws upright into the
-/// target (the same orientation the main player presents from its
-/// swapchain backbuffer).
+/// `DXGI_FORMAT_B8G8R8A8_UNORM`), row stride `width * 4`, top row
+/// first. Alpha is forced to 255 for every pixel, so the buffer is
+/// valid as premultiplied D2D input as-is. No vertical flip is
+/// needed: D3D11 textures are top-row-first and mpv's D3D11 render
+/// API draws upright into the target.
 #[derive(Clone)]
 pub struct ThumbImage {
     pub width: u32,
@@ -53,17 +46,104 @@ impl std::fmt::Debug for ThumbImage {
     }
 }
 
-/// Handle to the thumbnail background thread.
+/// Rank for one-off requests outside a priority window.
+#[cfg(test)]
+const LOW_RANK: usize = usize::MAX / 2;
+/// Pending cap. A visible+prefetch window is far smaller; this only
+/// bounds pathological callers.
+const MAX_PENDING: usize = 192;
+
+struct QueuedThumb {
+    path: PathBuf,
+    rank: usize,
+    seq: u64,
+}
+
+/// Small priority queue for thumbnail jobs. The window is tiny
+/// (visible rows + prefetch), so a Vec with min-rank pop is cheaper
+/// and simpler than a heap that cannot re-rank in place.
+#[derive(Default)]
+struct ThumbQueue {
+    jobs: Vec<QueuedThumb>,
+    queued: HashSet<PathBuf>,
+    next_seq: u64,
+}
+
+impl ThumbQueue {
+    #[cfg(test)]
+    fn request(&mut self, path: PathBuf) -> bool {
+        if self.queued.contains(&path) || self.jobs.len() >= MAX_PENDING {
+            return false;
+        }
+        self.queued.insert(path.clone());
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.jobs.push(QueuedThumb { path, rank: LOW_RANK, seq });
+        true
+    }
+
+    /// Make `paths` (best first) the pending window: re-rank jobs
+    /// already queued, enqueue missing ones, and prune pending jobs
+    /// outside the window so fast scrolling cannot leave workers
+    /// extracting rows the user has already passed. Paths in
+    /// `blocked_a`/`blocked_b` (in flight / awaiting drain) are not
+    /// duplicated.
+    fn prioritize(
+        &mut self,
+        paths: &[PathBuf],
+        blocked_a: &HashSet<PathBuf>,
+        blocked_b: &HashSet<PathBuf>,
+    ) {
+        let wanted: HashSet<&PathBuf> = paths.iter().collect();
+        self.jobs.retain(|job| wanted.contains(&job.path));
+        self.queued.retain(|path| wanted.contains(path));
+        for (rank, path) in paths.iter().enumerate() {
+            if blocked_a.contains(path) || blocked_b.contains(path) {
+                continue;
+            }
+            if let Some(job) = self.jobs.iter_mut().find(|job| &job.path == path) {
+                job.rank = rank;
+            } else if self.jobs.len() < MAX_PENDING {
+                self.queued.insert(path.clone());
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                self.jobs.push(QueuedThumb {
+                    path: path.clone(),
+                    rank,
+                    seq,
+                });
+            }
+        }
+    }
+
+    fn pop_best(&mut self) -> Option<PathBuf> {
+        let idx = self
+            .jobs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, job)| (job.rank, job.seq))
+            .map(|(idx, _)| idx)?;
+        let job = self.jobs.swap_remove(idx);
+        self.queued.remove(&job.path);
+        Some(job.path)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+}
+
+/// Handle to the thumbnail background workers.
 ///
-/// Cheap to create: the thread starts immediately but the libmpv instance
-/// and D3D11 device are created lazily on the first request, so `start`
+/// Cheap to create: threads start immediately but libmpv instances
+/// and D3D11 devices are created lazily on first use, so `start`
 /// never blocks and never fails. If the DLL cannot be loaded, every
 /// request simply completes with `None`.
 ///
-/// Dropping the worker asks the thread to exit: it finishes at most the
-/// file it is currently processing (bounded by the per-file timeout),
-/// discards the pending queue and tears the mpv instance down. Drop does
-/// not join the thread, so it never blocks the UI.
+/// Dropping the worker asks the threads to exit: each finishes at
+/// most the file it is currently processing (bounded by the
+/// per-file timeout), discards the pending queue and tears its mpv
+/// instance down. Drop does not join, so it never blocks the UI.
 pub struct ThumbWorker {
     #[cfg(windows)]
     shared: std::sync::Arc<win::Shared>,
@@ -74,17 +154,16 @@ pub struct ThumbWorker {
 #[cfg(not(windows))]
 #[derive(Default)]
 struct StubState {
-    seen: std::collections::HashSet<PathBuf>,
+    seen: HashSet<PathBuf>,
     results: Vec<(PathBuf, Option<ThumbImage>)>,
 }
 
 impl ThumbWorker {
-    /// Start the worker. `dll_path` is the `libmpv-2.dll` to load (same
-    /// one the main player uses). After each completed thumbnail (success
-    /// or failure) the worker posts `msg` to `hwnd_raw` via
-    /// `PostMessageW` with zero w/l params; the UI thread should then
-    /// call [`ThumbWorker::drain`]. Pass `hwnd_raw = 0` to disable
-    /// notifications and poll `drain` instead.
+    /// Start the workers. `dll_path` is the `libmpv-2.dll` to load
+    /// (same one the main player uses). After each completed
+    /// thumbnail the worker posts `msg` to `hwnd_raw`; the UI
+    /// thread should then call [`ThumbWorker::drain`]. Pass
+    /// `hwnd_raw = 0` to disable notifications and poll instead.
     pub fn start(dll_path: PathBuf, hwnd_raw: isize, msg: u32) -> Self {
         #[cfg(windows)]
         {
@@ -101,33 +180,27 @@ impl ThumbWorker {
         }
     }
 
-    /// Queue `path` for thumbnail extraction. No-op if the path was
-    /// already requested (queued, in flight, completed, or failed) during
-    /// this worker's lifetime. The pending queue is capped (512); when
-    /// full, the oldest unprocessed request is dropped silently (it may
-    /// be requested again later). Never blocks beyond a short mutex hold.
-    pub fn request(&self, path: PathBuf) {
+    /// Submit the current visible+prefetch window, best first.
+    /// Pending work outside the window is pruned and the rest is
+    /// re-ranked, so scrolling immediately redirects the workers.
+    pub fn prioritize(&self, paths: Vec<PathBuf>) {
         #[cfg(windows)]
         {
-            self.shared.request(path);
+            self.shared.prioritize(&paths);
         }
         #[cfg(not(windows))]
         {
             let mut stub = self.stub.lock().unwrap_or_else(|e| e.into_inner());
-            if stub.seen.insert(path.clone()) {
-                stub.results.push((path, None));
+            for path in paths {
+                if stub.seen.insert(path.clone()) {
+                    stub.results.push((path, None));
+                }
             }
         }
     }
 
-    /// Take all completed results since the last call, in completion
-    /// order. `None` means extraction failed (unsupported format, no
-    /// video track, decode error, or timeout) — show a placeholder.
-    /// Drained pixel buffers are owned by the caller; the worker retains
-    /// nothing.
-    /// Pause/resume extraction. The app pauses the worker while
-    /// playback speed is high (>1.5x) so soft-decode thumbnail
-    /// work never competes with the decoder for CPU.
+    /// Pause/resume extraction entirely (progress drag, >1.5x
+    /// playback): thumbnail decode must not fight the player/HDD.
     pub fn set_paused(&self, paused: bool) {
         #[cfg(windows)]
         {
@@ -139,6 +212,22 @@ impl ThumbWorker {
         }
     }
 
+    /// Throttle to a single active worker (e.g. >1x playback)
+    /// instead of pausing outright.
+    pub fn set_throttled(&self, throttled: bool) {
+        #[cfg(windows)]
+        {
+            self.shared.set_throttled(throttled);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = throttled;
+        }
+    }
+
+    /// Take all completed results since the last call. `None`
+    /// means extraction failed — show a placeholder. Drained
+    /// buffers are owned by the caller; workers retain nothing.
     pub fn drain(&self) -> Vec<(PathBuf, Option<ThumbImage>)> {
         #[cfg(windows)]
         {
@@ -147,7 +236,11 @@ impl ThumbWorker {
         #[cfg(not(windows))]
         {
             let mut stub = self.stub.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut stub.results)
+            let results = std::mem::take(&mut stub.results);
+            for (path, _) in &results {
+                stub.seen.remove(path);
+            }
+            results
         }
     }
 }
@@ -163,9 +256,9 @@ impl Drop for ThumbWorker {
 
 #[cfg(windows)]
 mod win {
-    use super::{PathBuf, ThumbImage};
+    use super::{PathBuf, ThumbImage, ThumbQueue};
     use crate::mpv_ffi::*;
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::HashSet;
     use std::ffi::{c_void, CString};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::time::{Duration, Instant};
@@ -190,26 +283,27 @@ mod win {
 
     /// Fit thumbnails into this box, preserving aspect ratio.
     /// Square so portrait videos keep enough width for the large
-    /// stacked sidebar sizes (a 320x180 box left them ~100px wide).
-    /// Worst case 480x480x4 = ~0.92MB per thumbnail in memory.
-    const BOX_W: u32 = 480;
-    const BOX_H: u32 = 480;
-    /// Pending-queue cap; oldest unprocessed request is dropped beyond it.
-    const MAX_PENDING: usize = 512;
-    /// Undrained-results cap (UI normally drains on every notification);
-    /// oldest result is dropped beyond it so pixels cannot pile up.
-    const MAX_RESULTS: usize = 512;
-    /// Total budget per file, loadfile through readback.
-    const FILE_TIMEOUT: Duration = Duration::from_secs(8);
-    /// Cap on waiting for the pre-seek first frame (it only needs to be
-    /// consumed so its render-update flag cannot be mistaken for the
-    /// seek frame's).
-    const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
-    /// After PLAYBACK_RESTART, how long to still wait for the render
-    /// update flag before rendering whatever frame mpv holds.
-    const RESTART_GRACE: Duration = Duration::from_millis(500);
-    /// Bounded wait for END_FILE after issuing `stop` between files.
-    const STOP_WAIT: Duration = Duration::from_millis(500);
+    /// stacked sidebar sizes; the UI center-crops to the row box.
+    /// Worst case 576x576x4 = ~1.32MB per thumbnail in memory,
+    /// bounded by the app-side LRU cache.
+    const BOX_W: u32 = 576;
+    const BOX_H: u32 = 576;
+    /// Undrained-results cap (UI normally drains on every
+    /// notification); oldest result is dropped beyond it so pixels
+    /// cannot pile up. Dropped paths may be requested again.
+    const MAX_RESULTS: usize = 128;
+    /// Total budget per file, loadfile through readback. A slow or
+    /// corrupt file must not occupy a worker for long while the
+    /// visible rows wait.
+    const FILE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Cap on waiting for the pre-seek first frame. It only needs
+    /// to prove the stream decodes; the seek wait below requires
+    /// playback-restart / not-seeking, so a late initial frame
+    /// cannot be mistaken for the seek result.
+    const FIRST_FRAME_WAIT: Duration = Duration::from_millis(400);
+    /// After PLAYBACK_RESTART, how long to still wait for the
+    /// render update flag before rendering whatever frame mpv holds.
+    const RESTART_GRACE: Duration = Duration::from_millis(200);
 
     // Event ids not (yet) in mpv_ffi; values from mpv client.h.
     const MPV_EVENT_PLAYBACK_RESTART: i32 = 13;
@@ -222,13 +316,29 @@ mod win {
 
     #[derive(Default)]
     struct State {
-        pending: VecDeque<PathBuf>,
-        /// Every path ever accepted (queued / in flight / done / failed),
-        /// minus ones dropped by the caps. This is the dedup set.
-        seen: HashSet<PathBuf>,
+        queue: ThumbQueue,
+        in_flight: HashSet<PathBuf>,
+        /// Completed but not yet drained (dedup only; pixels are in
+        /// `results` and ownership passes to the app on drain).
+        ready: HashSet<PathBuf>,
         results: Vec<(PathBuf, Option<ThumbImage>)>,
         shutdown: bool,
         paused: bool,
+        throttled: bool,
+        active: usize,
+        workers: usize,
+    }
+
+    impl State {
+        fn active_limit(&self) -> usize {
+            if self.paused {
+                0
+            } else if self.throttled {
+                1
+            } else {
+                self.workers.max(1)
+            }
+        }
     }
 
     pub struct Shared {
@@ -238,30 +348,35 @@ mod win {
 
     impl Shared {
         fn lock(&self) -> MutexGuard<'_, State> {
-            // Never propagate poisoning into the UI thread or kill the
-            // worker over a panic elsewhere; the state is plain data.
+            // Never propagate poisoning into the UI thread or kill
+            // a worker over a panic elsewhere; state is plain data.
             self.state.lock().unwrap_or_else(|e| e.into_inner())
         }
 
-        pub fn request(&self, path: PathBuf) {
+        pub fn prioritize(&self, paths: &[PathBuf]) {
             let mut st = self.lock();
-            if st.shutdown || st.seen.contains(&path) {
+            if st.shutdown {
                 return;
             }
-            if st.pending.len() >= MAX_PENDING {
-                if let Some(dropped) = st.pending.pop_front() {
-                    // Allow the dropped path to be requested again later.
-                    st.seen.remove(&dropped);
-                }
-            }
-            st.seen.insert(path.clone());
-            st.pending.push_back(path);
+            // Disjoint field borrows: queue mutably, dedup sets shared.
+            let State {
+                queue,
+                in_flight,
+                ready,
+                ..
+            } = &mut *st;
+            queue.prioritize(paths, in_flight, ready);
             drop(st);
-            self.cond.notify_one();
+            self.cond.notify_all();
         }
 
         pub fn drain(&self) -> Vec<(PathBuf, Option<ThumbImage>)> {
-            std::mem::take(&mut self.lock().results)
+            let mut st = self.lock();
+            let results = std::mem::take(&mut st.results);
+            for (path, _) in &results {
+                st.ready.remove(path);
+            }
+            results
         }
 
         pub fn shutdown(&self) {
@@ -274,27 +389,56 @@ mod win {
             self.cond.notify_all();
         }
 
-        fn push_result(&self, path: PathBuf, image: Option<ThumbImage>) {
+        pub fn set_throttled(&self, throttled: bool) {
+            self.lock().throttled = throttled;
+            self.cond.notify_all();
+        }
+
+        fn finish(&self, path: PathBuf, image: Option<ThumbImage>) {
             let mut st = self.lock();
+            st.in_flight.remove(&path);
+            st.active = st.active.saturating_sub(1);
             if st.results.len() >= MAX_RESULTS {
                 let (dropped, _) = st.results.remove(0);
-                st.seen.remove(&dropped);
+                st.ready.remove(&dropped);
             }
+            st.ready.insert(path.clone());
             st.results.push((path, image));
+            drop(st);
+            // A slot may have opened for a throttled/paused queue.
+            self.cond.notify_all();
+        }
+    }
+
+    fn worker_count() -> usize {
+        // 3 parallel extractors on a normal desktop CPU, 2 on
+        // small machines. More would fight playback and thrash an
+        // HDD with simultaneous seeks; each worker is below-normal
+        // priority and single-threaded lavc decode.
+        match std::thread::available_parallelism() {
+            Ok(n) if n.get() >= 6 => 3,
+            _ => 2,
         }
     }
 
     pub fn start(dll_path: PathBuf, hwnd_raw: isize, msg: u32) -> Arc<Shared> {
+        let workers = worker_count();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                workers,
+                ..State::default()
+            }),
             cond: Condvar::new(),
         });
-        let worker_shared = Arc::clone(&shared);
-        // If spawning fails the worker handle still works; requests queue
-        // up to the cap and drain stays empty. Practically unreachable.
-        let _ = std::thread::Builder::new()
-            .name("glassview-thumbs".to_string())
-            .spawn(move || worker_loop(worker_shared, dll_path, hwnd_raw, msg));
+        for i in 0..workers {
+            let worker_shared = Arc::clone(&shared);
+            let worker_dll = dll_path.clone();
+            // If spawning fails the handle still works; remaining
+            // workers drain the queue. Practically unreachable.
+            let _ = std::thread::Builder::new()
+                .name(format!("glassview-thumbs-{i}"))
+                .spawn(move || worker_loop(worker_shared, worker_dll, hwnd_raw, msg));
+        }
         shared
     }
 
@@ -307,9 +451,9 @@ mod win {
             };
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
-        // mpv/D3D11 do not strictly need COM on this thread (no audio, no
-        // hwdec), but initializing MTA is cheap insurance for any COM use
-        // inside libmpv. Balanced by CoUninitialize at thread exit.
+        // mpv/D3D11 do not strictly need COM on this thread (no
+        // audio, no hwdec), but initializing MTA is cheap insurance
+        // for any COM use inside libmpv.
         let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
         let mut extractor = Extractor::new(dll_path);
@@ -318,7 +462,6 @@ mod win {
                 let mut st = shared.lock();
                 loop {
                     if st.shutdown {
-                        // UI is gone: drop the queue, exit promptly.
                         drop(st);
                         drop(extractor);
                         if com_ok {
@@ -326,8 +469,10 @@ mod win {
                         }
                         return;
                     }
-                    if !st.paused {
-                        if let Some(path) = st.pending.pop_front() {
+                    if st.active < st.active_limit() && !st.queue.is_empty() {
+                        if let Some(path) = st.queue.pop_best() {
+                            st.in_flight.insert(path.clone());
+                            st.active += 1;
                             break path;
                         }
                     }
@@ -338,9 +483,9 @@ mod win {
                 }
             };
 
-            // A panic while processing one file must not kill the queue.
-            // The mpv instance is discarded afterwards (its state is
-            // unknown) and recreated for the next file.
+            // A panic while processing one file must not kill the
+            // worker. The mpv instance is discarded afterwards (its
+            // state is unknown) and recreated for the next file.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 extractor.extract(&path)
             }));
@@ -352,10 +497,10 @@ mod win {
                 }
             };
 
-            shared.push_result(path, image);
+            shared.finish(path, image);
             if hwnd_raw != 0 {
-                // The window may already be destroyed if the worker
-                // outlived it; PostMessageW then just fails harmlessly.
+                // The window may already be destroyed if a worker
+                // outlived it; PostMessageW then fails harmlessly.
                 let hwnd = HWND(hwnd_raw as *mut c_void);
                 let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
             }
@@ -462,8 +607,13 @@ mod win {
             // no libass/fontconfig), no audio, empty shader/ICC cache
             // dirs (empty disables those caches), no log file. Software
             // decode so thumbnail work never contends with the main
-            // player's GPU/hwdec path; decode threads capped for the
-            // same reason on the CPU side.
+            // player's GPU/hwdec sessions (2-3 thumbnail instances
+            // plus the player would multiply driver decode queues
+            // and can stutter playback). Parallelism comes from the
+            // worker pool instead: one lavc thread each, lowres
+            // decode where the codec supports it, loop filter and
+            // other quality-only work skipped — a 576px thumbnail
+            // does not need full-quality reconstruction.
             for (name, value) in [
                 ("config", "no"),
                 ("load-scripts", "no"),
@@ -489,8 +639,14 @@ mod win {
                 ("gpu-shader-cache-dir", ""),
                 ("icc-cache-dir", ""),
                 ("msg-level", "all=no"),
-                ("vd-lavc-threads", "4"),
-                ("demuxer-max-bytes", "33554432"),
+                ("vd-lavc-threads", "1"),
+                ("vd-lavc-lowres", "1"),
+                ("vd-lavc-skiploopfilter", "all"),
+                ("vd-lavc-fast", "yes"),
+                ("cache", "no"),
+                ("demuxer-readahead-secs", "0"),
+                ("demuxer-max-bytes", "8388608"),
+                ("demuxer-max-back-bytes", "1048576"),
             ] {
                 set_option(&api, handle, name, value);
             }
@@ -703,49 +859,55 @@ mod win {
             let escaped = path_str.replace('\\', "\\\\").replace('"', "\\\"");
 
             self.drain_events();
+            // Playlist entry ids increase monotonically. Remember
+            // the current one so events from the previous file
+            // (which we no longer stop/drain) can be told apart
+            // from this load's events even if they arrive late.
+            let prev_entry_id = self.get_int("playlist-entry-id").unwrap_or(-1);
             let deadline = Instant::now() + FILE_TIMEOUT;
             if !self.command(&format!("loadfile \"{escaped}\" replace")) {
                 return Outcome::Failed;
             }
-            let (outcome, may_be_loaded) = self.extract_loaded(deadline);
-            // Unload before the next file whatever happened, and consume
-            // the resulting END_FILE here so it cannot be mistaken for
-            // the next file's. (Entry-id filtering in extract_loaded is
-            // the second line of defence.) Skipped when the file already
-            // ended with an error: `stop` would produce no event and the
-            // drain would just burn its timeout on every bad file.
-            if may_be_loaded && !matches!(outcome, Outcome::InstanceDead) {
-                self.stop_and_drain();
-            } else {
-                self.drain_events();
-            }
+            let outcome = self.extract_loaded(deadline, prev_entry_id);
+            // No `stop` + END_FILE drain between files: that wait
+            // cost up to 500ms per thumbnail. The next loadfile
+            // `replace` unloads this file, and entry-id filtering
+            // in extract_loaded ignores its stale END_FILE.
+            self.drain_events();
             outcome
         }
 
-        /// Returns the outcome plus whether a file may still be loaded
-        /// (and therefore needs `stop` before the next request).
-        fn extract_loaded(&mut self, deadline: Instant) -> (Outcome, bool) {
+        fn extract_loaded(&mut self, deadline: Instant, prev_entry_id: i64) -> Outcome {
             // ---- wait for FILE_LOADED --------------------------------
             let mut entry_id: Option<i64> = None;
             loop {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    // Timed out; the file may still finish loading, so
-                    // the caller must `stop` it.
-                    return (Outcome::Failed, true);
+                    return Outcome::Failed;
                 };
                 match self.next_event(remaining.min(Duration::from_millis(250))) {
                     None => continue,
                     Some(ev) => match ev.id {
-                        MPV_EVENT_SHUTDOWN => return (Outcome::InstanceDead, false),
-                        MPV_EVENT_START_FILE => entry_id = ev.entry_id,
-                        MPV_EVENT_FILE_LOADED => break,
+                        MPV_EVENT_SHUTDOWN => return Outcome::InstanceDead,
+                        MPV_EVENT_START_FILE => {
+                            if ev.entry_id.map(|id| id > prev_entry_id).unwrap_or(false) {
+                                entry_id = ev.entry_id;
+                            }
+                        }
+                        MPV_EVENT_FILE_LOADED => {
+                            // Only ours: a stale FILE_LOADED from a
+                            // previous timed-out load has no accepted
+                            // START_FILE yet.
+                            if entry_id.is_some() {
+                                break;
+                            }
+                        }
                         MPV_EVENT_END_FILE => {
                             // Ignore stale END_FILEs from the previous
                             // file; ours ends the attempt (bad format,
                             // missing file, no playable stream...) and
                             // nothing is loaded anymore.
                             if entry_id.is_some() && ev.entry_id == entry_id {
-                                return (Outcome::Failed, false);
+                                return Outcome::Failed;
                             }
                         }
                         _ => {}
@@ -757,7 +919,7 @@ mod win {
             // No selected video track (audio-only file): `vid` reads
             // back as "no", so the int64 get fails.
             if self.get_int("vid").is_none() {
-                return (Outcome::Failed, true);
+                return Outcome::Failed;
             }
             let (vw, vh) = match (self.get_int("dwidth"), self.get_int("dheight")) {
                 (Some(w), Some(h)) if w > 0 && h > 0 => (w as u32, h as u32),
@@ -768,55 +930,56 @@ mod win {
             };
             let (out_w, out_h) = fit_box(vw, vh);
             let Some((rt, staging)) = self.textures(out_w, out_h) else {
-                return (Outcome::Failed, true);
+                return Outcome::Failed;
             };
 
             let duration = self.get_double("duration").filter(|d| *d > 0.0);
             let target = match duration {
-                // 10% in, clamped to 1..=10 s; for very short files the
-                // lower clamp shrinks so we never seek past the end.
-                Some(d) => (d * 0.1).clamp(1.0f64.min(d * 0.5), 10.0),
+                // 10% in, clamped to 1..=5 s: representative enough
+                // without a long HDD seek into the file. For very
+                // short files the lower clamp shrinks so we never
+                // seek past the end.
+                Some(d) => (d * 0.1).clamp(1.0f64.min(d * 0.5), 5.0),
                 None => 1.0,
             };
 
             // ---- get a frame at the target position -------------------
             if target >= 0.05 {
-                // Consume the initial frame first so its update flag is
-                // not mistaken for the seek frame's. Bounded wait: if it
-                // is slow, seek anyway (the seeking check below covers
-                // a late initial frame).
+                // Briefly wait for the initial frame to prove the
+                // stream decodes, but do not render it: the seek
+                // wait below requires playback-restart/not-seeking,
+                // so its update flag cannot be mistaken for the
+                // seek result. Bounded: seek anyway if it is slow.
                 let consume_deadline = (Instant::now() + FIRST_FRAME_WAIT).min(deadline);
-                if self.wait_frame(consume_deadline, entry_id, false) == Wait::Ready {
-                    if !self.render_into(&rt) {
-                        return (Outcome::InstanceDead, false);
-                    }
+                if self.wait_frame(consume_deadline, entry_id, false) == Wait::Dead {
+                    return Outcome::InstanceDead;
                 }
                 if Instant::now() >= deadline {
-                    return (Outcome::Failed, true);
+                    return Outcome::Failed;
                 }
-                if !self.command(&format!("seek {target:.3} absolute")) {
-                    return (Outcome::Failed, true);
+                if !self.command(&format!("seek {target:.3} absolute keyframes")) {
+                    return Outcome::Failed;
                 }
                 match self.wait_frame(deadline, entry_id, true) {
                     Wait::Ready | Wait::RenderAnyway => {}
-                    Wait::Failed => return (Outcome::Failed, true),
-                    Wait::Dead => return (Outcome::InstanceDead, false),
+                    Wait::Failed => return Outcome::Failed,
+                    Wait::Dead => return Outcome::InstanceDead,
                 }
             } else {
                 match self.wait_frame(deadline, entry_id, false) {
                     Wait::Ready | Wait::RenderAnyway => {}
-                    Wait::Failed => return (Outcome::Failed, true),
-                    Wait::Dead => return (Outcome::InstanceDead, false),
+                    Wait::Failed => return Outcome::Failed,
+                    Wait::Dead => return Outcome::InstanceDead,
                 }
             }
             if !self.render_into(&rt) {
-                return (Outcome::InstanceDead, false);
+                return Outcome::InstanceDead;
             }
 
             // ---- read back --------------------------------------------
             match self.readback(&rt, &staging, out_w, out_h) {
-                Some(image) => (Outcome::Image(image), true),
-                None => (Outcome::Failed, true),
+                Some(image) => Outcome::Image(image),
+                None => Outcome::Failed,
             }
         }
 
@@ -872,7 +1035,7 @@ mod win {
                 }
                 // Short sleep that also wakes early on the next event;
                 // that event is handled, not discarded.
-                if let Some(ev) = self.next_event(Duration::from_millis(10)) {
+                if let Some(ev) = self.next_event(Duration::from_millis(5)) {
                     if let Some(wait) = handle(ev, &mut restart_at) {
                         return wait;
                     }
@@ -930,25 +1093,6 @@ mod win {
             })
         }
 
-        fn stop_and_drain(&self) {
-            self.command("stop");
-            // Wait briefly for the END_FILE that `stop` produces (with
-            // keep-open the file is still loaded after EOF, so there is
-            // one). Bounded: a missing END_FILE only costs STOP_WAIT,
-            // and entry-id filtering protects the next file regardless.
-            let deadline = Instant::now() + STOP_WAIT;
-            loop {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                match self.next_event(remaining) {
-                    Some(ev) if ev.id == MPV_EVENT_END_FILE => break,
-                    Some(_) => continue,
-                    None => break,
-                }
-            }
-            self.drain_events();
-        }
     }
 
     impl Drop for ThumbMpv {
@@ -1088,5 +1232,51 @@ mod win {
         let w = ((vw as f64 * scale).round() as u32).clamp(2, BOX_W) & !1;
         let h = ((vh as f64 * scale).round() as u32).clamp(2, BOX_H) & !1;
         (w.max(2), h.max(2))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn queue_pops_visible_window_in_priority_order() {
+        let mut q = ThumbQueue::default();
+        let empty = HashSet::new();
+        q.prioritize(&paths(&["c.mp4", "a.mp4", "b.mp4"]), &empty, &empty);
+        assert_eq!(q.pop_best(), Some(PathBuf::from("c.mp4")));
+        assert_eq!(q.pop_best(), Some(PathBuf::from("a.mp4")));
+        assert_eq!(q.pop_best(), Some(PathBuf::from("b.mp4")));
+        assert_eq!(q.pop_best(), None);
+    }
+
+    #[test]
+    fn queue_reranks_and_prunes_stale_window() {
+        let mut q = ThumbQueue::default();
+        let empty = HashSet::new();
+        q.prioritize(&paths(&["a.mp4", "b.mp4", "c.mp4"]), &empty, &empty);
+        // User scrolls: c becomes visible, a/b fall out of window.
+        q.prioritize(&paths(&["c.mp4", "d.mp4"]), &empty, &empty);
+        assert_eq!(q.pop_best(), Some(PathBuf::from("c.mp4")));
+        assert_eq!(q.pop_best(), Some(PathBuf::from("d.mp4")));
+        assert_eq!(q.pop_best(), None, "stale a/b must be pruned");
+    }
+
+    #[test]
+    fn queue_dedups_in_flight_and_ready() {
+        let mut q = ThumbQueue::default();
+        let in_flight: HashSet<PathBuf> = paths(&["a.mp4"]).into_iter().collect();
+        let ready: HashSet<PathBuf> = paths(&["b.mp4"]).into_iter().collect();
+        q.prioritize(&paths(&["a.mp4", "b.mp4", "c.mp4"]), &in_flight, &ready);
+        assert_eq!(q.pop_best(), Some(PathBuf::from("c.mp4")));
+        assert_eq!(q.pop_best(), None);
+        // After drain/eviction the app may request it again.
+        assert!(q.request(PathBuf::from("a.mp4")));
+        assert!(!q.request(PathBuf::from("a.mp4")));
     }
 }

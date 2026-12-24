@@ -101,7 +101,7 @@ const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
-enum DragMode { None, Progress, Volume, SidebarResize }
+enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll }
 
 /// In-flight DComp animation, tracked so interruption resumes from
 /// the current presentation value instead of jumping.
@@ -196,6 +196,10 @@ struct App {
     playlist: Vec<PlaylistItem>,
     current_index: Option<usize>,
     sidebar_scroll: f32,
+    /// Pointer offset inside the scrollbar thumb while dragging it
+    /// (grab point respected: thumb never snaps to pointer center
+    /// unless the track itself was pressed).
+    sidebar_scroll_grab_offset: f32,
     hover: Hit,
     pressed_hit: Hit,
     ui_visible: bool,
@@ -250,8 +254,15 @@ struct App {
     right_key: Option<RightKeyState>,
     /// In-memory sidebar thumbnails (never written to disk).
     thumbs: std::collections::HashMap<PathBuf, std::sync::Arc<ThumbPixels>>,
+    /// LRU order (oldest first) + total pixel bytes for the
+    /// bounded in-memory thumbnail cache.
+    thumb_order: std::collections::VecDeque<PathBuf>,
+    thumb_bytes: usize,
     thumb_failed: std::collections::HashSet<PathBuf>,
     thumb_worker: Option<ThumbWorker>,
+    /// Last submitted visible window (first, last, playlist len);
+    /// identical windows are not resubmitted on every scroll tick.
+    thumb_window_key: Option<(usize, usize, usize)>,
     fullscreen: bool,
     saved_rect: RECT,
     saved_style: i32,
@@ -490,6 +501,7 @@ impl App {
             playlist: Vec::new(),
             current_index: None,
             sidebar_scroll: 0.0,
+            sidebar_scroll_grab_offset: 0.0,
             hover: Hit::None,
             pressed_hit: Hit::None,
             ui_visible: true,
@@ -517,8 +529,11 @@ impl App {
             last_left_click: None,
             right_key: None,
             thumbs: std::collections::HashMap::new(),
+            thumb_order: std::collections::VecDeque::new(),
+            thumb_bytes: 0,
             thumb_failed: std::collections::HashSet::new(),
             thumb_worker: None,
+            thumb_window_key: None,
             fullscreen: false,
             saved_rect: RECT::default(),
             saved_style: 0,
@@ -1071,6 +1086,7 @@ impl App {
                 self.settings.thumb_size.row_h());
         }
         self.current_file = Some(file);
+        self.thumb_window_key = None;
         self.request_thumbs();
         self.show_ui();
         self.redraw_ui();
@@ -1185,6 +1201,7 @@ impl App {
         // (and never resume it mid progress-drag).
         if let Some(worker) = &self.thumb_worker {
             worker.set_paused(speed > 1.5 || self.seek_preview.is_some());
+            worker.set_throttled(speed > 1.0);
         }
         self.redraw_control();
     }
@@ -1384,6 +1401,7 @@ impl App {
             }
         }
         self.apply_panel_offsets();
+        self.request_thumbs();
         self.redraw_ui();
     }
 
@@ -2281,6 +2299,14 @@ impl App {
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
     }
 
+    /// Sidebar-only redraw for scroll/thumb-result ticks: repainting
+    /// every panel per thumbnail made large folders crawl.
+    fn redraw_sidebar(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
+    }
+
     fn apply_panel_offsets(&self) {
         if let Some(panel) = &self.panel_control {
             let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + 28.0 * self.scale };
@@ -2392,6 +2418,9 @@ impl App {
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
         self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
+        if self.settings.sidebar_visible {
+            self.request_thumbs();
+        }
         self.redraw_ui();
     }
 
@@ -2477,6 +2506,14 @@ impl App {
             }
             if close_btn.contains(x, y) {
                 return Hit::SidebarClose;
+            }
+            if let Some((_track, _thumb, hit_track)) = ui::sidebar_scrollbar(
+                sb, self.sidebar_scroll, self.playlist.len(), self.scale,
+                self.settings.thumb_size.row_h(),
+            ) {
+                if hit_track.contains(x, y) {
+                    return Hit::SidebarScrollbar;
+                }
             }
             if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len(), self.scale, self.settings.thumb_size.row_h()) {
                 return Hit::SidebarItem(i);
@@ -2577,12 +2614,16 @@ impl App {
                 if let Some(file) = &self.current_file {
                     self.current_index = self.playlist.iter().position(|i| &i.path == file);
                 }
+                self.thumb_window_key = None;
+                self.request_thumbs();
             }
             4 => {
                 self.settings.thumb_size = self.settings.thumb_size.next();
                 self.sidebar_scroll = ui::clamp_scroll(
                     self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale,
                     self.settings.thumb_size.row_h());
+                self.thumb_window_key = None;
+                self.request_thumbs();
             }
             5 => self.settings.show_filename = !self.settings.show_filename,
             6 => self.settings.show_file_size = !self.settings.show_file_size,
@@ -2630,11 +2671,50 @@ impl App {
                 self.drag_mode = DragMode::Volume;
                 self.drag_volume(x as f32);
             }
+            Hit::SidebarScrollbar => {
+                self.drag_mode = DragMode::SidebarScroll;
+                if let Some((_track, thumb, _hit)) = ui::sidebar_scrollbar(
+                    self.layout.sidebar, self.sidebar_scroll, self.playlist.len(),
+                    self.scale, self.settings.thumb_size.row_h(),
+                ) {
+                    if thumb.contains(x as f32, y as f32) {
+                        // Respect the grab point inside the thumb.
+                        self.sidebar_scroll_grab_offset = y as f32 - thumb.y;
+                    } else {
+                        // Track press: center the thumb on the
+                        // pointer immediately, then drag from there.
+                        self.sidebar_scroll_grab_offset = thumb.h / 2.0;
+                        self.drag_sidebar_scroll(y as f32);
+                    }
+                }
+            }
             _ => {}
         }
         unsafe { SetCapture(self.hwnd); }
-        self.redraw_ui();
+        if hit == Hit::SidebarScrollbar {
+            self.redraw_sidebar();
+        } else {
+            self.redraw_ui();
+        }
         true
+    }
+
+    /// Scrollbar drag: content follows the thumb 1:1 (no easing
+    /// while the pointer is down), thumbnail priority follows the
+    /// newly visible window.
+    fn drag_sidebar_scroll(&mut self, y: f32) {
+        let next = ui::sidebar_scroll_from_thumb_top(
+            self.layout.sidebar,
+            y - self.sidebar_scroll_grab_offset,
+            self.playlist.len(),
+            self.scale,
+            self.settings.thumb_size.row_h(),
+        );
+        if (next - self.sidebar_scroll).abs() > 0.01 {
+            self.sidebar_scroll = next;
+            self.request_thumbs();
+        }
+        self.redraw_sidebar();
     }
 
     fn on_ui_button_up(&mut self, x: i32, y: i32) -> bool {
@@ -2683,9 +2763,15 @@ impl App {
                 }
                 if let Some(worker) = &self.thumb_worker {
                     worker.set_paused(self.speed > 1.5);
+                    worker.set_throttled(self.speed > 1.0);
                 }
             }
-            self.redraw_ui();
+            if pressed == Hit::SidebarScrollbar {
+                self.request_thumbs();
+                self.redraw_sidebar();
+            } else {
+                self.redraw_ui();
+            }
             return true;
         }
         // Activate only if released over the same control.
@@ -2706,6 +2792,8 @@ impl App {
                         self.current_index = self.playlist.iter().position(|i| &i.path == file);
                     }
                     self.save_settings();
+                    self.thumb_window_key = None;
+                    self.request_thumbs();
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
                 Hit::SettingsRow(row) => self.settings_row_activate(row),
@@ -2745,6 +2833,7 @@ impl App {
             self.log(&format!("progress preview cancelled target={target:.3}s"));
             if let Some(worker) = &self.thumb_worker {
                 worker.set_paused(self.speed > 1.5);
+                worker.set_throttled(self.speed > 1.0);
             }
             self.redraw_control();
         }
@@ -2797,12 +2886,17 @@ impl App {
                 }
                 return;
             }
+            DragMode::SidebarScroll => { self.drag_sidebar_scroll(y as f32); return; }
             DragMode::None => {}
         }
-        // Resize cursor over the sidebar edge handle.
+        // Resize/scroll cursors over the sidebar edge + scrollbar.
         unsafe {
             let hit = self.hit_test(x as f32, y as f32);
-            let cursor = if hit == Hit::SidebarResize { IDC_SIZEWE } else { IDC_ARROW };
+            let cursor = match hit {
+                Hit::SidebarResize => IDC_SIZEWE,
+                Hit::SidebarScrollbar => IDC_SIZENS,
+                _ => IDC_ARROW,
+            };
             if let Ok(c) = LoadCursorW(None, cursor) {
                 SetCursor(Some(c));
             }
@@ -2828,34 +2922,70 @@ impl App {
                 self.scale,
                 self.settings.thumb_size.row_h(),
             );
-            self.redraw_ui();
+            self.request_thumbs();
+            self.redraw_sidebar();
         } else if delta != 0 {
             self.adjust_volume((delta as f64 / 120.0) * 5.0);
             self.redraw_control();
         }
     }
 
-    /// Queue thumbnail extraction for playlist items not yet in
-    /// memory (and not previously failed). Worker decodes off the
-    /// UI thread; results arrive via WM_THUMB_READY. Nothing is
-    /// written to disk.
+    /// Submit the visible sidebar window (+ prefetch margin) to
+    /// the thumbnail workers, best first. Only this window is ever
+    /// queued: opening a 1164-file folder used to enqueue every
+    /// file sequentially, so the first screen waited behind the
+    /// whole folder. Scrolling re-ranks/prunes pending work via
+    /// `ThumbWorker::prioritize`. Nothing is written to disk.
     fn request_thumbs(&mut self) {
-        if self.playlist.is_empty() {
+        if self.playlist.is_empty() || !self.settings.sidebar_visible {
             return;
         }
+        let visible = ui::sidebar_visible_range(
+            self.layout.sidebar,
+            self.sidebar_scroll,
+            self.playlist.len(),
+            self.scale,
+            self.settings.thumb_size.row_h(),
+        );
+        let key = (visible.start, visible.end, self.playlist.len());
+        if self.thumb_window_key == Some(key) {
+            return;
+        }
+        self.thumb_window_key = Some(key);
         if self.thumb_worker.is_none() {
-            self.thumb_worker = Some(ThumbWorker::start(
+            let worker = ThumbWorker::start(
                 self.paths.libmpv_dll(),
                 self.hwnd.0 as isize,
                 WM_THUMB_READY,
-            ));
+            );
+            worker.set_paused(self.speed > 1.5 || self.seek_preview.is_some());
+            worker.set_throttled(self.speed > 1.0);
+            self.thumb_worker = Some(worker);
         }
-        if let Some(worker) = &self.thumb_worker {
-            for item in &self.playlist {
-                if !self.thumbs.contains_key(&item.path) && !self.thumb_failed.contains(&item.path) {
-                    worker.request(item.path.clone());
-                }
+        // Visible rows first (top to bottom), then prefetch below
+        // and above interleaved by distance, so whichever way the
+        // user scrolls next the nearest rows are already warm.
+        let visible_len = visible.end - visible.start;
+        let prefetch = (visible_len * 2).clamp(12, 32);
+        let mut order: Vec<usize> = visible.clone().collect();
+        for d in 1..=prefetch {
+            if visible.end + d - 1 < self.playlist.len() {
+                order.push(visible.end + d - 1);
             }
+            if visible.start >= d {
+                order.push(visible.start - d);
+            }
+        }
+        let paths: Vec<PathBuf> = order
+            .into_iter()
+            .map(|i| &self.playlist[i].path)
+            .filter(|path| {
+                !self.thumbs.contains_key(*path) && !self.thumb_failed.contains(*path)
+            })
+            .cloned()
+            .collect();
+        if let Some(worker) = &self.thumb_worker {
+            worker.prioritize(paths);
         }
     }
 
@@ -2865,29 +2995,56 @@ impl App {
         if results.is_empty() {
             return;
         }
+        // Visible paths are protected from eviction below.
+        let visible = ui::sidebar_visible_range(
+            self.layout.sidebar,
+            self.sidebar_scroll,
+            self.playlist.len(),
+            self.scale,
+            self.settings.thumb_size.row_h(),
+        );
+        let protected: std::collections::HashSet<PathBuf> = visible
+            .map(|i| self.playlist[i].path.clone())
+            .collect();
         for (path, image) in results {
             match image {
                 Some(img) => {
-                    // Memory cap: ~96MB of pixels; drop oldest-ish
-                    // entries (HashMap order) beyond the cap.
-                    let bytes: usize = self.thumbs.values().map(|t| t.bgra.len()).sum();
-                    if bytes > 96 * 1024 * 1024 {
-                        if let Some(old) = self.thumbs.keys().next().cloned() {
-                            self.thumbs.remove(&old);
-                        }
+                    if let Some(old) = self.thumbs.remove(&path) {
+                        self.thumb_bytes = self.thumb_bytes.saturating_sub(old.bgra.len());
+                        self.thumb_order.retain(|p| p != &path);
                     }
-                    self.thumbs.insert(path, std::sync::Arc::new(ThumbPixels {
+                    self.thumb_bytes += img.bgra.len();
+                    self.thumbs.insert(path.clone(), std::sync::Arc::new(ThumbPixels {
                         width: img.width,
                         height: img.height,
                         bgra: img.bgra,
                     }));
+                    self.thumb_order.push_back(path);
                 }
                 None => {
                     self.thumb_failed.insert(path);
                 }
             }
         }
-        self.redraw_ui();
+        // Bounded in-memory cache (~160MB of pixels): evict oldest
+        // non-visible entries. Evicted thumbnails can be
+        // re-extracted when scrolled back into view (worker dedup
+        // only covers queued/in-flight/undrained work).
+        const THUMB_CACHE_CAP: usize = 160 * 1024 * 1024;
+        while self.thumb_bytes > THUMB_CACHE_CAP {
+            let Some(pos) = self
+                .thumb_order
+                .iter()
+                .position(|path| !protected.contains(path))
+            else {
+                break;
+            };
+            let old = self.thumb_order.remove(pos).unwrap();
+            if let Some(px) = self.thumbs.remove(&old) {
+                self.thumb_bytes = self.thumb_bytes.saturating_sub(px.bgra.len());
+            }
+        }
+        self.redraw_sidebar();
     }
 
     fn save_settings(&self) {

@@ -154,10 +154,12 @@ pub struct GlassRenderer {
     /// Cached formats keyed by scale bits; rebuilt only when the
     /// DPI scale changes, not on every 120ms control-bar redraw.
     formats: std::cell::RefCell<Option<(u32, TextFormats)>>,
-    /// D2D bitmaps created from in-memory thumbnails, keyed by path.
-    thumb_bitmaps: std::cell::RefCell<
+    /// D2D bitmaps created from in-memory thumbnails, keyed by
+    /// path, with LRU order (oldest first) for bounded eviction.
+    thumb_bitmaps: std::cell::RefCell<(
         std::collections::HashMap<std::path::PathBuf, windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    >,
+        std::collections::VecDeque<std::path::PathBuf>,
+    )>,
 }
 
 impl GlassRenderer {
@@ -174,7 +176,7 @@ impl GlassRenderer {
                 d2d,
                 dwrite,
                 formats: std::cell::RefCell::new(None),
-                thumb_bitmaps: std::cell::RefCell::new(std::collections::HashMap::new()),
+                thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
             };
             // Fail fast at startup if text formats cannot be created.
             renderer.make_formats(1.0)?;
@@ -639,12 +641,21 @@ impl GlassRenderer {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
         }
-        for (i, item) in snap.playlist.iter().enumerate() {
+        // Only rows intersecting the viewport: a 1000+ item folder
+        // must not walk (or thumbnail-lookup) the whole playlist on
+        // every redraw/scroll tick.
+        let visible = ui::sidebar_visible_range(
+            Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
+            snap.scroll_px,
+            snap.playlist.len(),
+            s,
+            snap.thumb_size.row_h(),
+        );
+        for i in visible {
+            let item = &snap.playlist[i];
             let y = header_h + i as f32 * item_h - snap.scroll_px;
-            if y + item_h < header_h || y > sidebar.h {
-                continue;
-            }
-            let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 20.0 * s, item_h - 6.0 * s);
+            // Right gutter reserved for the scrollbar thumb.
+            let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
             if is_current {
                 self.fill_rounded(row, 14.0 * s, accent(0.16));
@@ -742,6 +753,28 @@ impl GlassRenderer {
             1.75 * s,
             handle_c,
         );
+        // Scrollbar: slim white-glass track + pill thumb on the
+        // right edge, draggable (hit geometry shared via ui.rs).
+        // Press/hover feedback is immediate color only — the drag
+        // itself tracks the pointer 1:1 with no animation.
+        if let Some((track, thumb, _hit)) = ui::sidebar_scrollbar(
+            Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
+            snap.scroll_px,
+            snap.playlist.len(),
+            s,
+            snap.thumb_size.row_h(),
+        ) {
+            self.fill_rounded(track, track.w / 2.0, ink(0.08));
+            let thumb_color = if snap.pressed == Hit::SidebarScrollbar {
+                accent(0.85)
+            } else if snap.hover == Hit::SidebarScrollbar {
+                ink(0.48)
+            } else {
+                ink(0.30)
+            };
+            self.fill_rounded(thumb, thumb.w / 2.0, thumb_color);
+            self.stroke_rounded(thumb, thumb.w / 2.0, white(0.55), 1.0 * s);
+        }
         unsafe { self.d2d.PopAxisAlignedClip() };
         if snap.playlist.is_empty() {
             self.text(
@@ -857,13 +890,10 @@ impl GlassRenderer {
     }
 
 
-    /// Draw an in-memory thumbnail into `dest` preserving the
-    /// frame's original aspect ratio (contain — the whole frame
-    /// stays visible, never stretched or cropped; user feedback
-    /// build #9). Leftover space gets a dimmed cover-fill of the
-    /// same frame under a white-glass wash, so pillar/letterbox
-    /// bars read as frosted glass instead of empty holes.
-    /// Creates/caches the D2D bitmap on first use.
+    /// Draw an in-memory thumbnail filling `dest` completely
+    /// (cover): center-crop the source to the box aspect, never
+    /// stretch, never leave pillar/letterbox bars. Creates/caches
+    /// the D2D bitmap on first use (LRU, bounded).
     fn draw_thumb_bitmap(
         &self,
         path: &std::path::Path,
@@ -880,11 +910,17 @@ impl GlassRenderer {
         }
         let bitmap = {
             let mut cache = self.thumb_bitmaps.borrow_mut();
-            if cache.len() > 128 {
-                cache.clear(); // crude cap; recreated on demand
-            }
-            match cache.get(path) {
-                Some(b) => b.clone(),
+            let (map, order) = &mut *cache;
+            match map.get(path) {
+                Some(b) => {
+                    let b = b.clone();
+                    // LRU touch: visible bitmaps survive eviction.
+                    if let Some(pos) = order.iter().position(|p| p == path) {
+                        order.remove(pos);
+                    }
+                    order.push_back(path.to_path_buf());
+                    b
+                }
                 None => {
                     let props = D2D1_BITMAP_PROPERTIES {
                         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -909,7 +945,19 @@ impl GlassRenderer {
                     };
                     match created {
                         Ok(b) => {
-                            cache.insert(path.to_path_buf(), b.clone());
+                            // Bounded GPU-side cache: evict oldest,
+                            // never clear-all (that made every
+                            // visible thumb recreate after 128).
+                            while map.len() >= 96 {
+                                match order.pop_front() {
+                                    Some(old) => {
+                                        map.remove(&old);
+                                    }
+                                    None => break,
+                                }
+                            }
+                            map.insert(path.to_path_buf(), b.clone());
+                            order.push_back(path.to_path_buf());
                             b
                         }
                         Err(_) => return false,
@@ -917,48 +965,18 @@ impl GlassRenderer {
                 }
             }
         };
-        let (sw, sh) = (px.width as f32, px.height as f32);
-        // Foreground: whole frame, original aspect, centered.
-        let fit = ui::contain_rect(dest, sw, sh);
-        // Backdrop: cover-fill source crop (only for the dimmed
-        // filler behind the contain frame; never the main image).
-        let dest_aspect = dest.w / dest.h;
-        let src_aspect = sw / sh;
-        let (mut sx, mut sy, mut cw, mut ch) = (0.0, 0.0, sw, sh);
-        if src_aspect > dest_aspect {
-            cw = sh * dest_aspect;
-            sx = (sw - cw) / 2.0;
-        } else {
-            ch = sw / dest_aspect;
-            sy = (sh - ch) / 2.0;
-        }
+        let src = ui::cover_source_rect(dest, px.width as f32, px.height as f32);
         unsafe {
-            // Rounded clip via geometry would need a path; axis clip
-            // to the thumb rect plus the rim stroke reads fine.
+            // Axis clip to the thumb rect; rim stroke drawn by caller.
             let _ = radius;
             self.d2d.PushAxisAlignedClip(&d2d_rect(dest), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if fit.w < dest.w - 0.5 || fit.h < dest.h - 0.5 {
-                // Frosted filler: same frame cover-filled at low
-                // opacity, washed toward white glass.
-                windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
-                    &self.d2d,
-                    &bitmap,
-                    Some(&d2d_rect(dest)),
-                    0.38,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    Some(&d2d_rect(Rect::new(sx, sy, cw, ch))),
-                );
-                if let Some(b) = self.brush(white(0.42)) {
-                    self.d2d.FillRectangle(&d2d_rect(dest), &b);
-                }
-            }
             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
                 &self.d2d,
                 &bitmap,
-                Some(&d2d_rect(fit)),
+                Some(&d2d_rect(dest)),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
+                Some(&d2d_rect(src)),
             );
             self.d2d.PopAxisAlignedClip();
         }
