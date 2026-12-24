@@ -8,6 +8,12 @@
 //!   fullscreen, so playback state never flips twice)
 //! - Right click on video: glass context menu (modal: while open
 //!   only menu items respond; a left tap outside exits it, Esc too)
+//! - Settings (S / gear / menu) and the F5 stats overlay are the
+//!   same kind of independent popup window as the menu (own HWND
+//!   + SetCapture, synchronous hide, click-outside/Esc closes);
+//!   the three popups are mutually exclusive. As in-window DComp
+//!   panels they ghosted (logic closed, pixels stayed, clicks
+//!   dead) — the popup HWND makes that impossible.
 //! - Right arrow: short press seek forward, hold (>=400ms)
 //!   hold-speed until release; left arrow seek back
 //! - Up/down + mouse wheel: volume, M: mute
@@ -123,7 +129,28 @@ struct PressState {
     drag_window: bool,
 }
 
-struct MenuPopup {
+/// The three modal popups. All share one implementation
+/// (ensure_popup/show_popup/close_popup + popup_wnd_proc):
+/// a top-level layered WS_POPUP with its own DComp target,
+/// SetCapture+SetFocus while open, synchronous ShowWindow
+/// hide on close. Settings/F5 used to be panels in the main
+/// window's visual tree and ghosted exactly like the old
+/// menu did; as popup HWNDs visual and logical state are
+/// the same thing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PopupKind { Menu, Settings, Stats }
+
+impl PopupKind {
+    fn name(self) -> &'static str {
+        match self {
+            PopupKind::Menu => "menu",
+            PopupKind::Settings => "settings",
+            PopupKind::Stats => "stats",
+        }
+    }
+}
+
+struct PopupWindow {
     hwnd: HWND,
     _target: IDCompositionTarget,
     _root: IDCompositionVisual,
@@ -145,8 +172,6 @@ struct App {
     panel_control: Option<Panel>,
     panel_sidebar: Option<Panel>,
     panel_capsule: Option<Panel>,
-    panel_settings: Option<Panel>,
-    panel_stats: Option<Panel>,
     panel_window: Option<Panel>,
     /// DXGI factory kept for creating the menu popup's swap chain.
     factory: IDXGIFactory2,
@@ -157,11 +182,16 @@ struct App {
     /// positioning only) is Some exactly while the popup is
     /// shown: close hides the HWND synchronously, so visual and
     /// logical state cannot diverge (no ghost menu possible).
-    menu_popup: Option<MenuPopup>,
+    menu_popup: Option<PopupWindow>,
     menu_rect: Option<ui::Rect>,
-    /// Reentrancy guard: hiding the popup fires capture/focus
-    /// messages that would otherwise re-enter close_menu.
-    closing_menu: bool,
+    /// Settings popup (same infrastructure as the menu);
+    /// `settings_open` is true exactly while it is shown.
+    settings_popup: Option<PopupWindow>,
+    /// F5 stats popup; `stats_open` likewise.
+    stats_popup: Option<PopupWindow>,
+    /// Reentrancy guard: hiding a popup fires capture/focus
+    /// messages that would otherwise re-enter its close path.
+    closing_popup: Option<PopupKind>,
     /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
     scale: f32,
     layout: Layout,
@@ -403,19 +433,11 @@ impl App {
         let panel_control = make_panel("control", layout.control_bar);
         let panel_sidebar = make_panel("sidebar", layout.sidebar);
         let panel_capsule = make_panel("capsule", layout.capsule);
-        let panel_settings = make_panel("settings", layout.settings);
-        let panel_stats = make_panel("stats", layout.stats);
-        if let Some(panel) = &panel_stats {
-            panel.set_opacity(0.0);
-            panel.set_visible(false);
-        }
+        // Settings/F5 are popup windows now (created lazily by
+        // ensure_popup), not panels in this visual tree.
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
-        if let Some(panel) = &panel_settings {
-            panel.set_opacity(0.0);
-            panel.set_visible(false);
-        }
         if !settings.sidebar_visible {
             if let Some(panel) = &panel_sidebar {
                 panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale, layout.sidebar.y);
@@ -441,13 +463,13 @@ impl App {
             panel_control,
             panel_sidebar,
             panel_capsule,
-            panel_settings,
-            panel_stats,
             panel_window,
             factory,
             menu_popup: None,
             menu_rect: None,
-            closing_menu: false,
+            settings_popup: None,
+            stats_popup: None,
+            closing_popup: None,
             scale,
             layout,
             playlist: Vec::new(),
@@ -955,19 +977,55 @@ impl App {
     }
 
     fn toggle_stats(&mut self) {
-        // Keyboard-initiated: instant, no animation (animate
-        // skill). Close is synchronous: apply_panel_offsets pins
-        // opacity 0 + SetVisible(false) + Commit in this call,
-        // so pixels cannot outlive the logical state.
+        self.set_stats_open(!self.stats_open, "toggle");
+    }
+
+    /// Single entry for F5 overlay visibility. The overlay is
+    /// an independent popup window (like the menu): close is a
+    /// synchronous ShowWindow(SW_HIDE), so it cannot ghost the
+    /// way the in-window panel did. Keyboard-initiated: instant,
+    /// no animation (animate skill). Every transition logs.
+    fn set_stats_open(&mut self, open: bool, reason: &str) {
         let before = self.stats_open;
-        self.stats_open = !self.stats_open;
-        if self.stats_open {
+        if open && !before {
+            // Mutual exclusion: opening stats closes the others.
+            self.close_menu();
+            self.set_settings_open(false, "stats open");
+            if !self.ensure_popup(PopupKind::Stats) {
+                self.log(&format!("stats {before} -> {before} ({reason}: popup unavailable)"));
+                return;
+            }
+            self.stats_open = true;
             self.stats_lines = self.collect_stats();
             self.stats_refreshed = Some(Instant::now());
+            self.show_popup(PopupKind::Stats, self.layout.stats);
+            self.redraw_stats();
+        } else if !open && before {
+            self.close_popup(PopupKind::Stats);
         }
-        self.apply_panel_offsets();
-        self.redraw_ui();
-        self.log(&format!("stats toggle {before} -> {}", self.stats_open));
+        if before != self.stats_open {
+            self.log(&format!("stats {before} -> {} ({reason})", self.stats_open));
+        }
+    }
+
+    fn redraw_stats(&self) {
+        if let (Some(glass), Some(popup)) = (&self.glass, &self.stats_popup) {
+            if self.stats_open {
+                let r = self.layout.stats;
+                let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
+                glass.draw_stats(&popup.panel, local, &self.stats_lines, self.scale);
+            }
+        }
+    }
+
+    fn redraw_settings(&self) {
+        if let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) {
+            if self.settings_open {
+                let r = self.layout.settings;
+                let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
+                glass.draw_settings(&popup.panel, local, &self.snapshot());
+            }
+        }
     }
 
     fn load_file(&mut self, file: PathBuf) {
@@ -1249,10 +1307,10 @@ impl App {
     /// it to every panel (including window_bar). Used by WM_SIZE and
     /// WM_DPICHANGED (where the size may not change but scale does).
     fn relayout(&mut self) {
-        // Native menus dismiss on resize/DPI change; keeping the
-        // old rect would misalign drawing vs hit testing.
-        if self.menu_rect.is_some() {
-            self.close_menu();
+        // Native popups dismiss on resize/DPI change; keeping
+        // the old rect would misalign drawing vs hit testing.
+        if let Some(kind) = self.popup_open() {
+            self.close_popup(kind);
         }
         self.layout = ui::compute_layout(
             self.width as f32,
@@ -1268,8 +1326,6 @@ impl App {
             ("control", &mut self.panel_control, self.layout.control_bar),
             ("sidebar", &mut self.panel_sidebar, self.layout.sidebar),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
-            ("settings", &mut self.panel_settings, self.layout.settings),
-            ("stats", &mut self.panel_stats, self.layout.stats),
             ("window", &mut self.panel_window, self.layout.window_bar),
         ] {
             if let Some(panel) = panel {
@@ -1459,7 +1515,7 @@ impl App {
         // Modal menu: right/middle releases do nothing (the menu
         // no longer moves/closes on right click; only a left tap
         // outside or Esc exits it).
-        if self.menu_rect.is_some() && button != Button::Left {
+        if self.popup_open().is_some() && button != Button::Left {
             self.press = None;
             return;
         }
@@ -1501,8 +1557,8 @@ impl App {
                 // Menu already open: the popup owns input; a
                 // right release reaching the main window means
                 // capture was lost — dismiss, never reopen/move.
-                if self.menu_rect.is_some() {
-                    self.close_menu();
+                if let Some(kind) = self.popup_open() {
+                    self.close_popup(kind);
                     return;
                 }
                 self.open_menu(x, y)
@@ -1511,16 +1567,60 @@ impl App {
         }
     }
 
-    /// Create the menu popup window on first use. It is a
-    /// top-level layered WS_POPUP with its own DComp target;
-    /// the white-glass menu is drawn into it exactly like the
-    /// old in-window panel, but input and visibility belong to
-    /// this HWND alone.
-    fn ensure_menu_popup(&mut self) -> bool {
-        if self.menu_popup.is_some() {
+    /// Which modal popup is open, if any (they are mutually
+    /// exclusive, so at most one).
+    fn popup_open(&self) -> Option<PopupKind> {
+        if self.menu_rect.is_some() {
+            Some(PopupKind::Menu)
+        } else if self.settings_open {
+            Some(PopupKind::Settings)
+        } else if self.stats_open {
+            Some(PopupKind::Stats)
+        } else {
+            None
+        }
+    }
+
+    fn popup_slot(&mut self, kind: PopupKind) -> &mut Option<PopupWindow> {
+        match kind {
+            PopupKind::Menu => &mut self.menu_popup,
+            PopupKind::Settings => &mut self.settings_popup,
+            PopupKind::Stats => &mut self.stats_popup,
+        }
+    }
+
+    fn popup_ref(&self, kind: PopupKind) -> Option<&PopupWindow> {
+        match kind {
+            PopupKind::Menu => self.menu_popup.as_ref(),
+            PopupKind::Settings => self.settings_popup.as_ref(),
+            PopupKind::Stats => self.stats_popup.as_ref(),
+        }
+    }
+
+    /// Popup size in client pixels (the rect it occupies over
+    /// the main window; drawing/hit-testing use local coords).
+    fn popup_rect(&self, kind: PopupKind) -> ui::Rect {
+        match kind {
+            PopupKind::Menu => self.menu_rect.unwrap_or_else(|| {
+                ui::Rect::new(0.0, 0.0, ui::MENU_W * self.scale, ui::menu_height(self.scale))
+            }),
+            PopupKind::Settings => self.layout.settings,
+            PopupKind::Stats => self.layout.stats,
+        }
+    }
+
+    /// Create a popup window on first use. Top-level layered
+    /// WS_POPUP with its own DComp target; the white-glass
+    /// content is drawn into it exactly like the old in-window
+    /// panels, but input and visibility belong to this HWND
+    /// alone. All three popups share the window class and
+    /// popup_wnd_proc, which dispatches by HWND.
+    fn ensure_popup(&mut self, kind: PopupKind) -> bool {
+        if self.popup_ref(kind).is_some() {
             return true;
         }
-        let class_name = wide("GlassViewMenuPopup");
+        let name = kind.name();
+        let class_name = wide("GlassViewPopup");
         let title = wide("");
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1538,8 +1638,7 @@ impl App {
         let hwnd = match hwnd {
             Ok(h) => h,
             Err(e) => {
-                glass::append_log(&self.paths.logs.join("app.log"),
-                    &format!("menu popup create failed: {e}"));
+                self.log(&format!("{name} popup create failed: {e}"));
                 return false;
             }
         };
@@ -1550,8 +1649,7 @@ impl App {
         let target = match unsafe { self.dcomp_device.CreateTargetForHwnd(hwnd, true) } {
             Ok(v) => v,
             Err(e) => {
-                glass::append_log(&self.paths.logs.join("app.log"),
-                    &format!("menu popup DComp target failed: {e}"));
+                self.log(&format!("{name} popup DComp target failed: {e}"));
                 return false;
             }
         };
@@ -1564,63 +1662,39 @@ impl App {
                 return false;
             }
         }
-        let home = ui::Rect::new(0.0, 0.0, ui::MENU_W * self.scale, ui::menu_height(self.scale));
+        let r = self.popup_rect(kind);
+        let home = ui::Rect::new(0.0, 0.0, r.w, r.h);
         let panel = match glass::create_panel(
             &self.dcomp_device, &self.factory, &self.device, &root, home,
-            "menu", self.paths.logs.join("app.log"),
+            name, self.paths.logs.join("app.log"),
         ) {
             Ok(panel) => panel,
             Err(e) => {
-                glass::append_log(&self.paths.logs.join("app.log"),
-                    &format!("menu popup panel failed: {e}"));
+                self.log(&format!("{name} popup panel failed: {e}"));
                 return false;
             }
         };
         panel.set_opacity(1.0);
         panel.set_visible(true);
-        self.commit_dcomp("menu popup create");
-        glass::append_log(&self.paths.logs.join("app.log"), "menu popup created");
-        self.menu_popup = Some(MenuPopup { hwnd, _target: target, _root: root, panel });
+        self.commit_dcomp("popup create");
+        self.log(&format!("{name} popup created visual3_ok={}", panel.visual3_ok()));
+        *self.popup_slot(kind) = Some(PopupWindow { hwnd, _target: target, _root: root, panel });
         true
     }
 
-    fn open_menu(&mut self, x: i32, y: i32) {
-        // Mutual exclusion with settings, clean input state,
-        // hold-speed restore: same hygiene as before, but the
-        // menu itself is now the popup HWND.
-        if self.settings_open {
-            self.set_settings_open(false, "menu open");
-        }
-        self.press = None;
-        self.pressed_hit = Hit::None;
-        self.drag_mode = DragMode::None;
-        self.last_left_click = None;
-        self.pending_top_click = None;
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
-        if let Some(state) = self.right_key.take() {
-            if state.engaged {
-                self.set_speed(state.prev_speed);
-            }
-        }
-        unsafe { let _ = ReleaseCapture(); }
-        if !self.ensure_menu_popup() {
-            return;
-        }
-        self.show_ui();
-        let rect = ui::menu_rect(
-            self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
-        self.menu_rect = Some(rect);
-        self.hover = Hit::None;
-        // Position in screen coords, show, capture ALL mouse
-        // input to the popup, take keyboard focus. From here
-        // every click anywhere lands in menu_wnd_proc: item =
-        // execute, padding = swallow, outside = dismiss only.
+    /// Show a popup over the main window at `rect` (client
+    /// coords), then capture ALL mouse input to it and take
+    /// keyboard focus. From here every click anywhere lands in
+    /// popup_wnd_proc: control = execute, padding = swallow,
+    /// outside = dismiss only. Caller sets the logical open
+    /// flag first so re-entrant messages see the open state.
+    fn show_popup(&mut self, kind: PopupKind, rect: ui::Rect) {
         let mut origin = windows::Win32::Foundation::POINT {
             x: rect.x.round() as i32,
             y: rect.y.round() as i32,
         };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
-        if let Some(popup) = &mut self.menu_popup {
+        if let Some(popup) = self.popup_slot(kind).as_mut() {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
             let _ = popup.panel.resize(local);
             popup.panel.set_offset(0.0, 0.0);
@@ -1635,32 +1709,37 @@ impl App {
                 );
             }
         }
-        self.commit_dcomp("menu open");
-        self.redraw_menu();
-        if let Some(popup) = &self.menu_popup {
+        self.commit_dcomp("popup open");
+        if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 SetCapture(popup.hwnd);
                 let _ = SetFocus(Some(popup.hwnd));
             }
         }
-        glass::append_log(&self.paths.logs.join("app.log"),
-            &format!("menu open at client=({x},{y}) rect=({:.0},{:.0},{:.0}x{:.0})",
-                rect.x, rect.y, rect.w, rect.h));
+        self.log(&format!(
+            "{} popup open rect=({:.0},{:.0},{:.0}x{:.0})",
+            kind.name(), rect.x, rect.y, rect.w, rect.h));
     }
 
-    /// Synchronous close: hide the popup HWND and release
-    /// capture in the same call that clears the logical state.
-    /// No fade-out, no settle timer — pixels cannot outlive
-    /// logic, which was the ghost-menu failure mode.
-    fn close_menu(&mut self) {
-        if self.menu_rect.take().is_none() || self.closing_menu {
+    /// Synchronous close: clear the logical state FIRST (so
+    /// capture/focus messages fired by hiding see "closed" and
+    /// cannot re-enter), release capture, hide the HWND, hand
+    /// focus back — all in this call. No fade-out, no settle
+    /// timer: pixels cannot outlive logic.
+    fn close_popup(&mut self, kind: PopupKind) {
+        let was_open = match kind {
+            PopupKind::Menu => self.menu_rect.take().is_some(),
+            PopupKind::Settings => std::mem::replace(&mut self.settings_open, false),
+            PopupKind::Stats => std::mem::replace(&mut self.stats_open, false),
+        };
+        if !was_open || self.closing_popup == Some(kind) {
             return;
         }
-        self.closing_menu = true;
-        if matches!(self.hover, Hit::MenuItem(_)) {
+        self.closing_popup = Some(kind);
+        if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
         }
-        if let Some(popup) = &self.menu_popup {
+        if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 if GetCapture() == popup.hwnd {
                     let _ = ReleaseCapture();
@@ -1669,8 +1748,43 @@ impl App {
                 let _ = SetFocus(Some(self.hwnd));
             }
         }
-        self.closing_menu = false;
+        self.closing_popup = None;
+        self.log(&format!("{} popup close", kind.name()));
         self.redraw_ui();
+    }
+
+    fn open_menu(&mut self, x: i32, y: i32) {
+        // Mutual exclusion, clean input state, hold-speed
+        // restore: same hygiene as before.
+        self.set_settings_open(false, "menu open");
+        self.set_stats_open(false, "menu open");
+        self.press = None;
+        self.pressed_hit = Hit::None;
+        self.drag_mode = DragMode::None;
+        self.last_left_click = None;
+        self.pending_top_click = None;
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
+        if let Some(state) = self.right_key.take() {
+            if state.engaged {
+                self.set_speed(state.prev_speed);
+            }
+        }
+        unsafe { let _ = ReleaseCapture(); }
+        if !self.ensure_popup(PopupKind::Menu) {
+            return;
+        }
+        self.show_ui();
+        let rect = ui::menu_rect(
+            self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
+        self.menu_rect = Some(rect);
+        self.hover = Hit::None;
+        self.show_popup(PopupKind::Menu, rect);
+        self.redraw_menu();
+        self.log(&format!("menu open at client=({x},{y})"));
+    }
+
+    fn close_menu(&mut self) {
+        self.close_popup(PopupKind::Menu);
     }
 
     fn redraw_menu(&self) {
@@ -1777,24 +1891,12 @@ impl App {
         // (video, sidebar, settings underneath) only dismisses.
         // Menu open but the click reached the main window:
         // capture was lost. Dismiss only, swallow the up.
-        if self.menu_rect.is_some() {
+        if let Some(kind) = self.popup_open() {
+            // Popup open but the click reached the main window:
+            // capture was lost. Dismiss only, swallow the up.
             self.swallow_left_up = true;
             self.press = None;
-            self.close_menu();
-            return;
-        }
-        // Settings open: a click outside the panel closes it
-        // and is swallowed whole (no pause, no control under
-        // it fires). Previously the route result was computed
-        // and discarded, so point-outside did nothing and the
-        // panel felt stuck.
-        let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
-        if ui::route_click(None, settings_rect, x as f32, y as f32, self.scale)
-            == ui::ClickRoute::SettingsDismiss
-        {
-            self.swallow_left_up = true;
-            self.press = None;
-            self.set_settings_open(false, "click outside");
+            self.close_popup(kind);
             return;
         }
         let hit = self.hit_test(x as f32, y as f32);
@@ -1868,15 +1970,13 @@ impl App {
                     if due {
                         self.stats_lines = self.collect_stats();
                         self.stats_refreshed = Some(Instant::now());
-                        if let (Some(glass), Some(panel)) = (&self.glass, &self.panel_stats) {
-                            glass.draw_stats(panel, self.layout.stats, &self.stats_lines, self.scale);
-                        }
+                        self.redraw_stats();
                     }
                 }
             }
             TIMER_HIDE_UI => {
                 unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
-                if self.drag_mode == DragMode::None && !self.settings_open && self.menu_rect.is_none() {
+                if self.drag_mode == DragMode::None && self.popup_open().is_none() {
                     self.hide_ui();
                 } else {
                     // Menu/settings/drag in progress: check again
@@ -1890,8 +1990,8 @@ impl App {
     }
 
     fn on_key(&mut self, vk: u16) {
-        // Modal menu: every key is dead except Esc (exit menu).
-        if self.menu_rect.is_some() && vk != VK_ESCAPE.0 {
+        // Modal popup: every key is dead except Esc (exit popup).
+        if self.popup_open().is_some() && vk != VK_ESCAPE.0 {
             return;
         }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -1915,12 +2015,12 @@ impl App {
             v if v == VK_F.0 => self.toggle_fullscreen(),
             v if v == VK_F5.0 => self.toggle_stats(),
             v if v == VK_ESCAPE.0 => {
-                if self.menu_rect.is_some() {
-                    self.close_menu();
-                } else if self.settings_open {
-                    self.toggle_settings();
-                } else if self.stats_open {
-                    self.toggle_stats();
+                if let Some(kind) = self.popup_open() {
+                    match kind {
+                        PopupKind::Settings => self.set_settings_open(false, "esc"),
+                        PopupKind::Stats => self.set_stats_open(false, "esc"),
+                        PopupKind::Menu => self.close_menu(),
+                    }
                 } else if self.fullscreen {
                     self.toggle_fullscreen();
                 }
@@ -1952,7 +2052,9 @@ impl App {
     /// Focus loss must not leave hold-speed stuck on, a menu
     /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
-        self.close_menu();
+        if let Some(kind) = self.popup_open() {
+            self.close_popup(kind);
+        }
         self.cancel_seek_preview();
         self.press = None;
         self.pressed_hit = Hit::None;
@@ -2020,14 +2122,8 @@ impl App {
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
-        if self.settings_open {
-            if let Some(panel) = &self.panel_settings { glass.draw_settings(panel, self.layout.settings, &snap); }
-        }
-        if self.stats_open {
-            if let Some(panel) = &self.panel_stats {
-                glass.draw_stats(panel, self.layout.stats, &self.stats_lines, self.scale);
-            }
-        }
+        self.redraw_settings();
+        self.redraw_stats();
         if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
             glass.draw_menu(&popup.panel, local, &snap);
@@ -2058,18 +2154,6 @@ impl App {
             };
             panel.set_offset(x, self.layout.sidebar.y);
             panel.set_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
-        }
-        if let Some(panel) = &self.panel_settings {
-            panel.set_offset(self.layout.settings.x, self.layout.settings.y);
-            panel.set_opacity(if self.settings_open { 1.0 } else { 0.0 });
-            panel.set_visible(self.settings_open);
-        }
-        if let Some(panel) = &self.panel_stats {
-            panel.set_offset(self.layout.stats.x, self.layout.stats.y);
-            // Independent of UI auto-hide: the overlay stays until
-            // F5/Esc, like PotPlayer's.
-            panel.set_opacity(if self.stats_open { 1.0 } else { 0.0 });
-            panel.set_visible(self.stats_open);
         }
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
@@ -2170,64 +2254,46 @@ impl App {
         self.set_settings_open(!self.settings_open, "toggle");
     }
 
-    /// Single entry for settings visibility. CLOSE IS
-    /// SYNCHRONOUS: opacity 0 + SetVisible(false) + Commit in
-    /// this call, no fade-out, no settle timer — the old
-    /// fade+settle path is what left a ghost panel that
-    /// swallowed clicks while logic said closed. Open keeps a
-    /// short fade-in (occasional popover, emil-design-eng) but
-    /// visibility is pinned true first. Every transition logs.
+    /// Single entry for settings visibility. Settings is an
+    /// independent popup window (like the menu): open shows it
+    /// with capture+focus, close is a synchronous
+    /// ShowWindow(SW_HIDE) — no fade, no settle timer. As an
+    /// in-window panel it ghosted (stuck on screen, rows and
+    /// the x button dead) even with synchronous panel hiding;
+    /// the popup HWND removes that whole failure class.
+    /// Instant both ways (emil-design-eng: high-frequency
+    /// surface, exit/enter must not lag the click).
+    /// Every transition logs.
     fn set_settings_open(&mut self, open: bool, reason: &str) {
         let before = self.settings_open;
         if open && !before {
-            // Mutual exclusion: opening settings closes the menu.
+            // Mutual exclusion with menu + stats.
             self.close_menu();
-        }
-        self.settings_open = open;
-        self.show_ui();
-        if open {
-            if let Some(panel) = &self.panel_settings {
-                panel.set_offset(self.layout.settings.x, self.layout.settings.y);
-                panel.set_visible(true);
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
-                    0.0, 1.0, motion::POPOVER_MS, &self.paths.logs.join("app.log"));
+            self.set_stats_open(false, "settings open");
+            if !self.ensure_popup(PopupKind::Settings) {
+                self.log(&format!("settings {before} -> {before} ({reason}: popup unavailable)"));
+                return;
             }
-            self.commit_dcomp("settings open");
-            // Settle remains only as an entrance safety net.
-            self.arm_settle(motion::POPOVER_MS as u64 + 60);
-        } else if let Some(panel) = &self.panel_settings {
-            panel.set_opacity(0.0);
-            panel.set_visible(false);
-            self.commit_dcomp("settings close");
+            self.settings_open = true;
+            self.hover = Hit::None;
+            self.show_ui();
+            self.show_popup(PopupKind::Settings, self.layout.settings);
+            self.redraw_settings();
+        } else if !open && before {
+            self.close_popup(PopupKind::Settings);
         }
-        self.redraw_ui();
-        self.log(&format!("settings {before} -> {open} ({reason})"));
+        if before != self.settings_open {
+            self.log(&format!("settings {before} -> {} ({reason})", self.settings_open));
+        }
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Hit {
-        // Hover derives from the same routing decision as
-        // activation (ui::route_click): menu first (even while
-        // the rest of the UI is auto-hidden, and even over the
-        // settings panel), then settings. The F5 stats overlay
-        // is deliberately never hit-tested (click-through).
-        let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
-        match ui::route_click(None, settings_rect, x, y, self.scale) {
-            ui::ClickRoute::MenuItem(i) => return Hit::MenuItem(i),
-            ui::ClickRoute::MenuPadding => return Hit::Panel,
-            ui::ClickRoute::Settings(row) => {
-                return match row {
-                    Some(r) => Hit::SettingsRow(r),
-                    None => Hit::Panel,
-                };
-            }
-            ui::ClickRoute::SettingsClose => return Hit::SettingsClose,
-            // Pointer outside the open settings panel: no hover
-            // highlight underneath; the click will dismiss only.
-            ui::ClickRoute::SettingsDismiss => return Hit::None,
-            // Menu open, pointer outside it: no hover highlight on
-            // anything underneath (modal menu).
-            ui::ClickRoute::MenuDismiss => return Hit::None,
-            ui::ClickRoute::Normal => {}
+        // Main-window controls only. Menu/settings/stats are
+        // popup windows with their own capture and hit testing
+        // (popup_wnd_proc); while one is open the main window
+        // is inert, so nothing here may route to them.
+        if self.popup_open().is_some() {
+            return Hit::None;
         }
         if !self.ui_visible {
             return Hit::Video;
@@ -2405,6 +2471,12 @@ impl App {
                     worker.set_paused(true);
                 }
                 self.drag_progress(x as f32);
+                self.log(&format!(
+                    "progress press x={x} preview={:?} pos={:.3} dur={:.3}",
+                    self.seek_preview,
+                    self.get_property_double("time-pos").unwrap_or(-1.0),
+                    self.get_property_double("duration").unwrap_or(-1.0),
+                ));
             }
             Hit::Volume => {
                 self.drag_mode = DragMode::Volume;
@@ -2425,6 +2497,17 @@ impl App {
         self.pressed_hit = Hit::None;
         let was_drag = self.drag_mode != DragMode::None;
         self.drag_mode = DragMode::None;
+        // Take the seek target BEFORE ReleaseCapture:
+        // releasing capture synchronously delivers
+        // WM_CAPTURECHANGED, whose handler cancels any pending
+        // seek preview — taking it after meant the seek never
+        // fired and the bar snapped back to the playing
+        // position (the build-14 progress regression).
+        let seek_target = if pressed == Hit::Progress {
+            self.seek_preview.take()
+        } else {
+            None
+        };
         unsafe { let _ = ReleaseCapture(); }
         if was_drag {
             if pressed == Hit::SidebarResize {
@@ -2436,9 +2519,19 @@ impl App {
                 // capture kept the drag ours). This replaces
                 // dozens of exact seeks per drag that thrashed
                 // the HDD head.
-                if let Some(target) = self.seek_preview.take() {
-                    self.command(&format!("seek {target:.3} absolute exact"));
-                    self.log(&format!("progress seek on release to {target:.3}s"));
+                match seek_target {
+                    Some(target) => {
+                        let cmd = format!("seek {target:.3} absolute exact");
+                        let ok = self.command(&cmd);
+                        self.log(&format!(
+                            "progress release x={x} seek '{cmd}' ok={ok}                              time-pos={:.3} (async, settles after seek)",
+                            self.get_property_double("time-pos").unwrap_or(-1.0),
+                        ));
+                    }
+                    None => {
+                        self.log(&format!(
+                            "progress release x={x} no preview target (dur unknown?)"));
+                    }
                 }
                 if let Some(worker) = &self.thumb_worker {
                     worker.set_paused(self.speed > 1.5);
@@ -2500,7 +2593,8 @@ impl App {
     /// Cancel an in-flight progress preview without seeking
     /// (capture/focus stolen mid-drag) and un-pause thumbnails.
     fn cancel_seek_preview(&mut self) {
-        if self.seek_preview.take().is_some() {
+        if let Some(target) = self.seek_preview.take() {
+            self.log(&format!("progress preview cancelled target={target:.3}s"));
             if let Some(worker) = &self.thumb_worker {
                 worker.set_paused(self.speed > 1.5);
             }
@@ -2521,9 +2615,9 @@ impl App {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
-        // Modal menu: hover follows menu items only. No UI wake,
-        // no control highlight, no drag of any kind.
-        if self.menu_rect.is_some() {
+        // Modal popup: hover is the popup's. No UI wake, no
+        // control highlight, no drag of any kind.
+        if self.popup_open().is_some() {
             // Popup owns hover via capture; main window stays inert.
             return;
         }
@@ -2573,8 +2667,8 @@ impl App {
     }
 
     fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
-        // Modal menu: wheel is dead (no volume, no sidebar scroll).
-        if self.menu_rect.is_some() {
+        // Modal popup: wheel is dead (no volume, no sidebar scroll).
+        if self.popup_open().is_some() {
             return;
         }
         self.show_ui();
@@ -2776,7 +2870,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let app = &mut *app_ptr;
-    // Menu modal gate, above every handler: while the popup is
+    // Popup modal gate, above every handler: while a popup is
     // open it owns input via SetCapture, so anything reaching
     // the main window is either non-input (paint/timer/frame)
     // or a capture-loss leak. Input leaks dismiss-or-swallow,
@@ -2786,7 +2880,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         | WM_NCMBUTTONDOWN | WM_NCMBUTTONUP) {
         return LRESULT(0);
     }
-    if app.menu_rect.is_some() {
+    if let Some(kind) = app.popup_open() {
         match msg {
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
@@ -2794,9 +2888,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
-                // menu only — no pause, no resize, no drag.
+                // popup only — no pause, no resize, no drag.
                 app.swallow_left_up = true;
-                app.close_menu();
+                app.close_popup(kind);
                 return LRESULT(0);
             }
             WM_LBUTTONUP | WM_NCLBUTTONUP => {
@@ -2804,12 +2898,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-                app.close_menu();
+                app.close_popup(kind);
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
-                // Expected: open_menu moved capture+focus to the
-                // popup. The popup proc closes the menu if IT
+                // Expected: show_popup moved capture+focus to
+                // the popup. The popup proc closes it if IT
                 // loses capture/focus to a third party.
                 return LRESULT(0);
             }
@@ -2893,10 +2987,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DROPFILES => {
-            // Modal menu: dropping a file does nothing. Still
+            // Modal popup: dropping a file does nothing. Still
             // DragFinish via on_drop_files' cleanup path is
             // skipped, so finish the drop here to free it.
-            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::DropFiles) {
+            if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::DropFiles) {
                 app.on_drop_files(HDROP(wparam.0 as *mut c_void));
             } else {
                 DragFinish(HDROP(wparam.0 as *mut c_void));
@@ -2906,20 +3000,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEMOVE => {
             // Always allowed; on_mouse_move itself restricts
             // itself to menu hover while the menu is open.
-            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::MouseMove));
+            debug_assert!(ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::MouseMove));
             let (x, y) = mouse_pos(lparam);
             app.on_mouse_move(x, y);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             // The modal exit / item activation path.
-            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::LeftDown));
+            debug_assert!(ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::LeftDown));
             let (x, y) = mouse_pos(lparam);
             app.on_left_down(x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::LeftUp));
+            debug_assert!(ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::LeftUp));
             let (x, y) = mouse_pos(lparam);
             if app.swallow_left_up {
                 app.swallow_left_up = false;
@@ -2940,37 +3034,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            // Modal menu: right button is dead while it is open
+            // Modal popup: right button is dead while it is open
             // (no move, no close — only left tap outside / Esc).
-            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::RightDown) {
+            if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::RightDown) {
                 let (x, y) = mouse_pos(lparam);
                 app.on_button_down(Button::Right, x, y, false);
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::RightUp) {
+            if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::RightUp) {
                 let (x, y) = mouse_pos(lparam);
                 app.on_button_up(Button::Right, x, y);
             }
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
-            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::MiddleDown) {
+            if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::MiddleDown) {
                 let (x, y) = mouse_pos(lparam);
                 app.on_button_down(Button::Middle, x, y, false);
             }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            if ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::MiddleUp) {
+            if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::MiddleUp) {
                 let (x, y) = mouse_pos(lparam);
                 app.on_button_up(Button::Middle, x, y);
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            if !ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::Wheel) {
+            if !ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::Wheel) {
                 return LRESULT(0);
             }
             let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
@@ -2988,13 +3082,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // for seek/volume so holding the key keeps stepping.
             let repeat = (lparam.0 >> 30) & 1 == 1;
             let vk = wparam.0 as u16;
-            // Modal menu: only Esc reaches on_key.
+            // Modal popup: only Esc reaches on_key.
             let modal_input = if vk == VK_ESCAPE.0 {
                 ui::ModalInput::KeyEscape
             } else {
                 ui::ModalInput::KeyOther
             };
-            if !ui::menu_modal_allows(app.menu_rect.is_some(), modal_input) {
+            if !ui::menu_modal_allows(app.popup_open().is_some(), modal_input) {
                 return LRESULT(0);
             }
             // VK_RIGHT repeat is ignored: hold detection is timer-based.
@@ -3005,10 +3099,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_KEYUP => {
-            // Allowed even with the menu open so hold-speed can
+            // Allowed even with a popup open so hold-speed can
             // never stick; on_key_up only restores speed/seeks
             // for a right-arrow press that started before.
-            debug_assert!(ui::menu_modal_allows(app.menu_rect.is_some(), ui::ModalInput::KeyUp));
+            debug_assert!(ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::KeyUp));
             app.on_key_up(wparam.0 as u16);
             LRESULT(0)
         }
@@ -3016,13 +3110,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// Window proc for the context-menu popup. With SetCapture
+/// Window proc shared by the three modal popups (menu /
+/// settings / stats), dispatched by HWND. With SetCapture
 /// held, EVERY mouse message in the system routes here while
-/// the menu is open: inside an item = execute, on padding =
-/// swallow, anywhere else = dismiss only. Keyboard focus is
-/// on the popup, so Esc arrives here; all other keys die.
-/// Capture/focus loss closes the menu synchronously.
-unsafe extern "system" fn menu_wnd_proc(
+/// a popup is open: inside a control = execute on press
+/// (apple-design: respond on pointer-down), on padding =
+/// swallow, anywhere else = dismiss only (the matching
+/// button-up is swallowed by the main window so it cannot
+/// pause/activate underneath). Keyboard focus is on the
+/// popup: Esc closes, the popup's own toggle key (S/F5)
+/// closes, all other keys die. Capture/focus loss to a
+/// third party closes synchronously; our own close clears
+/// the logical state first, so stale messages never act.
+unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
 ) -> LRESULT {
     let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
@@ -3030,80 +3130,136 @@ unsafe extern "system" fn menu_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let app = &mut *app_ptr;
-    if app.menu_rect.is_none() {
-        // Stale message after close: never act on a hidden menu.
+    // Which popup is this, and is it the open one?
+    let kind = [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+        .into_iter()
+        .find(|k| app.popup_ref(*k).map(|p| p.hwnd) == Some(hwnd));
+    let Some(kind) = kind else {
+        return LRESULT(0);
+    };
+    if app.popup_open() != Some(kind) {
+        // Stale message after close: never act on a hidden popup.
         return LRESULT(0);
     }
+    let rect = app.popup_rect(kind);
+    let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
     match msg {
         WM_MOUSEMOVE => {
             let (x, y) = mouse_pos(lparam);
-            let local = ui::Rect::new(
-                0.0, 0.0,
-                app.menu_rect.map(|r| r.w).unwrap_or(0.0),
-                app.menu_rect.map(|r| r.h).unwrap_or(0.0),
-            );
-            let hit = match ui::menu_item_at(local, x as f32, y as f32, app.scale) {
-                Some(i) => Hit::MenuItem(i),
-                None => Hit::None,
+            let hit = match kind {
+                PopupKind::Menu => match ui::menu_item_at(local, x as f32, y as f32, app.scale) {
+                    Some(i) => Hit::MenuItem(i),
+                    None => Hit::None,
+                },
+                PopupKind::Settings => {
+                    match ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                        ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
+                        ui::ClickRoute::SettingsClose => Hit::SettingsClose,
+                        _ => Hit::None,
+                    }
+                }
+                PopupKind::Stats => Hit::None,
             };
             if hit != app.hover {
                 app.hover = hit;
-                app.redraw_menu();
+                match kind {
+                    PopupKind::Menu => app.redraw_menu(),
+                    PopupKind::Settings => app.redraw_settings(),
+                    PopupKind::Stats => {}
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse_pos(lparam);
-            let local = ui::Rect::new(
-                0.0, 0.0,
-                app.menu_rect.map(|r| r.w).unwrap_or(0.0),
-                app.menu_rect.map(|r| r.h).unwrap_or(0.0),
-            );
-            if local.contains(x as f32, y as f32) {
-                if let Some(i) = ui::menu_item_at(local, x as f32, y as f32, app.scale) {
-                    glass::append_log(
-                        &app.paths.logs.join("app.log"),
-                        &format!("menu click item={i} via=popup"),
-                    );
-                    app.menu_activate(i);
-                }
-                // Padding: swallow, stay open.
-            } else {
-                // Outside: dismiss only. The matching up is
-                // swallowed by the main window's gate flag.
+            if !local.contains(x as f32, y as f32) {
+                // Outside: dismiss only.
                 app.swallow_left_up = true;
-                app.close_menu();
+                match kind {
+                    PopupKind::Settings => app.set_settings_open(false, "click outside"),
+                    PopupKind::Stats => app.set_stats_open(false, "click outside"),
+                    PopupKind::Menu => app.close_menu(),
+                }
+                return LRESULT(0);
+            }
+            match kind {
+                PopupKind::Menu => {
+                    if let Some(i) = ui::menu_item_at(local, x as f32, y as f32, app.scale) {
+                        app.log(&format!("menu click item={i} via=popup"));
+                        app.menu_activate(i);
+                    }
+                    // Padding: swallow, stay open.
+                }
+                PopupKind::Settings => {
+                    match ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                        ui::ClickRoute::SettingsClose => {
+                            app.log("settings click close via=popup");
+                            app.set_settings_open(false, "close button");
+                        }
+                        ui::ClickRoute::Settings(Some(row)) => {
+                            // Press-to-activate + immediate redraw:
+                            // the new value is visible in place.
+                            app.settings_row_activate(row);
+                            app.log(&format!(
+                                "settings action row={row} via=popup                                  hold_speed={:.2} seek={:.0}s amf_frc={} sort={}                                  thumb={:?} filename={} size={} mode={}",
+                                app.settings.hold_speed,
+                                app.settings.click_seek_seconds,
+                                app.settings.amf_frc_enabled,
+                                ui::sort_label(app.settings.sidebar_sort),
+                                app.settings.thumb_size,
+                                app.settings.show_filename,
+                                app.settings.show_file_size,
+                                app.settings.playback_mode.label(),
+                            ));
+                            app.redraw_settings();
+                        }
+                        // Header/footer/padding: swallow, stay open.
+                        _ => {}
+                    }
+                }
+                // Stats is read-only: inside clicks swallow.
+                PopupKind::Stats => {}
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
-                app.close_menu();
+            let vk = wparam.0 as u16;
+            let repeat = (lparam.0 >> 30) & 1 == 1;
+            if vk == VK_ESCAPE.0 {
+                match kind {
+                    PopupKind::Settings => app.set_settings_open(false, "esc"),
+                    PopupKind::Stats => app.set_stats_open(false, "esc"),
+                    PopupKind::Menu => app.close_menu(),
+                }
+            } else if !repeat && kind == PopupKind::Settings && vk == VK_S.0 {
+                app.set_settings_open(false, "toggle key");
+            } else if !repeat && kind == PopupKind::Stats && vk == VK_F5.0 {
+                app.set_stats_open(false, "toggle key");
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
             // Capture stolen (Alt-Tab/UAC/system UI): close
             // rather than linger non-modal. Our own close path
-            // clears menu_rect first, so this only fires on
-            // external loss.
+            // clears the logical state first, so this only
+            // fires on external loss.
             if GetCapture() != hwnd {
-                app.close_menu();
+                app.close_popup(kind);
             }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            app.close_menu();
+            app.close_popup(kind);
             LRESULT(0)
         }
         WM_ACTIVATEAPP => {
             if wparam.0 == 0 {
-                app.close_menu();
+                app.close_popup(kind);
             }
             LRESULT(0)
         }
         // Everything else (right/middle/wheel/keys/context
-        // menu/NC messages) is dead while the menu is open.
+        // menu/NC messages) is dead while a popup is open.
         _ => LRESULT(0),
     }
 }
@@ -3131,11 +3287,12 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         if RegisterClassW(&wc) == 0 {
             return 1;
         }
-        // Context-menu popup class (own HWND, see menu_wnd_proc).
-        let menu_class = wide("GlassViewMenuPopup");
+        // Modal popup class shared by menu/settings/stats
+        // (own HWNDs, see popup_wnd_proc).
+        let menu_class = wide("GlassViewPopup");
         let menu_wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(menu_wnd_proc),
+            lpfnWndProc: Some(popup_wnd_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(menu_class.as_ptr()),
