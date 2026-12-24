@@ -75,7 +75,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -101,6 +101,8 @@ const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
+/// Not exported by the windows crate bindings used here.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn }
@@ -216,7 +218,22 @@ struct App {
     /// messages that would otherwise re-enter its close path.
     closing_popup: Option<PopupKind>,
     /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
+    /// Effective UI scale (DPI x window-size factor, ui::ui_scale).
     scale: f32,
+    /// Raw DPI scale; `scale` is derived from it + client size.
+    dpi_scale: f32,
+    /// Sidebar enabled (settings.sidebar_visible) but only
+    /// REVEALED while the pointer is at the right edge / inside
+    /// it. Disabled = never reveals (user spec build #24).
+    sidebar_revealed: bool,
+    /// After enabling via Tab/button the sidebar reveals as
+    /// feedback; grace period stops the next mouse move
+    /// (pointer still at the button / screen center) from
+    /// retracting it before the user can reach it. Cleared
+    /// once the pointer enters the sidebar.
+    sidebar_grace_until: Option<Instant>,
+    /// Cursor currently hidden with the auto-hidden UI.
+    cursor_hidden: bool,
     layout: Layout,
     playlist: Vec<PlaylistItem>,
     current_index: Option<usize>,
@@ -432,8 +449,17 @@ fn sidebar_overscan(scale: f32) -> f32 {
     900.0 * ui::sane_scale(scale)
 }
 
+/// Bottom corner radii for the sidebar content clip: frame
+/// radius 30, content viewport ends 8 above the frame bottom,
+/// so the clip ellipse shares the frame curve's center
+/// (rx=30, ry=30-8=22, all x scale).
+fn sidebar_clip_radius(scale: f32) -> (f32, f32) {
+    let s = ui::sane_scale(scale);
+    (30.0 * s, 22.0 * s)
+}
+
 impl App {
-    fn new(hwnd: HWND, paths: PortablePaths, settings: Settings) -> windows::core::Result<Self> {
+    fn new(hwnd: HWND, paths: PortablePaths, mut settings: Settings) -> windows::core::Result<Self> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         let levels = [D3D_FEATURE_LEVEL_11_0];
@@ -461,13 +487,25 @@ impl App {
         // sidebar width setting is logical and ui::compute_layout
         // scales it internally, so pass it unscaled.
         let dpi = unsafe { GetDpiForWindow(hwnd) };
-        let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(0.5, 4.0) };
+        let dpi_scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(0.5, 4.0) };
         let mut client = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut client) };
         let (init_w, init_h) = (
             (client.right - client.left).max(2) as u32,
             (client.bottom - client.top).max(2) as u32,
         );
+        // Unified UI scale (DPI x window-size factor).
+        let scale = ui::ui_scale(dpi_scale, init_w as f32, init_h as f32);
+        // Migrate absolute favorite-button position to ratios
+        // (old logical px were at raw DPI scale).
+        if settings.favorite_btn_x_ratio < 0.0 && settings.favorite_btn_x >= 0.0 {
+            settings.favorite_btn_x_ratio =
+                (settings.favorite_btn_x * dpi_scale / init_w as f32).clamp(0.0, 1.0);
+        }
+        if settings.favorite_btn_y_ratio < 0.0 && settings.favorite_btn_y >= 0.0 {
+            settings.favorite_btn_y_ratio =
+                (settings.favorite_btn_y * dpi_scale / init_h as f32).clamp(0.0, 1.0);
+        }
 
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: init_w,
@@ -504,8 +542,8 @@ impl App {
         }
         let mut layout = ui::compute_layout(
             init_w as f32, init_h as f32, settings.sidebar_width_px as f32, scale);
-        layout.favorite_btn = ui::favorite_btn_rect(
-            layout.favorite_btn, settings.favorite_btn_x, settings.favorite_btn_y,
+        layout.favorite_btn = ui::favorite_btn_rect_ratio(
+            layout.favorite_btn, settings.favorite_btn_x_ratio, settings.favorite_btn_y_ratio,
             settings.favorite_btn_size, init_w as f32, init_h as f32, scale);
         let glass = match GlassRenderer::new(&dxgi_device, log_path.clone()) {
             Ok(g) => Some(g),
@@ -537,6 +575,7 @@ impl App {
         let panel_sidebar_content = match glass::create_panel_clipped(
             &dcomp_device, &factory, &device, &root_visual, content_rect,
             content_rect.h + sidebar_overscan(scale) * 2.0,
+            sidebar_clip_radius(scale),
             "sidebar-content", log_path.clone(),
         ) {
             Ok(panel) => {
@@ -559,7 +598,9 @@ impl App {
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
-        if !settings.sidebar_visible {
+        {
+            // Edge-reveal model: sidebar starts retracted even
+            // when enabled; pointer to the right edge pops it.
             if let Some(panel) = &panel_sidebar_content {
                 panel.set_parent_offset(
                     layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale,
@@ -604,6 +645,10 @@ impl App {
             stats_popup: None,
             closing_popup: None,
             scale,
+            dpi_scale,
+            sidebar_revealed: false,
+            sidebar_grace_until: None,
+            cursor_hidden: false,
             layout,
             playlist: Vec::new(),
             current_index: None,
@@ -1525,15 +1570,18 @@ impl App {
         if let Some(kind) = self.popup_open() {
             self.close_popup(kind);
         }
+        // Window size feeds the unified UI scale: fullscreen
+        // and windowed share one size tier (ui::ui_scale).
+        self.scale = ui::ui_scale(self.dpi_scale, self.width as f32, self.height as f32);
         self.layout = ui::compute_layout(
             self.width as f32,
             self.height as f32,
             self.settings.sidebar_width_px as f32, // logical; ui scales it
             self.scale,
         );
-        self.layout.favorite_btn = ui::favorite_btn_rect(
-            self.layout.favorite_btn, self.settings.favorite_btn_x,
-            self.settings.favorite_btn_y, self.settings.favorite_btn_size,
+        self.layout.favorite_btn = ui::favorite_btn_rect_ratio(
+            self.layout.favorite_btn, self.settings.favorite_btn_x_ratio,
+            self.settings.favorite_btn_y_ratio, self.settings.favorite_btn_size,
             self.width as f32, self.height as f32, self.scale);
         self.refresh_sidebar_row_heights();
         let log_path = self.paths.logs.join("app.log");
@@ -1553,7 +1601,8 @@ impl App {
         let content_rect = sidebar_content_rect(self.layout.sidebar, self.scale);
         if let Some(panel) = &mut self.panel_sidebar_content {
             if let Err(e) = panel.resize_clipped(
-                content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0) {
+                content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0,
+                sidebar_clip_radius(self.scale)) {
                 glass::append_log(&log_path, &format!("panel sidebar-content ResizeBuffers failed: {e}"));
             }
         }
@@ -2227,7 +2276,7 @@ impl App {
                     // Menu/settings/drag in progress: check again
                     // later instead of letting the timer die (the
                     // UI would then never auto-hide again).
-                    unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 2600, None); }
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, self.hide_ui_delay_ms(), None); }
                 }
             }
             _ => {}
@@ -2392,6 +2441,8 @@ impl App {
     /// Focus loss must not leave hold-speed stuck on, a menu
     /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
+        self.restore_cursor();
+        self.set_sidebar_revealed(false, "focus lost");
         self.stop_autoscroll();
         if let Some(kind) = self.popup_open() {
             self.close_popup(kind);
@@ -2449,6 +2500,8 @@ impl App {
                 .unwrap_or(1.0),
             favorites_mode: self.favorites_mode,
             amf_frc_enabled: self.settings.amf_frc_enabled,
+            start_fullscreen: self.settings.start_fullscreen,
+            ui_hide_seconds: self.settings.ui_hide_seconds,
             has_file: self.current_file.is_some(),
             scale: self.scale,
             maximized: self.is_maximized(),
@@ -2596,22 +2649,22 @@ impl App {
             panel.set_opacity(if self.ui_visible && self.current_file.is_some() { 1.0 } else { 0.0 });
         }
         if let Some(panel) = &self.panel_sidebar {
-            let x = if self.settings.sidebar_visible {
+            let x = if self.sidebar_revealed {
                 self.layout.sidebar.x
             } else {
                 self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale
             };
             panel.set_offset(x, self.layout.sidebar.y);
-            panel.set_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
+            panel.set_opacity(if self.sidebar_revealed && self.ui_visible { 1.0 } else { 0.0 });
         }
         if let Some(panel) = &self.panel_sidebar_content {
-            let x = if self.settings.sidebar_visible {
+            let x = if self.sidebar_revealed {
                 self.layout.sidebar.x
             } else {
                 self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale
             };
             panel.set_parent_offset(x, sidebar_content_rect(self.layout.sidebar, self.scale).y);
-            panel.set_parent_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
+            panel.set_parent_opacity(if self.sidebar_revealed && self.ui_visible { 1.0 } else { 0.0 });
         }
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
@@ -2632,8 +2685,27 @@ impl App {
         });
     }
 
+    fn hide_ui_delay_ms(&self) -> u32 {
+        (self.settings.ui_hide_seconds.clamp(0.5, 30.0) * 1000.0).round() as u32
+    }
+
+    /// Restore the cursor if auto-hide hid it. Called on every
+    /// UI wake, popup open (via show_ui) and focus loss, so the
+    /// pointer can never stay invisible over other apps.
+    fn restore_cursor(&mut self) {
+        if self.cursor_hidden {
+            self.cursor_hidden = false;
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(Some(c));
+                }
+            }
+        }
+    }
+
     fn show_ui(&mut self) {
-        unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 2600, None); }
+        self.restore_cursor();
+        unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, self.hide_ui_delay_ms(), None); }
         if self.ui_visible {
             // Already visible: still re-pin the favorite button
             // (its opacity depends on current_file, which may
@@ -2669,7 +2741,7 @@ impl App {
                 glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
         }
-        if self.settings.sidebar_visible {
+        if self.sidebar_revealed {
             if let Some(panel) = &self.panel_sidebar {
                 glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
@@ -2687,6 +2759,11 @@ impl App {
             return;
         }
         self.ui_visible = false;
+        // Cursor hides with the UI (user spec); any pointer
+        // move wakes both (show_ui restores). WM_SETCURSOR
+        // keeps it hidden until then.
+        self.cursor_hidden = true;
+        unsafe { SetCursor(None); }
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
         let to_y = self.layout.control_bar.y + 28.0 * self.scale;
         if let Some(panel) = &self.panel_control {
@@ -2714,36 +2791,88 @@ impl App {
         }
     }
 
+    /// Enable/disable the sidebar (Tab / L / control button /
+    /// menu / sidebar X). Enabled does NOT mean on screen:
+    /// it pops out only at the right edge (edge-reveal model).
+    /// Enabling reveals immediately as press feedback, then
+    /// retracts when the pointer leaves; disabling retracts
+    /// at once and it never appears until re-enabled.
     fn toggle_sidebar(&mut self) {
         self.settings.sidebar_visible = !self.settings.sidebar_visible;
         self.save_settings();
         self.show_ui();
+        if self.settings.sidebar_visible {
+            self.sidebar_grace_until =
+                Some(Instant::now() + std::time::Duration::from_millis(2000));
+        } else {
+            self.sidebar_grace_until = None;
+        }
+        self.set_sidebar_revealed(self.settings.sidebar_visible, "toggle");
+        if self.settings.sidebar_visible {
+            self.request_thumbs();
+        }
+        self.redraw_ui();
+    }
+
+    /// Slide the sidebar in/out (interruptible from the
+    /// current presentation value; state changes instantly,
+    /// animation only shows it - interrupt-ui).
+    fn set_sidebar_revealed(&mut self, revealed: bool, why: &str) {
+        if self.sidebar_revealed == revealed {
+            return;
+        }
+        self.sidebar_revealed = revealed;
         let shown_x = self.layout.sidebar.x;
         let hidden_x = shown_x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale;
         let from = self.sidebar_anim.map(|a| a.current())
-            .unwrap_or(if self.settings.sidebar_visible { hidden_x } else { shown_x });
-        let to = if self.settings.sidebar_visible { shown_x } else { hidden_x };
+            .unwrap_or(if revealed { hidden_x } else { shown_x });
+        let to = if revealed { shown_x } else { hidden_x };
         if let Some(panel) = &self.panel_sidebar {
-            // Drawer: slides along its own axis, exits the way it entered.
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
-                if self.settings.sidebar_visible { 0.0 } else { 1.0 },
-                if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+                if revealed { 0.0 } else { 1.0 },
+                if revealed { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(panel) = &self.panel_sidebar_content {
             if let Some(parent) = &panel.parent {
                 glass::animate(&self.dcomp_device, parent, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
                 glass::animate(&self.dcomp_device, parent, AnimProp::Opacity,
-                    if self.settings.sidebar_visible { 0.0 } else { 1.0 },
-                    if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+                    if revealed { 0.0 } else { 1.0 },
+                    if revealed { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
             }
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS, linear: false });
         self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
-        if self.settings.sidebar_visible {
-            self.request_thumbs();
+        self.log(&format!("sidebar revealed={revealed} ({why}) enabled={}", self.settings.sidebar_visible));
+    }
+
+    /// Pointer-position edge reveal, evaluated on mouse move.
+    /// Guards against misfires: no reveal while dragging
+    /// (progress/volume/resize/favorite), holding a press,
+    /// autoscrolling, or a popup is open.
+    fn update_sidebar_edge(&mut self, x: i32, y: i32) {
+        if self.popup_open().is_some()
+            || self.drag_mode != DragMode::None
+            || self.press.is_some()
+            || self.autoscroll.is_some()
+        {
+            return;
         }
-        self.redraw_ui();
+        if self.sidebar_revealed && self.layout.sidebar.contains(x as f32, y as f32) {
+            self.sidebar_grace_until = None;
+        }
+        if self.sidebar_revealed
+            && self.sidebar_grace_until.map(|at| Instant::now() < at).unwrap_or(false)
+        {
+            return;
+        }
+        let want = ui::sidebar_edge_reveal(
+            self.settings.sidebar_visible, self.sidebar_revealed,
+            x as f32, y as f32, self.width as f32, self.layout.sidebar, self.scale);
+        if want != self.sidebar_revealed {
+            self.set_sidebar_revealed(want, "edge");
+            self.redraw_sidebar();
+        }
     }
 
     fn toggle_settings(&mut self) {
@@ -2795,7 +2924,8 @@ impl App {
             return Hit::Video;
         }
         // Sidebar left-edge drag handle (before sidebar items).
-        if self.settings.sidebar_visible {
+        // Only while revealed: retracted sidebar owns no input.
+        if self.sidebar_revealed {
             let sb = self.layout.sidebar;
             let handle_w = 10.0 * self.scale;
             if x >= sb.x - handle_w / 2.0 && x < sb.x + handle_w / 2.0
@@ -2823,7 +2953,7 @@ impl App {
         if self.current_file.is_some() && self.layout.favorite_btn.contains(x, y) {
             return Hit::FavoriteButton;
         }
-        if self.settings.sidebar_visible && self.layout.sidebar.contains(x, y) {
+        if self.sidebar_revealed && self.layout.sidebar.contains(x, y) {
             let sb = self.layout.sidebar;
             if ui::sidebar_favorites_button(sb, self.scale).contains(x, y) {
                 return Hit::SidebarFavorites;
@@ -2992,6 +3122,15 @@ impl App {
             8 => {
                 self.settings.wheel_scroll_multiplier =
                     crate::settings::next_wheel_scroll(self.settings.wheel_scroll_multiplier);
+            }
+            9 => {
+                self.settings.start_fullscreen = !self.settings.start_fullscreen;
+            }
+            10 => {
+                self.settings.ui_hide_seconds =
+                    crate::settings::next_ui_hide(self.settings.ui_hide_seconds);
+                // Re-arm with the new delay right away.
+                self.show_ui();
             }
             _ => {}
         }
@@ -3243,13 +3382,20 @@ impl App {
         }
         self.fav_dragged = true;
         let Some((gx, gy)) = self.fav_grab else { return };
-        self.settings.favorite_btn_x = (x as f32 - gx) / self.scale;
-        self.settings.favorite_btn_y = (y as f32 - gy) / self.scale;
-        self.layout.favorite_btn = ui::favorite_btn_rect(
-            self.layout.favorite_btn, self.settings.favorite_btn_x,
-            self.settings.favorite_btn_y, self.settings.favorite_btn_size,
+        self.settings.favorite_btn_x_ratio =
+            ((x as f32 - gx) / self.width.max(1) as f32).clamp(0.0, 1.0);
+        self.settings.favorite_btn_y_ratio =
+            ((y as f32 - gy) / self.height.max(1) as f32).clamp(0.0, 1.0);
+        self.layout.favorite_btn = ui::favorite_btn_rect_ratio(
+            self.layout.favorite_btn, self.settings.favorite_btn_x_ratio,
+            self.settings.favorite_btn_y_ratio, self.settings.favorite_btn_size,
             self.width as f32, self.height as f32, self.scale);
-        // Keep persisted values in sync with the clamped rect.
+        // Keep persisted ratios in sync with the clamped rect
+        // (+ legacy logical px for log/compat).
+        self.settings.favorite_btn_x_ratio =
+            self.layout.favorite_btn.x / self.width.max(1) as f32;
+        self.settings.favorite_btn_y_ratio =
+            self.layout.favorite_btn.y / self.height.max(1) as f32;
         self.settings.favorite_btn_x = self.layout.favorite_btn.x / self.scale;
         self.settings.favorite_btn_y = self.layout.favorite_btn.y / self.scale;
         if let Some(panel) = &self.panel_favorite {
@@ -3284,6 +3430,19 @@ impl App {
             return;
         }
         self.show_ui();
+        // Arm WM_MOUSELEAVE (re-armed every move) so leaving
+        // the window retracts the sidebar instead of leaving
+        // it revealed with the pointer gone.
+        unsafe {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+        }
+        self.update_sidebar_edge(x, y);
         // Left-drag moves the window only when the press started
         // in the top 20% band (and never in fullscreen), once
         // past the click tolerance; the click never fires.
@@ -3349,6 +3508,10 @@ impl App {
             self.settings.favorite_btn_size =
                 (self.settings.favorite_btn_size * 1.1f32.powf(notches)).clamp(28.0, 120.0);
             let edge = self.settings.favorite_btn_size * self.scale;
+            self.settings.favorite_btn_x_ratio =
+                ((center.0 - edge / 2.0) / self.width.max(1) as f32).clamp(0.0, 1.0);
+            self.settings.favorite_btn_y_ratio =
+                ((center.1 - edge / 2.0) / self.height.max(1) as f32).clamp(0.0, 1.0);
             self.settings.favorite_btn_x = (center.0 - edge / 2.0) / self.scale;
             self.settings.favorite_btn_y = (center.1 - edge / 2.0) / self.scale;
             self.save_settings();
@@ -3357,7 +3520,7 @@ impl App {
                 "favorite button resized size={:.0}", self.settings.favorite_btn_size));
             return;
         }
-        if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
+        if self.sidebar_revealed && self.layout.sidebar.contains(x as f32, y as f32) {
             let target = self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
                 * self.settings.wheel_scroll_multiplier as f32;
             self.set_sidebar_scroll(target, true);
@@ -3965,7 +4128,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xffff) as u32;
             if dpi > 0 {
-                app.scale = (dpi as f32 / 96.0).clamp(0.5, 4.0);
+                app.dpi_scale = (dpi as f32 / 96.0).clamp(0.5, 4.0);
             }
             // Adopt the system-suggested rect (fires WM_SIZE, which
             // relayouts at the new scale), then relayout once more in
@@ -4044,6 +4207,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_MOUSELEAVE => {
+            app.set_sidebar_revealed(false, "mouse leave");
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            // Keep the cursor hidden while the UI is auto-hidden;
+            // the next mouse move wakes UI + cursor together.
+            if app.cursor_hidden {
+                SetCursor(None);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             // Always allowed; on_mouse_move itself restricts
             // itself to menu hover while the menu is open.
@@ -4114,7 +4290,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let (x, y) = mouse_pos(lparam);
                 if app.autoscroll.is_some() {
                     app.stop_autoscroll();
-                } else if app.settings.sidebar_visible && app.ui_visible
+                } else if app.sidebar_revealed && app.ui_visible
                     && app.layout.sidebar.contains(x as f32, y as f32) {
                     app.start_autoscroll(x, y);
                 } else {
@@ -4416,7 +4592,16 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         app.apply_panel_offsets();
         app.redraw_ui();
         app.show_ui(); // visible at startup; starts the auto-hide timer
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
+        let start_fullscreen = app.settings.start_fullscreen;
+        let app_ptr = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        if start_fullscreen {
+            // Before first ShowWindow: no windowed flash. The
+            // saved restore rect is the initial window rect, so
+            // Esc returns to the normal windowed size/place.
+            (*app_ptr).toggle_fullscreen();
+            (*app_ptr).log("startup fullscreen (settings)");
+        }
         // Force WM_NCCALCSIZE now that the app exists, so the client
         // area is borderless from the first shown frame.
         let _ = SetWindowPos(

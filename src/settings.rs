@@ -138,6 +138,19 @@ pub struct Settings {
     pub favorite_btn_x: f32,
     pub favorite_btn_y: f32,
     pub favorite_btn_size: f32,
+    /// Favorite button top-left as a FRACTION of the client
+    /// size (0..=1). Windowed/fullscreen/DPI changes keep the
+    /// button at the same relative spot instead of the same
+    /// absolute logical px (which drifted onto the control
+    /// bar in fullscreen). < 0 = unset (migrate from x/y or
+    /// use the default spot).
+    pub favorite_btn_x_ratio: f32,
+    pub favorite_btn_y_ratio: f32,
+    /// Enter fullscreen at startup (QuickView option).
+    pub start_fullscreen: bool,
+    /// Seconds of pointer inactivity before the UI (and the
+    /// cursor) auto-hide. Settings cycles fixed steps.
+    pub ui_hide_seconds: f64,
 }
 
 impl Default for Settings {
@@ -160,12 +173,27 @@ impl Default for Settings {
             favorite_btn_x: -1.0,
             favorite_btn_y: -1.0,
             favorite_btn_size: 46.0,
+            favorite_btn_x_ratio: -1.0,
+            favorite_btn_y_ratio: -1.0,
+            start_fullscreen: false,
+            ui_hide_seconds: 2.6,
         }
     }
 }
 
 /// Wheel-distance steps cycled by the settings row.
 pub const WHEEL_SCROLL_STEPS: [f64; 5] = [1.0, 1.5, 2.0, 3.0, 5.0];
+
+/// UI auto-hide steps (seconds) cycled by the settings row.
+pub const UI_HIDE_STEPS: [f64; 6] = [1.0, 2.0, 2.6, 4.0, 6.0, 10.0];
+
+pub fn next_ui_hide(current: f64) -> f64 {
+    let i = UI_HIDE_STEPS
+        .iter()
+        .position(|v| (*v - current).abs() < 0.01)
+        .unwrap_or(1);
+    UI_HIDE_STEPS[(i + 1) % UI_HIDE_STEPS.len()]
+}
 
 pub fn next_wheel_scroll(current: f64) -> f64 {
     let i = WHEEL_SCROLL_STEPS
@@ -227,6 +255,18 @@ impl Settings {
                 *v = -1.0;
             }
         }
+        for v in [&mut self.favorite_btn_x_ratio, &mut self.favorite_btn_y_ratio] {
+            if !v.is_finite() || *v < 0.0 {
+                *v = -1.0;
+            } else {
+                *v = v.clamp(0.0, 1.0);
+            }
+        }
+        self.ui_hide_seconds = if self.ui_hide_seconds.is_finite() {
+            self.ui_hide_seconds.clamp(0.5, 30.0)
+        } else {
+            2.6
+        };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -273,6 +313,24 @@ mod tests {
         assert_eq!(s.wheel_scroll_multiplier, 5.0);
         let s = Settings { wheel_scroll_multiplier: f64::NAN, ..Settings::default() }.sanitized();
         assert_eq!(s.wheel_scroll_multiplier, 1.0);
+    }
+
+    #[test]
+    fn ui_hide_steps_cycle_and_clamp() {
+        assert_eq!(next_ui_hide(2.6), 4.0);
+        assert_eq!(next_ui_hide(10.0), 1.0);
+        assert_eq!(next_ui_hide(99.0), 2.6);
+        let s = Settings { ui_hide_seconds: f64::NAN, ..Settings::default() }.sanitized();
+        assert_eq!(s.ui_hide_seconds, 2.6);
+        let s = Settings {
+            favorite_btn_x_ratio: 7.0,
+            favorite_btn_y_ratio: f32::NAN,
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(s.favorite_btn_x_ratio, 1.0);
+        assert_eq!(s.favorite_btn_y_ratio, -1.0);
+        assert!(!Settings::default().start_fullscreen);
     }
 
     #[test]

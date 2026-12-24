@@ -28,7 +28,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, DCompositionCreateDevice2, DCompositionCreateDevice3,
     IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionDevice,
-    IDCompositionDevice2, IDCompositionDevice3, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice2, IDCompositionDevice3, IDCompositionRectangleClip,
+    IDCompositionTarget, IDCompositionVisual,
     IDCompositionVisual3,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -109,6 +110,8 @@ pub struct UiSnapshot<'a> {
     /// Sidebar shows the favorites list instead of the folder.
     pub favorites_mode: bool,
     pub amf_frc_enabled: bool,
+    pub start_fullscreen: bool,
+    pub ui_hide_seconds: f64,
     pub has_file: bool,
     /// DPI scale factor (1.0 = 96 DPI); rects are physical pixels.
     pub scale: f32,
@@ -146,6 +149,11 @@ pub struct Panel {
     /// parent sits at the list viewport with a clip rect, the
     /// panel visual itself is offset by the scroll animation.
     pub parent: Option<IDCompositionVisual>,
+    /// Rounded rectangle clip on the parent (sidebar content):
+    /// bottom corners follow the frame's 30px radius so the
+    /// square content layer cannot leak past the curve.
+    clip: Option<IDCompositionRectangleClip>,
+    clip_bottom_radius: (f32, f32),
     swap_chain: IDXGISwapChain1,
     pub rect: Rect, // current layout rect in client coordinates
     name: &'static str,
@@ -733,7 +741,7 @@ impl GlassRenderer {
             self.fill_rounded(
                 Rect::new(6.0 * s, header_h, sidebar.w - 12.0 * s,
                     (sidebar.h - header_h - 8.0 * s).max(0.0)),
-                18.0 * s, ink(0.10));
+                24.0 * s, ink(0.10));
             let r = 17.0 * s;
             self.fill_circle(ax, ay, r, white(0.88));
             self.stroke_rounded(
@@ -999,7 +1007,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let header_h = ui::settings_header_h(s);
-        let row_h = ui::settings_row_h(s);
+        let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
         self.glass_panel(local, 28.0 * s, s);
         let fg = ink(0.92);
@@ -1032,6 +1040,11 @@ impl GlassRenderer {
                 let v = snap.wheel_scroll_multiplier;
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0}x") } else { format!("{v:.1}x") }
             }, "点击切换"),
+            ("启动时窗口全屏", if snap.start_fullscreen { "开".into() } else { "关".into() }, "下次启动生效"),
+            ("界面自动隐藏", {
+                let v = snap.ui_hide_seconds;
+                if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }
+            }, "点击切换"),
         ];
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
@@ -1053,7 +1066,8 @@ impl GlassRenderer {
                 muted(0.92),
             );
             // Value pill on the right
-            let pill = Rect::new(rect.w - 116.0 * s, y + 10.0 * s, 92.0 * s, 32.0 * s);
+            let pill_h = (32.0 * s).min((row_h - 8.0 * s).max(18.0 * s));
+            let pill = Rect::new(rect.w - 116.0 * s, y + (row_h - pill_h) / 2.0, 92.0 * s, pill_h);
             self.fill_rounded(pill, 16.0 * s, white(0.35));
             self.stroke_rounded(pill, 16.0 * s, ink(0.18), 1.0 * s);
             self.text(value, pill, &fmt.center, fg);
@@ -1238,7 +1252,7 @@ impl GlassRenderer {
             ("打开文件…".into(), "Ctrl+O".into()),
             ("上一个".into(), String::new()),
             ("下一个".into(), String::new()),
-            (if snap.sidebar_visible { "隐藏侧边栏".into() } else { "显示侧边栏".into() }, "Tab".into()),
+            (if snap.sidebar_visible { "关闭侧边栏".into() } else { "开启侧边栏（边缘弹出）".into() }, "Tab".into()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
             ("AMD 插帧 amf_frc".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
             ("播放模式".into(), snap.playback_mode.label().into()),
@@ -1450,6 +1464,15 @@ impl DcompDevice {
         }
     }
 
+    pub fn create_rectangle_clip(&self) -> windows::core::Result<IDCompositionRectangleClip> {
+        unsafe {
+            match self {
+                Self::Modern { device, .. } => device.CreateRectangleClip(),
+                Self::Legacy(device) => device.CreateRectangleClip(),
+            }
+        }
+    }
+
     pub fn create_animation(&self) -> windows::core::Result<IDCompositionAnimation> {
         unsafe {
             match self {
@@ -1506,6 +1529,8 @@ pub fn create_panel(
         Ok(Panel {
             visual,
             parent: None,
+            clip: None,
+            clip_bottom_radius: (0.0, 0.0),
             swap_chain,
             rect,
             name,
@@ -1529,6 +1554,7 @@ pub fn create_panel_clipped(
     root: &IDCompositionVisual,
     rect: Rect,
     content_h: f32,
+    clip_bottom_radius: (f32, f32),
     name: &'static str,
     log_path: std::path::PathBuf,
 ) -> windows::core::Result<Panel> {
@@ -1536,8 +1562,40 @@ pub fn create_panel_clipped(
         let parent = dcomp.create_visual()?;
         parent.SetOffsetX2(rect.x)?;
         parent.SetOffsetY2(rect.y)?;
-        let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
-        parent.SetClip2(&clip)?;
+        // Rounded bottom corners matching the sidebar frame
+        // curve: an axis-aligned clip let the square white
+        // content layer leak past the bottom radius (straight
+        // corner strip in the build #24 screenshot). Fall back
+        // to the square clip if rectangle clips are refused.
+        let clip = match dcomp.create_rectangle_clip() {
+            Ok(clip) => {
+                let _ = clip.SetLeft2(0.0);
+                let _ = clip.SetTop2(0.0);
+                let _ = clip.SetRight2(rect.w);
+                let _ = clip.SetBottom2(rect.h);
+                let _ = clip.SetBottomLeftRadiusX2(clip_bottom_radius.0);
+                let _ = clip.SetBottomLeftRadiusY2(clip_bottom_radius.1);
+                let _ = clip.SetBottomRightRadiusX2(clip_bottom_radius.0);
+                let _ = clip.SetBottomRightRadiusY2(clip_bottom_radius.1);
+                match parent.SetClip(&clip) {
+                    Ok(()) => Some(clip),
+                    Err(e) => {
+                        append_log(&log_path, &format!(
+                            "dcomp panel={name} SetClip(rectangle) failed: {e}; square clip"));
+                        let sq = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
+                        parent.SetClip2(&sq)?;
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                append_log(&log_path, &format!(
+                    "dcomp panel={name} CreateRectangleClip failed: {e}; square clip"));
+                let sq = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
+                parent.SetClip2(&sq)?;
+                None
+            }
+        };
         root.AddVisual(&parent, false, None)?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: rect.w.max(2.0) as u32,
@@ -1559,6 +1617,8 @@ pub fn create_panel_clipped(
         Ok(Panel {
             visual,
             parent: Some(parent),
+            clip,
+            clip_bottom_radius,
             swap_chain,
             rect,
             name,
@@ -1572,13 +1632,25 @@ impl Panel {
     /// Resize a clipped content panel: viewport rect + taller
     /// swap chain (viewport + overscan). Updates parent offset
     /// and clip to the new viewport.
-    pub fn resize_clipped(&mut self, rect: Rect, content_h: f32) -> windows::core::Result<()> {
+    pub fn resize_clipped(&mut self, rect: Rect, content_h: f32, clip_bottom_radius: (f32, f32)) -> windows::core::Result<()> {
+        self.clip_bottom_radius = clip_bottom_radius;
         if let Some(parent) = &self.parent {
             unsafe {
                 parent.SetOffsetX2(rect.x)?;
                 parent.SetOffsetY2(rect.y)?;
-                let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
-                parent.SetClip2(&clip)?;
+                if let Some(clip) = &self.clip {
+                    let _ = clip.SetLeft2(0.0);
+                    let _ = clip.SetTop2(0.0);
+                    let _ = clip.SetRight2(rect.w);
+                    let _ = clip.SetBottom2(rect.h);
+                    let _ = clip.SetBottomLeftRadiusX2(clip_bottom_radius.0);
+                    let _ = clip.SetBottomLeftRadiusY2(clip_bottom_radius.1);
+                    let _ = clip.SetBottomRightRadiusX2(clip_bottom_radius.0);
+                    let _ = clip.SetBottomRightRadiusY2(clip_bottom_radius.1);
+                } else {
+                    let sq = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
+                    parent.SetClip2(&sq)?;
+                }
             }
         }
         let size_changed = (rect.w - self.rect.w).abs() > 0.5

@@ -63,7 +63,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 556.0; // header 48 + 9 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 660.0; // header 48 + 11 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -73,6 +73,26 @@ pub fn sane_scale(scale: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Effective UI scale: DPI scale unified with window size so
+/// windowed and fullscreen UI occupy the same proportion of
+/// the screen (build #24 screenshots: DPI-only scale made the
+/// UI relatively huge in a 720p window and small in 1440p
+/// fullscreen, and the favorite button drifted). Reference
+/// 1080 logical px tall = factor 1; clamped 0.70..=1.33 for
+/// usability at extremes. Width guards narrow-tall windows.
+/// Every panel/control uses this one scale, so control bar,
+/// sidebar and favorite button always share a size tier.
+pub fn ui_scale(dpi_scale: f32, client_w: f32, client_h: f32) -> f32 {
+    let dpi = sane_scale(dpi_scale);
+    if !(client_w > 0.0 && client_h > 0.0) {
+        return dpi;
+    }
+    let logical_h = client_h / dpi;
+    let logical_w = client_w / dpi;
+    let factor = (logical_h / 1080.0).min(logical_w / 1600.0).clamp(0.70, 1.33);
+    dpi * factor
 }
 
 /// `client_w`/`client_h` are physical pixels. `sidebar_width` is the
@@ -206,23 +226,35 @@ pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
 
 /// Settings row rect (panel-local or client, matching `settings`),
 /// shared by drawing and hit testing so they can never disagree.
+/// Row pitch for a settings panel of this height: 52 logical
+/// when they fit, shrunk so all 11 rows + header + footer fit
+/// a short window instead of the last rows falling off the
+/// panel (unreachable + unclickable). Draw and hit share it.
+pub fn settings_row_pitch(settings: Rect, scale: f32) -> f32 {
+    let s = sane_scale(scale);
+    let avail = (settings.h - settings_header_h(s) - 40.0 * s).max(SETTINGS_ROWS as f32);
+    settings_row_h(s).min(avail / SETTINGS_ROWS as f32)
+}
+
 pub fn settings_row_rect(settings: Rect, row: usize, scale: f32) -> Rect {
     let s = sane_scale(scale);
+    let pitch = settings_row_pitch(settings, s);
     Rect::new(
         settings.x + 12.0 * s,
-        settings.y + settings_header_h(s) + row as f32 * settings_row_h(s) + 4.0 * s,
+        settings.y + settings_header_h(s) + row as f32 * pitch + 4.0 * s,
         settings.w - 24.0 * s,
-        settings_row_h(s) - 8.0 * s,
+        (pitch - 8.0 * s).max(1.0),
     )
 }
 
 pub fn settings_row_at(settings: Rect, px: f32, py: f32, scale: f32) -> Option<usize> {
+    let pitch = settings_row_pitch(settings, scale);
     (0..SETTINGS_ROWS).find(|&row| {
         let r = settings_row_rect(settings, row, scale);
         // Hit band is the full row pitch, not just the drawn pill,
         // so gaps between rows still belong to the nearest row.
         py >= r.y - 4.0 * sane_scale(scale)
-            && py < r.y - 4.0 * sane_scale(scale) + settings_row_h(scale)
+            && py < r.y - 4.0 * sane_scale(scale) + pitch
             && px >= settings.x && px < settings.right()
     })
 }
@@ -278,7 +310,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 9; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance
+pub const SETTINGS_ROWS: usize = 11; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
@@ -467,6 +499,7 @@ pub fn autoscroll_smooth_velocity(current: f32, target: f32, dt_s: f32) -> f32 {
 /// position/size (QuickView drag/wheel-resize), clamped fully
 /// inside the client area. x/y < 0 keeps the default rect's
 /// origin. Pure geometry, unit-tested.
+#[allow(dead_code)] // legacy absolute geometry, kept for migration tests
 pub fn favorite_btn_rect(
     default: Rect, x: f32, y: f32, size: f32, client_w: f32, client_h: f32, scale: f32,
 ) -> Rect {
@@ -480,6 +513,51 @@ pub fn favorite_btn_rect(
         edge,
         edge,
     )
+}
+
+/// Favorite button rect from persisted client-size RATIOS:
+/// same relative spot at any window size / fullscreen / DPI.
+/// Ratio < 0 keeps the default rect origin. Size is logical
+/// px at the unified UI scale, like every other control.
+pub fn favorite_btn_rect_ratio(
+    default: Rect, x_ratio: f32, y_ratio: f32, size: f32,
+    client_w: f32, client_h: f32, scale: f32,
+) -> Rect {
+    let s = sane_scale(scale);
+    let edge = (size.clamp(28.0, 120.0) * s).min(client_w.max(1.0)).min(client_h.max(1.0));
+    let px = if x_ratio >= 0.0 { x_ratio.clamp(0.0, 1.0) * client_w } else { default.x };
+    let py = if y_ratio >= 0.0 { y_ratio.clamp(0.0, 1.0) * client_h } else { default.y };
+    Rect::new(
+        px.clamp(0.0, (client_w - edge).max(0.0)),
+        py.clamp(0.0, (client_h - edge).max(0.0)),
+        edge,
+        edge,
+    )
+}
+
+/// Sidebar edge-reveal decision (pure): enabled sidebar pops
+/// out only when the pointer touches the right edge strip
+/// (within the sidebar's vertical band, so reaching for the
+/// window buttons / control bar never triggers it), stays
+/// while the pointer is inside the sidebar (plus a small
+/// hysteresis apron so grazing the left edge does not flap),
+/// retracts otherwise. Disabled sidebar never reveals.
+pub fn sidebar_edge_reveal(
+    enabled: bool, revealed: bool, px: f32, py: f32,
+    client_w: f32, sidebar: Rect, scale: f32,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let s = sane_scale(scale);
+    let in_band = py >= sidebar.y && py < sidebar.bottom();
+    if revealed {
+        // Hysteresis: apron left of the sidebar + full height
+        // of the panel; leaving it retracts.
+        px >= sidebar.x - 14.0 * s && in_band
+    } else {
+        in_band && px >= client_w - 6.0 * s
+    }
 }
 
 /// Total list content height for variable row heights.
@@ -1427,6 +1505,72 @@ mod tests {
         let r = favorite_btn_rect(def, 5000.0, -5.0, 999.0, 800.0, 600.0, 1.0);
         assert_eq!((r.x, r.w), (680.0, 120.0));
         assert!(r.bottom() <= 600.0);
+    }
+
+    #[test]
+    fn ui_scale_unifies_window_and_fullscreen() {
+        // 720p window vs 1440p fullscreen at 100% DPI: UI is
+        // physically larger in fullscreen, same proportion tier.
+        let win = ui_scale(1.0, 1280.0, 720.0);
+        let full = ui_scale(1.0, 2560.0, 1440.0);
+        assert!((win - 0.70).abs() < 0.01, "win={win}");
+        assert!((full - 1.33).abs() < 0.01, "full={full}");
+        assert_eq!(ui_scale(1.0, 1920.0, 1080.0), 1.0);
+        // DPI still multiplies; degenerate size falls back.
+        assert!((ui_scale(1.5, 2880.0, 1620.0) - 1.5).abs() < 0.01);
+        assert_eq!(ui_scale(1.5, 0.0, 0.0), 1.5);
+        // Narrow-tall window is width-guarded.
+        assert!(ui_scale(1.0, 700.0, 1400.0) <= 0.71);
+    }
+
+    #[test]
+    fn favorite_btn_ratio_keeps_relative_spot() {
+        let def = Rect::new(20.0, 76.0, 46.0, 46.0);
+        // Same ratio, windowed vs fullscreen: same fraction.
+        let a = favorite_btn_rect_ratio(def, 0.1, 0.8, 46.0, 1280.0, 720.0, 0.7);
+        let b = favorite_btn_rect_ratio(def, 0.1, 0.8, 46.0, 2560.0, 1440.0, 1.33);
+        assert!((a.x / 1280.0 - 0.1).abs() < 0.001);
+        assert!((b.x / 2560.0 - 0.1).abs() < 0.001);
+        assert!((a.y / 720.0 - 0.8).abs() < 0.001);
+        assert!((b.y / 1440.0 - 0.8).abs() < 0.001);
+        // Unset ratio = default; extreme ratio clamps inside.
+        assert_eq!(favorite_btn_rect_ratio(def, -1.0, -1.0, 46.0, 1280.0, 720.0, 1.0).x, 20.0);
+        let c = favorite_btn_rect_ratio(def, 1.0, 1.0, 46.0, 800.0, 600.0, 1.0);
+        assert!(c.right() <= 800.0 && c.bottom() <= 600.0);
+    }
+
+    #[test]
+    fn sidebar_edge_reveal_logic() {
+        let sb = Rect::new(1500.0, 76.0, 340.0, 800.0);
+        // Disabled: never.
+        assert!(!sidebar_edge_reveal(false, false, 1919.0, 400.0, 1920.0, sb, 1.0));
+        // Enabled + edge strip in band: reveal.
+        assert!(sidebar_edge_reveal(true, false, 1918.0, 400.0, 1920.0, sb, 1.0));
+        // Not at edge / above band (window buttons) / below: no.
+        assert!(!sidebar_edge_reveal(true, false, 1800.0, 400.0, 1920.0, sb, 1.0));
+        assert!(!sidebar_edge_reveal(true, false, 1919.0, 30.0, 1920.0, sb, 1.0));
+        assert!(!sidebar_edge_reveal(true, false, 1919.0, 900.0, 1920.0, sb, 1.0));
+        // Revealed: stays inside + hysteresis apron, retracts left/below.
+        assert!(sidebar_edge_reveal(true, true, 1600.0, 400.0, 1920.0, sb, 1.0));
+        assert!(sidebar_edge_reveal(true, true, 1490.0, 400.0, 1920.0, sb, 1.0));
+        assert!(!sidebar_edge_reveal(true, true, 1400.0, 400.0, 1920.0, sb, 1.0));
+        assert!(!sidebar_edge_reveal(true, true, 1600.0, 900.0, 1920.0, sb, 1.0));
+    }
+
+    #[test]
+    fn settings_rows_fit_short_panel() {
+        // 11 rows in a clamped short panel: last row still
+        // inside the panel and hits its own index.
+        for (h, s) in [(660.0, 1.0), (480.0, 1.0), (560.0, 1.5), (400.0, 0.7)] {
+            let settings = Rect::new(0.0, 0.0, SETTINGS_W * s, h);
+            for row in 0..SETTINGS_ROWS {
+                let r = settings_row_rect(settings, row, s);
+                assert!(r.bottom() <= h - 30.0 * s + 0.01, "h={h} s={s} row={row}");
+                assert_eq!(
+                    settings_row_at(settings, r.x + r.w / 2.0, r.y + r.h / 2.0, s),
+                    Some(row), "h={h} s={s} row={row}");
+            }
+        }
     }
 
     #[test]
