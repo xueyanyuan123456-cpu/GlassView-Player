@@ -55,15 +55,15 @@ pub struct Layout {
 }
 
 // Base sizes at scale 1.0 (modernz: panel_margin 20, panel_radius 34).
-pub const CONTROL_BAR_H: f32 = 64.0;
+pub const CONTROL_BAR_H: f32 = 132.0; // modernz 3-row panel: title / seek / buttons
 pub const PANEL_MARGIN: f32 = 20.0;
 pub const SIDEBAR_TOP: f32 = 76.0; // margin + capsule 40 + 16 gap
-pub const SIDEBAR_BOTTOM_GAP: f32 = 96.0; // margin + bar 64 + 12 gap
+pub const SIDEBAR_BOTTOM_GAP: f32 = 164.0; // margin + bar 132 + 12 gap
 pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 660.0; // header 48 + 11 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 712.0; // header 48 + 12 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -157,8 +157,15 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
 }
 
 /// Sub-rects inside the control bar (absolute client coordinates).
+/// Three-row modernz layout: filename row, seek row (time /
+/// track / time), button row (volume left, prev/play/next
+/// center, speed/list/settings/fullscreen right). Drawing,
+/// hit testing and drag geometry all derive from this.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlLayout {
+    pub title: Rect,
+    pub time_left: Rect,
+    pub time_right: Rect,
     pub play: Rect,
     pub prev: Rect,
     pub next: Rect,
@@ -173,26 +180,47 @@ pub struct ControlLayout {
 /// `bar` is physical pixels; inner sizes are base sizes × `scale`.
 pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let s = sane_scale(scale);
-    let cy = bar.y + bar.h / 2.0;
-    let btn = |x: f32, size: f32| Rect::new(x, cy - size / 2.0, size, size);
-    let play = btn(bar.x + 14.0 * s, 44.0 * s);
-    let prev = btn(play.right() + 4.0 * s, 36.0 * s);
-    let next = btn(prev.right() + 2.0 * s, 36.0 * s);
-    // Right cluster, laid out from the right edge.
-    let fullscreen = btn(bar.right() - 14.0 * s - 36.0 * s, 36.0 * s);
-    let settings_btn = btn(fullscreen.x - 40.0 * s, 36.0 * s);
-    let sidebar_toggle = btn(settings_btn.x - 40.0 * s, 36.0 * s);
-    let speed = Rect::new(sidebar_toggle.x - 58.0 * s, cy - 16.0 * s, 52.0 * s, 32.0 * s);
-    let volume = Rect::new(speed.x - 104.0 * s, cy - 14.0 * s, 96.0 * s, 28.0 * s);
-    // Time labels sit between next and progress; reserve 118 logical px.
-    let progress_x = next.right() + 118.0 * s;
+    let pad = 24.0 * s;
+    let title = Rect::new(bar.x + pad, bar.y + 10.0 * s, (bar.w - pad * 2.0).max(0.0), 30.0 * s);
+    let seek_cy = bar.y + 58.0 * s;
+    let time_w = 64.0 * s;
+    let time_left = Rect::new(bar.x + pad, seek_cy - 14.0 * s, time_w, 28.0 * s);
+    let time_right = Rect::new(bar.right() - pad - time_w, seek_cy - 14.0 * s, time_w, 28.0 * s);
     let progress = Rect::new(
-        progress_x,
-        cy - 14.0 * s,
-        (volume.x - 12.0 * s - progress_x).max(0.0),
+        time_left.right() + 10.0 * s,
+        seek_cy - 14.0 * s,
+        (time_right.x - 10.0 * s - time_left.right() - 10.0 * s).max(0.0),
         28.0 * s,
     );
-    ControlLayout { play, prev, next, progress, volume, speed, sidebar_toggle, settings_btn, fullscreen }
+    let btn_cy = bar.y + 102.0 * s;
+    let btn = |cx: f32, size: f32| Rect::new(cx - size / 2.0, btn_cy - size / 2.0, size, size);
+    let cx = bar.x + bar.w / 2.0;
+    let play = btn(cx, 48.0 * s);
+    let prev = btn(cx - 56.0 * s, 40.0 * s);
+    let next = btn(cx + 56.0 * s, 40.0 * s);
+    let volume = Rect::new(bar.x + pad, btn_cy - 14.0 * s, 128.0 * s, 28.0 * s);
+    let fullscreen = btn(bar.right() - pad - 20.0 * s, 40.0 * s);
+    let settings_btn = btn(fullscreen.x - 24.0 * s, 40.0 * s);
+    let sidebar_toggle = btn(settings_btn.x - 24.0 * s, 40.0 * s);
+    let speed = Rect::new(sidebar_toggle.x - 66.0 * s, btn_cy - 16.0 * s, 58.0 * s, 32.0 * s);
+    ControlLayout {
+        title, time_left, time_right, play, prev, next, progress,
+        volume, speed, sidebar_toggle, settings_btn, fullscreen,
+    }
+}
+
+/// Glass-opacity slider track inside settings row 11 (panel-local
+/// or client, matching `settings`). Draw + drag share geometry.
+/// Value 0.05..=0.95 maps linearly along the track.
+pub const GLASS_SLIDER_ROW: usize = 11;
+pub fn glass_slider_track(settings: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    let row = settings_row_rect(settings, GLASS_SLIDER_ROW, s);
+    Rect::new(settings.right() - 176.0 * s, row.y + row.h / 2.0 - 14.0 * s, 152.0 * s, 28.0 * s)
+}
+pub fn glass_opacity_at(settings: Rect, px: f32, scale: f32) -> f64 {
+    let track = glass_slider_track(settings, scale);
+    0.05 + track_fraction(track, px) * 0.90
 }
 
 /// The three window-control buttons inside `window_bar`
@@ -312,7 +340,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 11; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds
+pub const SETTINGS_ROWS: usize = 12; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass opacity slider
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
@@ -558,7 +586,10 @@ pub fn sidebar_edge_reveal(
         // of the panel; leaving it retracts.
         px >= sidebar.x - 14.0 * s && in_band
     } else {
-        in_band && px >= client_w - 6.0 * s
+        // 16 logical px: wider than the windowed resize border
+        // (~8-10px HTRIGHT zone where WM_MOUSEMOVE never arrives;
+        // build #26 windowed edge reveal could not trigger at 6px).
+        in_band && px >= client_w - 16.0 * s
     }
 }
 
@@ -1096,7 +1127,8 @@ mod tests {
         assert!(l.settings.right() <= l.sidebar.x);
         let c = control_layout(l.control_bar, 1.0);
         assert!(c.progress.w > 100.0);
-        assert!(c.play.x < c.progress.x && c.progress.right() <= c.volume.x);
+        assert!(c.time_left.right() <= c.progress.x && c.progress.right() <= c.time_right.x);
+        assert!(c.title.bottom() <= c.progress.y && c.progress.bottom() <= c.play.y);
         let w = window_control_layout(l.window_bar, 1.0);
         assert!(w.min.x >= l.window_bar.x && w.close.right() <= l.window_bar.right());
         assert!(!overlaps(w.min, w.max) && !overlaps(w.max, w.close));
@@ -1120,8 +1152,8 @@ mod tests {
             assert!((b.h - a.h * 2.0).abs() < 0.01, "{a:?} vs {b:?}");
         }
         let c2 = control_layout(l2.control_bar, 2.0);
-        assert_eq!(c2.play.w, 88.0);
-        assert_eq!(c2.fullscreen.w, 72.0);
+        assert_eq!(c2.play.w, 96.0);
+        assert_eq!(c2.fullscreen.w, 80.0);
         let w2 = window_control_layout(l2.window_bar, 2.0);
         assert_eq!(w2.close.w, 72.0);
         assert!(w2.close.right() <= l2.window_bar.right());
@@ -1552,6 +1584,9 @@ mod tests {
         assert!(sidebar_edge_reveal(true, false, 1918.0, 400.0, 1920.0, sb, 1.0));
         // Not at edge / above band (window buttons) / below: no.
         assert!(!sidebar_edge_reveal(true, false, 1800.0, 400.0, 1920.0, sb, 1.0));
+        // 16px strip: 1905 triggers, 1903 does not (windowed-safe).
+        assert!(sidebar_edge_reveal(true, false, 1905.0, 400.0, 1920.0, sb, 1.0));
+        assert!(!sidebar_edge_reveal(true, false, 1903.0, 400.0, 1920.0, sb, 1.0));
         assert!(!sidebar_edge_reveal(true, false, 1919.0, 30.0, 1920.0, sb, 1.0));
         assert!(!sidebar_edge_reveal(true, false, 1919.0, 900.0, 1920.0, sb, 1.0));
         // Revealed: stays inside + hysteresis apron, retracts left/below.

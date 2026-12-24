@@ -232,6 +232,8 @@ struct App {
     /// retracting it before the user can reach it. Cleared
     /// once the pointer enters the sidebar.
     sidebar_grace_until: Option<Instant>,
+    /// Dragging the glass-opacity slider in settings popup.
+    glass_slider_drag: bool,
     /// Cursor currently hidden with the auto-hidden UI.
     cursor_hidden: bool,
     layout: Layout,
@@ -648,6 +650,7 @@ impl App {
             dpi_scale,
             sidebar_revealed: false,
             sidebar_grace_until: None,
+            glass_slider_drag: false,
             cursor_hidden: false,
             layout,
             playlist: Vec::new(),
@@ -1220,7 +1223,7 @@ impl App {
             if self.stats_open {
                 let r = self.layout.stats;
                 let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
-                glass.draw_stats(&popup.panel, local, &self.stats_lines, self.scale);
+                glass.draw_stats(&popup.panel, local, &self.stats_lines, self.scale, self.settings.glass_opacity);
             }
         }
     }
@@ -2540,6 +2543,7 @@ impl App {
             amf_frc_enabled: self.settings.amf_frc_enabled,
             start_fullscreen: self.settings.start_fullscreen,
             ui_hide_seconds: self.settings.ui_hide_seconds,
+            glass_opacity: self.settings.glass_opacity,
             has_file: self.current_file.is_some(),
             scale: self.scale,
             maximized: self.is_maximized(),
@@ -3169,6 +3173,11 @@ impl App {
                     crate::settings::next_ui_hide(self.settings.ui_hide_seconds);
                 // Re-arm with the new delay right away.
                 self.show_ui();
+            }
+            11 => {
+                // Click fallback; primary path is slider drag in popup.
+                let v = self.settings.glass_opacity + 0.10;
+                self.settings.glass_opacity = if v > 0.95 { 0.05 } else { v };
             }
             _ => {}
         }
@@ -4258,6 +4267,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_NCMOUSEMOVE => {
+            // Windowed mode: pointer slammed to the right edge
+            // lands in the HTRIGHT resize border, where no
+            // WM_MOUSEMOVE arrives (build #26 trigger failure).
+            // Convert screen->client and run edge reveal only.
+            let mut pt = windows::Win32::Foundation::POINT {
+                x: (lparam.0 & 0xffff) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+            };
+            if ScreenToClient(hwnd, &mut pt).as_bool() {
+                app.update_sidebar_edge(pt.x, pt.y);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             // Always allowed; on_mouse_move itself restricts
             // itself to menu hover while the menu is open.
@@ -4433,6 +4456,13 @@ unsafe extern "system" fn popup_wnd_proc(
     match msg {
         WM_MOUSEMOVE => {
             let (x, y) = mouse_pos(lparam);
+            if kind == PopupKind::Settings && app.glass_slider_drag {
+                // 1:1 slider tracking, instant effect on all glass.
+                app.settings.glass_opacity = ui::glass_opacity_at(local, x as f32, app.scale);
+                app.redraw_settings();
+                app.redraw_ui();
+                return LRESULT(0);
+            }
             let hit = match kind {
                 PopupKind::Menu => match ui::menu_item_at(local, x as f32, y as f32, app.scale) {
                     Some(i) => Hit::MenuItem(i),
@@ -4483,6 +4513,13 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.log("settings click close via=popup");
                             app.set_settings_open(false, "close button");
                         }
+                        ui::ClickRoute::Settings(Some(row)) if row == ui::GLASS_SLIDER_ROW => {
+                            app.glass_slider_drag = true;
+                            app.settings.glass_opacity =
+                                ui::glass_opacity_at(local, x as f32, app.scale);
+                            app.redraw_settings();
+                            app.redraw_ui();
+                        }
                         ui::ClickRoute::Settings(Some(row)) => {
                             // Press-to-activate + immediate redraw:
                             // the new value is visible in place.
@@ -4509,6 +4546,14 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 // Stats is read-only: inside clicks swallow.
                 PopupKind::Stats => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if app.glass_slider_drag {
+                app.glass_slider_drag = false;
+                app.save_settings();
+                app.log(&format!("glass_opacity={:.2} via=slider", app.settings.glass_opacity));
             }
             LRESULT(0)
         }

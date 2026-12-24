@@ -152,6 +152,10 @@ pub struct Settings {
     /// Seconds of pointer inactivity before the UI (and the
     /// cursor) auto-hide. Settings cycles fixed steps.
     pub ui_hide_seconds: f64,
+    /// Glass tint strength 0.05..=0.95 (modernz glass_opacity,
+    /// default 38%). Drives control-bar dark glass alpha and
+    /// white panel alpha; settings slider, instant effect.
+    pub glass_opacity: f64,
 }
 
 impl Default for Settings {
@@ -178,6 +182,7 @@ impl Default for Settings {
             favorite_btn_y_ratio: -1.0,
             start_fullscreen: false,
             ui_hide_seconds: 2.6,
+            glass_opacity: 0.38,
         }
     }
 }
@@ -268,6 +273,9 @@ impl Settings {
         } else {
             2.6
         };
+        self.glass_opacity = if self.glass_opacity.is_finite() {
+            self.glass_opacity.clamp(0.05, 0.95)
+        } else { 0.38 };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -332,6 +340,13 @@ mod tests {
         assert_eq!(s.favorite_btn_x_ratio, 1.0);
         assert_eq!(s.favorite_btn_y_ratio, -1.0);
         assert!(!Settings::default().start_fullscreen);
+    }
+
+    #[test]
+    fn glass_opacity_default_and_clamp() {
+        assert_eq!(Settings::default().glass_opacity, 0.38);
+        assert_eq!(Settings { glass_opacity: 9.0, ..Settings::default() }.sanitized().glass_opacity, 0.95);
+        assert_eq!(Settings { glass_opacity: f64::NAN, ..Settings::default() }.sanitized().glass_opacity, 0.38);
     }
 
     #[test]
