@@ -1,0 +1,170 @@
+//! Thin FFI over libmpv's client + render APIs, loaded dynamically from
+//! `libmpv-2.dll` next to the executable.
+//!
+//! Dynamic loading keeps the shell startable (with a clear error) when the
+//! DLL is missing, and makes the pinned-kernel policy explicit: we only
+//! ever load the DLL shipped in our own folder, never a system mpv.
+//!
+//! Constants and struct layouts verified against mpv v0.42.0 headers
+//! (`include/mpv/client.h`, `render.h`, `render_d3d11.h`):
+//! - client API version 2.6
+//! - `MPV_RENDER_API_TYPE_D3D11` is the string `"d3d11"`
+//! - `MPV_RENDER_PARAM_D3D11_INIT_PARAMS = 21`, `..._D3D11_FBO = 22`
+//! - `mpv_d3d11_init_params { void *device }` (ID3D11Device*)
+//! - `mpv_d3d11_fbo { void *tex }` (ID3D11Texture2D*, render-target bind,
+//!   USAGE_DEFAULT, no MSAA/array/mips, BGRA8/RGBA8/RGB10A2/RGBA16F,
+//!   no sRGB formats)
+
+#![allow(non_camel_case_types, dead_code)]
+
+use std::ffi::{c_char, c_int, c_void};
+
+pub type mpv_handle = c_void;
+pub type mpv_render_context = c_void;
+
+pub const MPV_RENDER_PARAM_INVALID: c_int = 0;
+pub const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+pub const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
+pub const MPV_RENDER_PARAM_D3D11_FBO: c_int = 22;
+
+pub const MPV_RENDER_API_TYPE_D3D11: &str = "d3d11";
+
+/// `mpv_render_context_update()` return flag: a new frame is ready.
+pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+
+#[repr(C)]
+pub struct mpv_render_param {
+    pub type_: c_int,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct mpv_d3d11_init_params {
+    pub device: *mut c_void, // ID3D11Device*
+}
+
+#[repr(C)]
+pub struct mpv_d3d11_fbo {
+    pub tex: *mut c_void, // ID3D11Texture2D*
+}
+
+pub type FnMpvCreate = unsafe extern "C" fn() -> *mut mpv_handle;
+pub type FnMpvInitialize = unsafe extern "C" fn(*mut mpv_handle) -> c_int;
+pub type FnMpvTerminateDestroy = unsafe extern "C" fn(*mut mpv_handle);
+pub type FnMpvSetOptionString =
+    unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int;
+pub type FnMpvSetPropertyString =
+    unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int;
+pub type FnMpvCommandString = unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> c_int;
+pub type FnMpvClientApiVersion = unsafe extern "C" fn() -> u64;
+pub type FnMpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+pub type FnMpvRenderContextCreate = unsafe extern "C" fn(
+    *mut *mut mpv_render_context,
+    *mut mpv_handle,
+    *mut mpv_render_param,
+) -> c_int;
+pub type FnMpvRenderContextRender =
+    unsafe extern "C" fn(*mut mpv_render_context, *mut mpv_render_param) -> c_int;
+pub type FnMpvRenderContextUpdate = unsafe extern "C" fn(*mut mpv_render_context) -> u64;
+pub type FnMpvRenderContextReportSwap = unsafe extern "C" fn(*mut mpv_render_context);
+pub type FnMpvRenderContextFree = unsafe extern "C" fn(*mut mpv_render_context);
+pub type FnMpvRenderContextSetUpdateCallback = unsafe extern "C" fn(
+    *mut mpv_render_context,
+    Option<unsafe extern "C" fn(*mut c_void)>,
+    *mut c_void,
+);
+
+#[derive(Clone, Copy)]
+pub struct MpvApi {
+    pub create: FnMpvCreate,
+    pub initialize: FnMpvInitialize,
+    pub terminate_destroy: FnMpvTerminateDestroy,
+    pub set_option_string: FnMpvSetOptionString,
+    pub set_property_string: FnMpvSetPropertyString,
+    pub command_string: FnMpvCommandString,
+    pub client_api_version: FnMpvClientApiVersion,
+    pub error_string: FnMpvErrorString,
+    pub render_context_create: FnMpvRenderContextCreate,
+    pub render_context_render: FnMpvRenderContextRender,
+    pub render_context_update: FnMpvRenderContextUpdate,
+    pub render_context_report_swap: FnMpvRenderContextReportSwap,
+    pub render_context_free: FnMpvRenderContextFree,
+    pub render_context_set_update_callback: FnMpvRenderContextSetUpdateCallback,
+}
+
+#[cfg(windows)]
+mod loader {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    pub struct LoadedMpv {
+        _module: HMODULE,
+        pub api: MpvApi,
+    }
+
+    pub fn load(dll_path: &Path) -> Result<LoadedMpv, String> {
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+            .map_err(|e| format!("LoadLibraryW({}) failed: {e}", dll_path.display()))?;
+
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let proc = unsafe {
+                    GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr()))
+                };
+                match proc {
+                    Some(p) => unsafe { std::mem::transmute::<_, $ty>(p) },
+                    None => return Err(format!("libmpv-2.dll missing export {}", $name)),
+                }
+            }};
+        }
+
+        let api = MpvApi {
+            create: sym!("mpv_create", FnMpvCreate),
+            initialize: sym!("mpv_initialize", FnMpvInitialize),
+            terminate_destroy: sym!("mpv_terminate_destroy", FnMpvTerminateDestroy),
+            set_option_string: sym!("mpv_set_option_string", FnMpvSetOptionString),
+            set_property_string: sym!("mpv_set_property_string", FnMpvSetPropertyString),
+            command_string: sym!("mpv_command_string", FnMpvCommandString),
+            client_api_version: sym!("mpv_client_api_version", FnMpvClientApiVersion),
+            error_string: sym!("mpv_error_string", FnMpvErrorString),
+            render_context_create: sym!(
+                "mpv_render_context_create",
+                FnMpvRenderContextCreate
+            ),
+            render_context_render: sym!(
+                "mpv_render_context_render",
+                FnMpvRenderContextRender
+            ),
+            render_context_update: sym!(
+                "mpv_render_context_update",
+                FnMpvRenderContextUpdate
+            ),
+            render_context_report_swap: sym!(
+                "mpv_render_context_report_swap",
+                FnMpvRenderContextReportSwap
+            ),
+            render_context_free: sym!("mpv_render_context_free", FnMpvRenderContextFree),
+            render_context_set_update_callback: sym!(
+                "mpv_render_context_set_update_callback",
+                FnMpvRenderContextSetUpdateCallback
+            ),
+        };
+        Ok(LoadedMpv {
+            _module: module,
+            api,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub use loader::{load, LoadedMpv};
