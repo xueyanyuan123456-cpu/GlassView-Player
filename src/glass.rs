@@ -80,6 +80,7 @@ pub struct UiSnapshot<'a> {
     pub thumb_size: crate::settings::ThumbSize,
     pub show_filename: bool,
     pub show_file_size: bool,
+    pub playback_mode: crate::settings::PlaybackMode,
     pub sidebar_visible: bool,
     pub fullscreen: bool,
     /// In-memory thumbnails by file path (never written to disk).
@@ -644,13 +645,25 @@ impl GlassRenderer {
             }
             // Thumbnail: real frame from memory when decoded, light
             // placeholder tile + play glyph until then / on failure.
-            let thumb_w = snap.thumb_size.thumb_w() * s;
-            let thumb = Rect::new(
-                row.x + 8.0 * s,
-                row.y + 6.0 * s,
-                thumb_w.min((row.w - 16.0 * s).max(0.0)),
-                row.h - 12.0 * s,
-            );
+            // Extra-large sizes stack: full-width image on top, text
+            // below (reserve 50 logical px for the two text lines).
+            let stacked = snap.thumb_size.stacked();
+            let thumb = if stacked {
+                Rect::new(
+                    row.x + 8.0 * s,
+                    row.y + 6.0 * s,
+                    (row.w - 16.0 * s).max(0.0),
+                    (row.h - 56.0 * s).max(20.0 * s),
+                )
+            } else {
+                let thumb_w = snap.thumb_size.thumb_w() * s;
+                Rect::new(
+                    row.x + 8.0 * s,
+                    row.y + 6.0 * s,
+                    thumb_w.min((row.w - 16.0 * s).max(0.0)),
+                    row.h - 12.0 * s,
+                )
+            };
             let drew_thumb = snap
                 .thumbs
                 .get(&item.path)
@@ -679,9 +692,20 @@ impl GlassRenderer {
                 }
             }
             // Text lines per settings toggles; single-line ellipsis.
-            let text_x = thumb.right() + 12.0 * s;
-            let text_w = (row.right() - text_x - 10.0 * s).max(0.0);
-            let mut ty = row.y + ((row.h - 46.0 * s) / 2.0).max(4.0 * s);
+            let (text_x, text_w, mut ty) = if stacked {
+                (
+                    row.x + 10.0 * s,
+                    (row.w - 20.0 * s).max(0.0),
+                    thumb.bottom() + 4.0 * s,
+                )
+            } else {
+                let text_x = thumb.right() + 12.0 * s;
+                (
+                    text_x,
+                    (row.right() - text_x - 10.0 * s).max(0.0),
+                    row.y + ((row.h - 46.0 * s) / 2.0).max(4.0 * s),
+                )
+            };
             if snap.show_filename {
                 self.text_shadowed(
                     &item.name,
@@ -778,6 +802,7 @@ impl GlassRenderer {
             ("缩略图大小", snap.thumb_size.label().to_string(), "点击切换"),
             ("显示文件名", if snap.show_filename { "开".into() } else { "关".into() }, "点击切换"),
             ("显示文件大小", if snap.show_file_size { "开".into() } else { "关".into() }, "点击切换"),
+            ("播放模式", snap.playback_mode.label().to_string(), "点击切换"),
         ];
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
@@ -832,7 +857,7 @@ impl GlassRenderer {
         }
         let bitmap = {
             let mut cache = self.thumb_bitmaps.borrow_mut();
-            if cache.len() > 256 {
+            if cache.len() > 128 {
                 cache.clear(); // crude cap; recreated on demand
             }
             match cache.get(path) {
@@ -918,6 +943,7 @@ impl GlassRenderer {
             (if snap.sidebar_visible { "隐藏侧边栏".into() } else { "显示侧边栏".into() }, "Tab".into()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
             ("AMD 插帧 amf_frc".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
+            ("播放模式".into(), snap.playback_mode.label().into()),
             ("设置…".into(), "S".into()),
             (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, "F".into()),
             ("退出".into(), String::new()),
@@ -925,10 +951,10 @@ impl GlassRenderer {
         for (i, (label, hint)) in items.iter().enumerate() {
             let y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s;
             let row = Rect::new(8.0 * s, y + 2.0 * s, rect.w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s);
-            if snap.hover == Hit::MenuItem(i) {
+            let hovered = snap.hover == Hit::MenuItem(i) || snap.pressed == Hit::MenuItem(i);
+            if hovered {
                 self.fill_rounded(row, 10.0 * s, accent(0.85));
             }
-            let hovered = snap.hover == Hit::MenuItem(i);
             let text_c = if hovered { white(0.98) } else { fg };
             let hint_c = if hovered { white(0.85) } else { muted(0.9) };
             self.text(
@@ -945,7 +971,7 @@ impl GlassRenderer {
                 self.text(hint, hint_rect, &fmt.small_ellipsis, hint_c);
             }
             // Separator after open-file group and before exit.
-            if i == 1 || i == 8 {
+            if i == 1 || i == 9 {
                 self.line(
                     16.0 * s,
                     y + ui::MENU_ITEM_H * s,
@@ -1156,10 +1182,24 @@ pub fn animate(
     to: f32,
     duration_ms: u32,
 ) {
+    // Never swallow a failed animation silently: if setting the
+    // animation or committing fails, pin the static final value so
+    // visual state cannot diverge from logical state (the
+    // "ghost menu" failure: closed in logic, still on screen).
+    let set_static = |visual: &IDCompositionVisual| unsafe {
+        let _ = match prop {
+            AnimProp::OffsetX => visual.SetOffsetX2(to),
+            AnimProp::OffsetY => visual.SetOffsetY2(to),
+            AnimProp::Opacity => match visual.cast::<IDCompositionVisual3>() {
+                Ok(v2) => v2.SetOpacity2(to),
+                Err(e) => Err(e),
+            },
+        };
+    };
     unsafe {
         match ease_out_animation(dcomp, from, to, duration_ms) {
             Some(anim) => {
-                let _ = match prop {
+                let result = match prop {
                     AnimProp::OffsetX => visual.SetOffsetX(&anim),
                     AnimProp::OffsetY => visual.SetOffsetY(&anim),
                     AnimProp::Opacity => match visual.cast::<IDCompositionVisual3>() {
@@ -1167,19 +1207,16 @@ pub fn animate(
                         Err(e) => Err(e),
                     },
                 };
+                if result.is_err() {
+                    set_static(visual);
+                }
             }
-            None => {
-                let _ = match prop {
-                    AnimProp::OffsetX => visual.SetOffsetX2(to),
-                    AnimProp::OffsetY => visual.SetOffsetY2(to),
-                    AnimProp::Opacity => match visual.cast::<IDCompositionVisual3>() {
-                        Ok(v2) => v2.SetOpacity2(to),
-                        Err(e) => Err(e),
-                    },
-                };
-            }
+            None => set_static(visual),
         }
-        let _ = dcomp.Commit();
+        if dcomp.Commit().is_err() {
+            set_static(visual);
+            let _ = dcomp.Commit();
+        }
     }
 }
 

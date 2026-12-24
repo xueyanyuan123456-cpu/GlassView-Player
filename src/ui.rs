@@ -57,7 +57,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 452.0; // header 48 + 7 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 504.0; // header 48 + 8 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -226,7 +226,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 7; // hold speed, seek, amf_frc, sort, thumb size, filename, file size
+pub const SETTINGS_ROWS: usize = 8; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
@@ -301,7 +301,7 @@ pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32, row
 pub const MENU_W: f32 = 248.0;
 pub const MENU_ITEM_H: f32 = 40.0;
 pub const MENU_PAD: f32 = 8.0;
-pub const MENU_ITEMS: usize = 10;
+pub const MENU_ITEMS: usize = 11;
 
 pub fn menu_height(scale: f32) -> f32 {
     (MENU_PAD * 2.0 + MENU_ITEM_H * MENU_ITEMS as f32) * sane_scale(scale)
@@ -337,6 +337,18 @@ pub fn menu_item_at(menu: Rect, px: f32, py: f32, scale: f32) -> Option<usize> {
     let idx = (rel / (MENU_ITEM_H * s)) as usize;
     if idx < MENU_ITEMS {
         Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Next index for sequential playback: the following item in
+/// sidebar (sorted) order, or None after the last one (playback
+/// stops on the last frame, like PotPlayer's sequential mode).
+pub fn sequential_next(current: Option<usize>, count: usize) -> Option<usize> {
+    let next = current? + 1;
+    if next < count {
+        Some(next)
     } else {
         None
     }
@@ -627,6 +639,39 @@ mod tests {
         assert_eq!(menu_item_at(m, 0.0, 0.0, 1.0), None);
         let m2 = menu_rect(1600.0, 900.0, 100.0, 100.0, 1.0);
         assert_eq!((m2.x, m2.y), (100.0, 100.0));
+    }
+
+    #[test]
+    fn menu_hit_geometry_scales() {
+        // Same logical click point at 100% / 150% / 200% must land
+        // on the same item, and the drawn row centers must hit.
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let m = menu_rect(1920.0 * scale, 1080.0 * scale, 400.0 * scale, 300.0 * scale, scale);
+            assert_eq!(m.w, MENU_W * scale);
+            assert_eq!(m.h, menu_height(scale));
+            for i in 0..MENU_ITEMS {
+                let cy = m.y + (MENU_PAD + MENU_ITEM_H * i as f32 + MENU_ITEM_H / 2.0) * scale;
+                assert_eq!(menu_item_at(m, m.x + m.w / 2.0, cy, scale), Some(i), "scale {scale} item {i}");
+            }
+            // Padding above the first item and outside the rect: no item.
+            assert_eq!(menu_item_at(m, m.x + m.w / 2.0, m.y + 2.0 * scale, scale), None);
+            assert_eq!(menu_item_at(m, m.x - 1.0, m.y + m.h / 2.0, scale), None);
+            assert_eq!(menu_item_at(m, m.right() + 1.0, m.y + m.h / 2.0, scale), None);
+        }
+        // Menu flipped at the bottom-right corner still hits.
+        let m = menu_rect(1600.0, 900.0, 1590.0, 890.0, 1.5);
+        assert!(m.right() <= 1600.0 && m.bottom() <= 900.0);
+        assert_eq!(menu_item_at(m, m.x + 10.0, m.bottom() - MENU_PAD * 1.5 - 5.0, 1.5), Some(MENU_ITEMS - 1));
+    }
+
+    #[test]
+    fn sequential_next_stops_at_last() {
+        assert_eq!(sequential_next(Some(0), 3), Some(1));
+        assert_eq!(sequential_next(Some(1), 3), Some(2));
+        assert_eq!(sequential_next(Some(2), 3), None);
+        assert_eq!(sequential_next(None, 3), None);
+        assert_eq!(sequential_next(Some(0), 0), None);
+        assert_eq!(sequential_next(Some(0), 1), None);
     }
 
     #[test]

@@ -21,6 +21,39 @@ pub enum ThumbSize {
     Small,
     Medium,
     Large,
+    ExtraLarge,
+    Huge,
+}
+
+/// What happens when the current video ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackMode {
+    /// Play the folder list in sidebar order; stop after the last.
+    Sequential,
+    /// Loop the current video forever.
+    LoopOne,
+}
+
+impl Default for PlaybackMode {
+    fn default() -> Self {
+        Self::Sequential
+    }
+}
+
+impl PlaybackMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Sequential => Self::LoopOne,
+            Self::LoopOne => Self::Sequential,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sequential => "顺序播放",
+            Self::LoopOne => "单视频循环",
+        }
+    }
 }
 
 impl Default for ThumbSize {
@@ -34,7 +67,9 @@ impl ThumbSize {
         match self {
             Self::Small => Self::Medium,
             Self::Medium => Self::Large,
-            Self::Large => Self::Small,
+            Self::Large => Self::ExtraLarge,
+            Self::ExtraLarge => Self::Huge,
+            Self::Huge => Self::Small,
         }
     }
     pub fn label(self) -> &'static str {
@@ -42,22 +77,34 @@ impl ThumbSize {
             Self::Small => "小",
             Self::Medium => "中",
             Self::Large => "大",
+            Self::ExtraLarge => "特大",
+            Self::Huge => "超大",
         }
     }
-    /// Logical thumbnail width / sidebar row height per size.
+    /// Logical thumbnail width (side-by-side sizes) per size.
+    /// Stacked sizes span the row width instead; see `stacked`.
     pub fn thumb_w(self) -> f32 {
         match self {
             Self::Small => 56.0,
             Self::Medium => 80.0,
-            Self::Large => 112.0,
+            Self::Large => 124.0,
+            Self::ExtraLarge | Self::Huge => 0.0,
         }
     }
     pub fn row_h(self) -> f32 {
         match self {
             Self::Small => 52.0,
             Self::Medium => 66.0,
-            Self::Large => 82.0,
+            Self::Large => 88.0,
+            Self::ExtraLarge => 132.0,
+            Self::Huge => 178.0,
         }
+    }
+    /// Extra-large sizes put the thumbnail full-width on top with
+    /// the text lines below, so the image can actually get big
+    /// without squeezing the filename into a sliver.
+    pub fn stacked(self) -> bool {
+        matches!(self, Self::ExtraLarge | Self::Huge)
     }
 }
 
@@ -86,6 +133,8 @@ pub struct Settings {
     pub thumb_size: ThumbSize,
     pub show_filename: bool,
     pub show_file_size: bool,
+    /// Sequential (folder order) vs single-video loop.
+    pub playback_mode: PlaybackMode,
     /// Playback volume 0..=130 (mpv scale).
     pub volume: f64,
     pub muted: bool,
@@ -104,6 +153,7 @@ impl Default for Settings {
             thumb_size: ThumbSize::default(),
             show_filename: true,
             show_file_size: true,
+            playback_mode: PlaybackMode::default(),
             volume: 100.0,
             muted: false,
         }
@@ -178,5 +228,22 @@ mod tests {
         let s = Settings::default().sanitized();
         assert_eq!(s.hold_speed, 2.0);
         assert!(!s.amf_frc_enabled);
+        assert_eq!(s.playback_mode, PlaybackMode::Sequential);
+    }
+
+    #[test]
+    fn thumb_size_cycle_and_stacked() {
+        let mut t = ThumbSize::Small;
+        let mut labels = vec![t.label()];
+        for _ in 0..4 {
+            t = t.next();
+            labels.push(t.label());
+        }
+        assert_eq!(labels, ["小", "中", "大", "特大", "超大"]);
+        assert_eq!(t.next(), ThumbSize::Small);
+        assert!(ThumbSize::Huge.row_h() > ThumbSize::Large.row_h() * 1.8);
+        assert!(ThumbSize::ExtraLarge.stacked() && ThumbSize::Huge.stacked());
+        assert!(!ThumbSize::Large.stacked());
+        assert_eq!(PlaybackMode::Sequential.toggled(), PlaybackMode::LoopOne);
     }
 }

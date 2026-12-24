@@ -4,7 +4,7 @@
 //! decode, its own D3D11 device) and processes thumbnail requests
 //! sequentially: load file paused, seek to 10% of the duration (clamped to
 //! 1..=10 s), render one frame into an offscreen BGRA8 texture fitted into
-//! a 320x180 box, copy it to a staging texture and read the pixels back.
+//! a 480x480 box, copy it to a staging texture and read the pixels back.
 //!
 //! Nothing is ever written to disk: the mpv instance runs with
 //! `config=no`, no subtitle/audio tracks, empty shader/ICC cache dirs and
@@ -175,8 +175,11 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
     /// Fit thumbnails into this box, preserving aspect ratio.
-    const BOX_W: u32 = 320;
-    const BOX_H: u32 = 180;
+    /// Square so portrait videos keep enough width for the large
+    /// stacked sidebar sizes (a 320x180 box left them ~100px wide).
+    /// Worst case 480x480x4 = ~0.92MB per thumbnail in memory.
+    const BOX_W: u32 = 480;
+    const BOX_H: u32 = 480;
     /// Pending-queue cap; oldest unprocessed request is dropped beyond it.
     const MAX_PENDING: usize = 512;
     /// Undrained-results cap (UI normally drains on every notification);

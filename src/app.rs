@@ -24,7 +24,7 @@ use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
 use crate::paths::PortablePaths;
-use crate::settings::Settings;
+use crate::settings::{PlaybackMode, Settings};
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -65,7 +65,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_F, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -163,6 +163,10 @@ struct App {
     /// First click on the top strip, waiting for a possible second
     /// click (maximize/restore) within the double-click window.
     pending_top_click: Option<(Instant, i32, i32)>,
+    /// The next left-button-up belongs to a menu click that was
+    /// already handled on button-down; swallow it so it cannot
+    /// pause / activate a stale control underneath.
+    swallow_left_up: bool,
 }
 
 struct RightKeyState {
@@ -368,6 +372,7 @@ impl App {
             saved_style: 0,
             saved_maximized: false,
             pending_top_click: None,
+            swallow_left_up: false,
         })
     }
 
@@ -501,6 +506,7 @@ impl App {
         }
 
         self.mpv = Some(MpvPlayer { loaded, handle, render });
+        self.apply_playback_mode();
         self.set_volume(self.settings.volume);
         if self.settings.muted {
             self.set_property_flag("mute", true);
@@ -716,9 +722,23 @@ impl App {
                         let log = self.paths.logs.join("app.log");
                         glass::append_log(&log, &format!("load failed: {msg}"));
                     } else if reason == MPV_END_FILE_REASON_EOF {
-                        // keep-open=yes holds the last frame.
-
-                        self.update_title();
+                        // Sequential: advance in sidebar order.
+                        // LoopOne never reaches here (loop-file=inf
+                        // loops inside mpv). After the last item,
+                        // keep-open holds the last frame and we stop.
+                        let next = if self.settings.playback_mode == PlaybackMode::Sequential {
+                            ui::sequential_next(self.current_index, self.playlist.len())
+                        } else {
+                            None
+                        };
+                        match next {
+                            Some(idx) => self.play_index(idx),
+                            None => {
+                                self.set_property_flag("pause", true);
+                                self.update_title();
+                                self.redraw_ui();
+                            }
+                        }
                     }
                 }
                 MPV_EVENT_SHUTDOWN => return,
@@ -812,6 +832,11 @@ impl App {
     /// it to every panel (including window_bar). Used by WM_SIZE and
     /// WM_DPICHANGED (where the size may not change but scale does).
     fn relayout(&mut self) {
+        // Native menus dismiss on resize/DPI change; keeping the
+        // old rect would misalign drawing vs hit testing.
+        if self.menu_rect.is_some() {
+            self.close_menu();
+        }
         self.layout = ui::compute_layout(
             self.width as f32,
             self.height as f32,
@@ -936,6 +961,9 @@ impl App {
     }
 
     fn open_file_dialog(&mut self) {
+        // The modal dialog consumes the button-up that the menu
+        // click was waiting to swallow; don't eat a later click.
+        self.swallow_left_up = false;
         unsafe {
             let dialog: IFileOpenDialog =
                 match CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
@@ -1042,12 +1070,32 @@ impl App {
                 }
                 self.toggle_pause();
             }
-            Gesture::ContextMenu => self.open_menu(x, y),
+            Gesture::ContextMenu => {
+                // Right-clicking the open menu itself closes it;
+                // right-clicking elsewhere moves it there.
+                if let Some(menu) = self.menu_rect {
+                    if menu.contains(x as f32, y as f32) {
+                        self.close_menu();
+                        return;
+                    }
+                }
+                self.open_menu(x, y)
+            }
             Gesture::Ignored => {}
         }
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
+        // Start from a clean input state: a stale press / pressed
+        // control / drag mode (e.g. capture stolen mid-drag) must
+        // never swallow the menu's own clicks.
+        self.press = None;
+        self.pressed_hit = Hit::None;
+        self.drag_mode = DragMode::None;
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = SetFocus(Some(self.hwnd));
+        }
         self.show_ui();
         let rect = ui::menu_rect(
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
@@ -1059,16 +1107,28 @@ impl App {
             // 200ms ease-out (animate: occasional surface).
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::POPOVER_MS);
         }
-        self.hover = Hit::MenuItem(usize::MAX); // force hover refresh
         self.hover = Hit::None;
+        // Settle safety net (same as show/hide/sidebar): after the
+        // fade, apply_panel_offsets pins offset/opacity to the
+        // exact final values, so a failed DComp animation can
+        // never leave a ghost menu that looks open but is not.
+        self.settle_at = Some(Instant::now()
+            + std::time::Duration::from_millis(motion::POPOVER_MS as u64 + 60));
         self.redraw_ui();
     }
 
     fn close_menu(&mut self) {
         if self.menu_rect.take().is_some() {
+            if matches!(self.hover, Hit::MenuItem(_)) {
+                self.hover = Hit::None;
+            }
             if let Some(panel) = &self.panel_menu {
                 glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::POPOVER_MS);
             }
+            // Pin opacity to 0 after the fade even if the
+            // animation itself failed (ghost-menu guard).
+            self.settle_at = Some(Instant::now()
+                + std::time::Duration::from_millis(motion::POPOVER_MS as u64 + 60));
             self.redraw_ui();
         }
     }
@@ -1083,13 +1143,14 @@ impl App {
             4 => self.toggle_sidebar(),
             5 => self.cycle_speed(),
             6 => self.settings_row_activate(2),
-            7 => {
+            7 => self.toggle_playback_mode(),
+            8 => {
                 if !self.settings_open {
                     self.toggle_settings();
                 }
             }
-            8 => self.toggle_fullscreen(),
-            9 => unsafe {
+            9 => self.toggle_fullscreen(),
+            10 => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             _ => {}
@@ -1123,13 +1184,29 @@ impl App {
     /// top title strip (drag + double-click maximize), then video
     /// gestures (click seek-back, double-click fullscreen).
     fn on_left_down(&mut self, x: i32, y: i32) {
-        // Click outside an open context menu closes it (and does
-        // not fall through to pause/drag).
+        // An open context menu owns the click, on button-DOWN
+        // (respond on press, not release — apple-design/emil):
+        // - on an item: activate immediately;
+        // - on menu padding: swallow, stay open;
+        // - anywhere else (video / other panels): close only.
+        // In every case the matching button-up is swallowed so it
+        // cannot pause, drag the window, or activate what is under
+        // the menu. Activation no longer depends on the release
+        // landing on the exact same hit, which a stale capture or
+        // a few px of pointer drift used to silently swallow.
         if let Some(menu) = self.menu_rect {
-            if !menu.contains(x as f32, y as f32) {
+            self.swallow_left_up = true;
+            self.press = None;
+            self.pressed_hit = Hit::None;
+            self.drag_mode = DragMode::None;
+            if menu.contains(x as f32, y as f32) {
+                if let Some(i) = ui::menu_item_at(menu, x as f32, y as f32, self.scale) {
+                    self.menu_activate(i);
+                }
+            } else {
                 self.close_menu();
-                return;
             }
+            return;
         }
         let hit = self.hit_test(x as f32, y as f32);
         let on_top_panel = hit == Hit::Panel
@@ -1198,6 +1275,11 @@ impl App {
                 unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
                 if self.drag_mode == DragMode::None && !self.settings_open && self.menu_rect.is_none() {
                     self.hide_ui();
+                } else {
+                    // Menu/settings/drag in progress: check again
+                    // later instead of letting the timer die (the
+                    // UI would then never auto-hide again).
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 2600, None); }
                 }
             }
             _ => {}
@@ -1257,8 +1339,13 @@ impl App {
         }
     }
 
-    /// Focus loss must not leave hold-speed stuck on.
+    /// Focus loss must not leave hold-speed stuck on, a menu
+    /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
+        self.close_menu();
+        self.press = None;
+        self.pressed_hit = Hit::None;
+        self.drag_mode = DragMode::None;
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
         if let Some(state) = self.right_key.take() {
             if state.engaged {
@@ -1291,6 +1378,7 @@ impl App {
             thumb_size: self.settings.thumb_size,
             show_filename: self.settings.show_filename,
             show_file_size: self.settings.show_file_size,
+            playback_mode: self.settings.playback_mode,
             sidebar_visible: self.settings.sidebar_visible,
             fullscreen: self.fullscreen,
             thumbs: &self.thumbs,
@@ -1453,6 +1541,9 @@ impl App {
                 if self.settings_open { 0.0 } else { 1.0 },
                 if self.settings_open { 1.0 } else { 0.0 }, motion::POPOVER_MS);
         }
+        // Same ghost-panel guard as the menu.
+        self.settle_at = Some(Instant::now()
+            + std::time::Duration::from_millis(motion::POPOVER_MS as u64 + 60));
         self.redraw_ui();
     }
 
@@ -1557,6 +1648,24 @@ impl App {
         }
     }
 
+    /// Push the playback mode into mpv: single-video loop is
+    /// mpv's native `loop-file=inf` (seamless, no EOF round-trip);
+    /// sequential leaves looping off and the host advances on EOF
+    /// in sidebar order (see drain_events).
+    fn apply_playback_mode(&self) {
+        match self.settings.playback_mode {
+            PlaybackMode::LoopOne => self.command("set loop-file inf"),
+            PlaybackMode::Sequential => self.command("set loop-file no"),
+        }
+    }
+
+    fn toggle_playback_mode(&mut self) {
+        self.settings.playback_mode = self.settings.playback_mode.toggled();
+        self.apply_playback_mode();
+        self.save_settings();
+        self.redraw_ui();
+    }
+
     fn cycle_speed(&mut self) {
         const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
         let idx = SPEEDS.iter().position(|s| (*s - self.speed).abs() < 0.01).unwrap_or(2);
@@ -1602,6 +1711,10 @@ impl App {
             }
             5 => self.settings.show_filename = !self.settings.show_filename,
             6 => self.settings.show_file_size = !self.settings.show_file_size,
+            7 => {
+                self.settings.playback_mode = self.settings.playback_mode.toggled();
+                self.apply_playback_mode();
+            }
             _ => {}
         }
         self.save_settings();
@@ -1616,6 +1729,9 @@ impl App {
         }
         self.show_ui();
         self.pressed_hit = hit;
+        // Always reset first: a drag mode left over from an
+        // interrupted drag must not turn this click into a drag.
+        self.drag_mode = DragMode::None;
         match hit {
             Hit::SidebarResize => {
                 self.drag_mode = DragMode::SidebarResize;
@@ -2008,9 +2124,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             let (x, y) = mouse_pos(lparam);
-            if !app.on_ui_button_up(x, y) {
+            if app.swallow_left_up {
+                app.swallow_left_up = false;
+            } else if !app.on_ui_button_up(x, y) {
                 app.on_button_up(Button::Left, x, y);
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture stolen (Alt-Tab, system UI): drop any
+            // half-finished press/drag so it cannot swallow the
+            // next click. Our own ReleaseCapture also lands here;
+            // by then the state is already cleared.
+            app.press = None;
+            app.pressed_hit = Hit::None;
+            app.drag_mode = DragMode::None;
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -2025,7 +2153,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MBUTTONDOWN => {
             let (x, y) = mouse_pos(lparam);
-            app.on_button_down(Button::Middle, x, y, false);
+            if app.menu_rect.is_some() {
+                // Middle click dismisses the menu like any
+                // outside click; it does not also toggle pause.
+                app.close_menu();
+                app.on_button_down(Button::Middle, x, y, true);
+            } else {
+                app.on_button_down(Button::Middle, x, y, false);
+            }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
