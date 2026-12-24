@@ -1,0 +1,30 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod motion;
+mod mpv_ffi;
+mod paths;
+mod settings;
+
+#[cfg(windows)]
+mod app;
+
+use paths::PortablePaths;
+use settings::Settings;
+use std::path::PathBuf;
+
+fn main() {
+    let paths = PortablePaths::from_exe().expect("resolve executable path");
+    let _ = paths.ensure_dirs();
+    let settings = Settings::load(&paths.settings_file()).sanitized();
+    let file: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+
+    #[cfg(windows)]
+    {
+        std::process::exit(app::run(paths, settings, file));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, settings, file);
+        eprintln!("GlassView Player is a Windows application.");
+    }
+}
