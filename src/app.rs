@@ -345,7 +345,13 @@ struct App {
     favorites: FavoritesStore,
     favorites_mode: bool,
     /// Folder playlist saved while favorites view replaces it.
-    folder_playlist: Vec<PlaylistItem>,
+    /// Position left behind when the playing item is un-favorited
+    /// inside the favorites view, so prev/next stay in place.
+    gap_index: Option<usize>,
+    /// Keeps the "open failed" title from being overwritten.
+    load_failed: bool,
+    /// Settings as last saved by this instance (multi-instance merge).
+    saved_settings: std::cell::RefCell<Settings>,
     autoscroll: Option<Autoscroll>,
     /// Star transition start; progress derived in snapshot.
     favorite_anim: Option<Instant>,
@@ -692,6 +698,7 @@ impl App {
 
         Ok(Self {
             paths: paths.clone(),
+            saved_settings: std::cell::RefCell::new(settings.clone()),
             settings,
             hwnd,
             device,
@@ -773,7 +780,8 @@ impl App {
             pending_top_click: None,
             favorites: FavoritesStore::load(&paths.favorites_file()),
             favorites_mode: false,
-            folder_playlist: Vec::new(),
+            gap_index: None,
+            load_failed: false,
             autoscroll: None,
             favorite_anim: None,
             fav_grab: None,
@@ -1322,6 +1330,8 @@ impl App {
         self.command(&format!("loadfile \"{escaped}\" replace"));
         self.set_property_flag("pause", false);
         self.eof_seen = false;
+        self.load_failed = false;
+        self.gap_index = None;
         self.favorite_anim = None;
         if self.favorites_mode {
             self.playlist = self.favorites_items();
@@ -1367,6 +1377,9 @@ impl App {
     }
 
     fn update_title(&self) {
+        if self.load_failed {
+            return;
+        }
         let Some(file) = &self.current_file else {
             return;
         };
@@ -1388,7 +1401,17 @@ impl App {
         ));
     }
 
-    fn toggle_pause(&self) {
+    fn toggle_pause(&mut self) {
+        // keep-open holds the last frame; unpausing there would
+        // re-pause at once, so restart from the beginning instead.
+        // eof_seen stays set until check_eof observes eof=false.
+        if self.current_file.is_some() && self.get_property_flag("eof-reached") {
+            self.command("seek 0 absolute");
+            self.set_property_flag("pause", false);
+            self.update_title();
+            self.redraw_ui();
+            return;
+        }
         let paused = self.get_property_flag("pause");
         self.set_property_flag("pause", !paused);
         self.update_title();
@@ -1510,6 +1533,7 @@ impl App {
                             Some(mpv) => error_text(&mpv.loaded.api, end_error),
                             None => format!("error {end_error}"),
                         };
+                        self.load_failed = true;
                         self.set_title(&format!("打开失败：{msg} - GlassView Player"));
                         let log = self.paths.logs.join("app.log");
                         glass::append_log(&log, &format!("load failed: {msg}"));
@@ -1519,7 +1543,7 @@ impl App {
                         // loops inside mpv). After the last item,
                         // keep-open holds the last frame and we stop.
                         let next = if self.settings.playback_mode == PlaybackMode::Sequential {
-                            ui::sequential_next(self.current_index, self.playlist.len())
+                            self.next_sequential()
                         } else {
                             None
                         };
@@ -2929,6 +2953,11 @@ impl App {
         // DComp fade/slide runs on the compositor; the timer
         // only drives autoscroll/star/settle bookkeeping.
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        // Paused video produces no frames: resample the backdrop now.
+        if self.current_file.is_some() {
+            self.last_backdrop_capture = None;
+            self.render_frame_forced();
+        }
         self.redraw_ui();
     }
 
@@ -3164,6 +3193,13 @@ impl App {
         Hit::Video
     }
 
+    fn next_sequential(&self) -> Option<usize> {
+        match (self.current_index, self.gap_index) {
+            (None, Some(gap)) => (gap < self.playlist.len()).then_some(gap),
+            (current, _) => ui::sequential_next(current, self.playlist.len()),
+        }
+    }
+
     fn play_index(&mut self, index: usize) {
         if let Some(item) = self.playlist.get(index).cloned() {
             self.load_file(item.path);
@@ -3174,7 +3210,13 @@ impl App {
         if self.playlist.is_empty() {
             return;
         }
-        let cur = self.current_index.unwrap_or(0) as i32;
+        let cur = match (self.current_index, self.gap_index) {
+            (Some(i), _) => i as i32,
+            // The removed item sat at `gap`: its successor is there now.
+            (None, Some(gap)) if delta > 0 => gap as i32 - 1,
+            (None, Some(gap)) => gap as i32,
+            (None, None) => 0,
+        };
         let next = (cur + delta).clamp(0, self.playlist.len() as i32 - 1) as usize;
         if Some(next) != self.current_index {
             self.play_index(next);
@@ -3495,8 +3537,10 @@ impl App {
                     if let Some(file) = &self.current_file {
                         self.current_index = self.playlist.iter().position(|i| &i.path == file);
                     }
+                    self.gap_index = None;
+                    self.refresh_sidebar_row_heights();
                     self.save_settings();
-                    self.thumb_window_key = None;
+                    self.sync_sidebar_scroll(true);
                     self.request_thumbs();
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
@@ -3895,7 +3939,22 @@ impl App {
 
     fn toggle_favorite_current(&mut self) {
         let Some(file) = self.current_file.clone() else { return };
-        let now = self.favorites.toggle(&file);
+        // What the star currently shows decides the intent; then
+        // re-read so other instances' changes are not overwritten.
+        let now = !self.favorites.contains(&file);
+        let store = self.paths.favorites_file();
+        match std::fs::read_to_string(&store) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                self.log(&format!("favorites unreadable, not saving: {e}"));
+                return;
+            }
+            _ => self.favorites = FavoritesStore::load(&store),
+        }
+        if now {
+            self.favorites.add(&file);
+        } else {
+            self.favorites.remove(&file);
+        }
         if let Err(e) = self.favorites.save(&self.paths.favorites_file()) {
             self.log(&format!("favorites save failed: {e}"));
         }
@@ -3904,8 +3963,10 @@ impl App {
         self.favorite_anim = Some(Instant::now());
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         if self.favorites_mode {
+            let old = self.current_index.or(self.gap_index);
             self.playlist = self.favorites_items();
             self.current_index = self.playlist.iter().position(|i| i.path == file);
+            self.gap_index = if self.current_index.is_none() { old } else { None };
             self.refresh_sidebar_row_heights();
             self.thumb_window_key = None;
             self.request_thumbs();
@@ -3916,17 +3977,16 @@ impl App {
     fn toggle_favorites_mode(&mut self) {
         if self.favorites_mode {
             self.favorites_mode = false;
-            self.playlist = if !self.folder_playlist.is_empty() {
-                std::mem::take(&mut self.folder_playlist)
-            } else if let Some(file) = &self.current_file {
+            // Rescan: the playing file may be from another folder now.
+            self.playlist = if let Some(file) = &self.current_file {
                 ui::scan_folder(file, self.settings.sidebar_sort)
             } else { Vec::new() };
         } else {
-            self.folder_playlist = self.playlist.clone();
             self.favorites_mode = true;
             self.playlist = self.favorites_items();
             if !self.settings.sidebar_visible { self.toggle_sidebar(); }
         }
+        self.gap_index = None;
         self.current_index = self.current_file.as_ref()
             .and_then(|f| self.playlist.iter().position(|i| &i.path == f));
         self.sidebar_scroll = 0.0;
@@ -4085,7 +4145,7 @@ impl App {
         if self.settings.playback_mode != PlaybackMode::Sequential {
             return;
         }
-        match ui::sequential_next(self.current_index, self.playlist.len()) {
+        match self.next_sequential() {
             Some(idx) => {
                 self.log(&format!("eof advance {:?} -> {idx}", self.current_index));
                 self.play_index(idx);
@@ -4100,7 +4160,10 @@ impl App {
     }
 
     fn save_settings(&self) {
-        let _ = self.settings.save(&self.paths.settings_file());
+        let mut base = self.saved_settings.borrow_mut();
+        if self.settings.save_merged(&base, &self.paths.settings_file()).is_ok() {
+            *base = self.settings.clone();
+        }
     }
 }
 
@@ -4266,6 +4329,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                return LRESULT(0);
+            }
+            WM_DROPFILES => {
+                // Ignored while modal, but the handle must be freed.
+                DragFinish(HDROP(wparam.0 as *mut c_void));
                 return LRESULT(0);
             }
             WM_ACTIVATEAPP if wparam.0 == 0 => {

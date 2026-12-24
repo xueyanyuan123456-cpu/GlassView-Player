@@ -237,6 +237,24 @@ impl Settings {
         }
     }
 
+    /// Write only the fields changed since `base` over what is on
+    /// disk, so one instance does not revert another's changes.
+    pub fn save_merged(&self, base: &Self, path: &Path) -> std::io::Result<()> {
+        let disk = if path.exists() { Self::load(path) } else { self.clone() };
+        let mut out = serde_json::to_value(&disk)?;
+        let mine = serde_json::to_value(self)?;
+        let base = serde_json::to_value(base)?;
+        if let (Some(out), Some(mine)) = (out.as_object_mut(), mine.as_object()) {
+            for (key, value) in mine {
+                if base.get(key) != Some(value) {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        let merged: Self = serde_json::from_value(out)?;
+        merged.sanitized().save(path)
+    }
+
     /// Clamp values coming from disk / UI into sane ranges.
     pub fn sanitized(mut self) -> Self {
         // Speed cap is 3x (user decision build #13: 4x could not be
@@ -286,6 +304,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_merged_keeps_other_instance_changes() {
+        let dir = std::env::temp_dir().join(format!("gv-merge-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        let base = Settings::default();
+        // Another instance changed the volume after we loaded.
+        Settings { volume: 40.0, ..base.clone() }.save(&file).unwrap();
+        Settings { hold_speed: 3.0, ..base.clone() }.save_merged(&base, &file).unwrap();
+        let got = Settings::load(&file);
+        assert_eq!((got.volume, got.hold_speed), (40.0, 3.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sanitized_clamps_out_of_range() {

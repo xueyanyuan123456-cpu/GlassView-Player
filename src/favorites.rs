@@ -22,7 +22,8 @@ impl FavoritesStore {
         let mut store = Self::default();
         if let Ok(text) = std::fs::read_to_string(file) {
             for line in text.lines() {
-                let line = line.trim();
+                // Notepad may prepend a UTF-8 BOM.
+                let line = line.trim_start_matches('\u{feff}').trim();
                 if !line.is_empty() {
                     store.add(Path::new(line));
                 }
@@ -61,6 +62,7 @@ impl FavoritesStore {
 
     /// Returns true if the path is favorited after the call
     /// (QuickView Toggle semantics).
+    #[cfg(test)]
     pub fn toggle(&mut self, path: &Path) -> bool {
         if self.contains(path) {
             self.remove(path);

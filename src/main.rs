@@ -21,6 +21,7 @@ use std::path::PathBuf;
 fn main() {
     let paths = PortablePaths::from_exe().expect("resolve executable path");
     let _ = paths.ensure_dirs();
+    paths.prune_logs();
     let settings = Settings::load(&paths.settings_file()).sanitized();
     let file: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
