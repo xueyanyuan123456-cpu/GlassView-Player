@@ -70,7 +70,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -79,6 +79,14 @@ use windows::Win32::UI::Shell::{
     FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Build identifier injected by CI (GV_BUILD_ID=<commit sha>);
+/// local builds show "dev". Shown in the F5 overlay first row and
+/// the window title so the user can tell builds apart at a glance.
+pub const BUILD_ID: &str = match option_env!("GV_BUILD_ID") {
+    Some(id) => id,
+    None => "dev",
+};
 
 const WM_MPV_FRAME: u32 = WM_APP + 1;
 const WM_MPV_EVENT: u32 = WM_APP + 2;
@@ -115,6 +123,13 @@ struct PressState {
     drag_window: bool,
 }
 
+struct MenuPopup {
+    hwnd: HWND,
+    _target: IDCompositionTarget,
+    _root: IDCompositionVisual,
+    panel: Panel,
+}
+
 struct App {
     paths: PortablePaths,
     settings: Settings,
@@ -133,8 +148,20 @@ struct App {
     panel_settings: Option<Panel>,
     panel_stats: Option<Panel>,
     panel_window: Option<Panel>,
-    panel_menu: Option<Panel>,
+    /// DXGI factory kept for creating the menu popup's swap chain.
+    factory: IDXGIFactory2,
+    /// Context menu: a SEPARATE top-level layered popup window
+    /// (own HWND + own DComp target + SetCapture), not a panel in
+    /// the main window's visual tree. Created lazily on first
+    /// open, reused after. `menu_rect` (client coords, for
+    /// positioning only) is Some exactly while the popup is
+    /// shown: close hides the HWND synchronously, so visual and
+    /// logical state cannot diverge (no ghost menu possible).
+    menu_popup: Option<MenuPopup>,
     menu_rect: Option<ui::Rect>,
+    /// Reentrancy guard: hiding the popup fires capture/focus
+    /// messages that would otherwise re-enter close_menu.
+    closing_menu: bool,
     /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
     scale: f32,
     layout: Layout,
@@ -250,9 +277,11 @@ fn display_refresh_hz(hwnd: HWND) -> Option<f64> {
     }
 }
 
-fn set_option(api: &MpvApi, handle: *mut mpv_handle, name: &str, value: &str) {
+fn set_option(api: &MpvApi, handle: *mut mpv_handle, name: &str, value: &str) -> i32 {
     if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) {
-        unsafe { (api.set_option_string)(handle, n.as_ptr(), v.as_ptr()) };
+        unsafe { (api.set_option_string)(handle, n.as_ptr(), v.as_ptr()) }
+    } else {
+        -1
     }
 }
 
@@ -366,12 +395,6 @@ impl App {
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
-        // Context menu created last = topmost above sidebar/settings.
-        let menu_home = ui::Rect::new(0.0, 0.0, ui::MENU_W * scale, ui::menu_height(scale));
-        let panel_menu = make_panel("menu", menu_home);
-        if let Some(panel) = &panel_menu {
-            panel.set_opacity(0.0);
-        }
         if let Some(panel) = &panel_settings {
             panel.set_opacity(0.0);
         }
@@ -401,8 +424,10 @@ impl App {
             panel_settings,
             panel_stats,
             panel_window,
-            panel_menu,
+            factory,
+            menu_popup: None,
             menu_rect: None,
+            closing_menu: false,
             scale,
             layout,
             playlist: Vec::new(),
@@ -506,17 +531,33 @@ impl App {
         set_option(&api, handle, "vo", "libmpv");
         set_option(&api, handle, "hwdec", "d3d11va");
         set_option(&api, handle, "d3d11va-zero-copy", "yes");
-        // Frame pacing (build #10, 4x stutter): audio is the clock;
-        // framedrop starts at vo and escalates to decoder+vo at
-        // high speed (see set_speed / ui::framedrop_mode). The
-        // render API cannot query the display, so without an
-        // explicit display-fps mpv assumes an infinite refresh
-        // and vo framedrop never drops for the display limit.
-        set_option(&api, handle, "video-sync", "audio");
-        set_option(&api, handle, "framedrop", ui::framedrop_mode(self.speed));
-        set_option(&api, handle, "interpolation", "no");
+        // Frame pacing (4x stutter, reworked): the previous
+        // video-sync=audio + display-fps report was a placebo —
+        // display-fps only feeds display-* sync modes, so mpv
+        // never aligned frames to the 240Hz vsync and DWM
+        // discarded the surplus unevenly. Now mpv itself paces
+        // to the display: display-resample drops/repeats video
+        // frames on vsync boundaries and micro-resamples audio
+        // to stay in sync (no pitch change at correct hz; the
+        // override is only set from the measured monitor rate).
+        // framedrop still escalates to decoder+vo above 1.5x so
+        // decode load cannot stall pacing (set_speed).
+        let log_path = self.paths.logs.join("app.log");
+        for (name, value) in [
+            ("video-sync", "display-resample".to_string()),
+            ("framedrop", ui::framedrop_mode(self.speed).to_string()),
+            ("interpolation", "no".to_string()),
+        ] {
+            let rc = set_option(&api, handle, name, &value);
+            if rc < 0 {
+                glass::append_log(&log_path, &format!(
+                    "mpv option {name}={value} rejected rc={rc} {}", error_text(&api, rc)));
+            }
+        }
         if let Some(hz) = display_refresh_hz(self.hwnd) {
-            set_option(&api, handle, "display-fps", &format!("{hz:.3}"));
+            let rc = set_option(&api, handle, "display-fps-override", &format!("{hz:.3}"));
+            glass::append_log(&log_path, &format!(
+                "display-fps-override={hz:.3} rc={rc}"));
         }
         set_option(&api, handle, "osc", "no");
         set_option(&api, handle, "input-default-bindings", "no");
@@ -595,12 +636,25 @@ impl App {
 
     // ---- mpv helpers -------------------------------------------------
 
-    fn command(&self, cmd: &str) {
+    /// Run an mpv command, logging rejection. Returns success.
+    /// Silent failure here hid the old framedrop/display-fps
+    /// no-ops for two builds; never swallow the return code.
+    fn command(&self, cmd: &str) -> bool {
         if let Some(mpv) = &self.mpv {
             if let Ok(c) = CString::new(cmd) {
-                unsafe { (mpv.loaded.api.command_string)(mpv.handle, c.as_ptr()) };
+                let rc = unsafe { (mpv.loaded.api.command_string)(mpv.handle, c.as_ptr()) };
+                if rc < 0 {
+                    glass::append_log(
+                        &self.paths.logs.join("app.log"),
+                        &format!("mpv command '{cmd}' rejected rc={rc} {}",
+                            error_text(&mpv.loaded.api, rc)),
+                    );
+                    return false;
+                }
+                return true;
             }
         }
+        false
     }
 
     fn set_property_double(&self, name: &str, value: f64) {
@@ -767,6 +821,7 @@ impl App {
         let pos = self.get_property_double("time-pos").unwrap_or(0.0);
         let dur = self.get_property_double("duration").unwrap_or(0.0);
         vec![
+            ("构建".into(), BUILD_ID.to_string()),
             ("文件".into(), self.current_file.as_ref()
                 .and_then(|f| f.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
@@ -794,6 +849,12 @@ impl App {
             ("采样率".into(), samplerate),
             ("声道".into(), channels),
             ("播放速度".into(), format!("{:.2}x", self.speed)),
+            ("视频同步".into(), self.get_property_string("video-sync").unwrap_or_else(dash)),
+            ("丢帧策略".into(), self.get_property_string("framedrop").unwrap_or_else(dash)),
+            ("刷新率覆盖".into(), match self.get_property_double("display-fps-override") {
+                Some(v) if v > 0.0 => format!("{v:.2} Hz"),
+                _ => dash(),
+            }),
             ("音视频同步".into(), avsync),
             ("缓存".into(), cache),
         ]
@@ -858,7 +919,7 @@ impl App {
             ""
         };
         self.set_title(&format!(
-            "{name} - {} / {}{paused} - GlassView Player",
+            "{name} - {} / {}{paused} - GlassView Player [{BUILD_ID}]",
             gesture::format_time(pos),
             gesture::format_time(dur)
         ));
@@ -904,6 +965,12 @@ impl App {
         // is the bottleneck, so drop there too instead of
         // stalling audio/pacing (ui::framedrop_mode).
         self.command(&format!("set framedrop {}", ui::framedrop_mode(speed)));
+        // Thumbnail extraction is soft-decode on a background
+        // thread; at high speed it competes for CPU with the
+        // decoder, so pause it until speed returns to normal.
+        if let Some(worker) = &self.thumb_worker {
+            worker.set_paused(speed > 1.5);
+        }
         self.redraw_control();
     }
 
@@ -911,7 +978,7 @@ impl App {
     /// (display change / fullscreen move to another monitor).
     fn refresh_display_fps(&self) {
         if let Some(hz) = display_refresh_hz(self.hwnd) {
-            self.command(&format!("set display-fps {hz:.3}"));
+            self.command(&format!("set display-fps-override {hz:.3}"));
         }
     }
 
@@ -1319,13 +1386,12 @@ impl App {
                 self.toggle_pause();
             }
             Gesture::ContextMenu => {
-                // Right-clicking the open menu itself closes it;
-                // right-clicking elsewhere moves it there.
-                if let Some(menu) = self.menu_rect {
-                    if menu.contains(x as f32, y as f32) {
-                        self.close_menu();
-                        return;
-                    }
+                // Menu already open: the popup owns input; a
+                // right release reaching the main window means
+                // capture was lost — dismiss, never reopen/move.
+                if self.menu_rect.is_some() {
+                    self.close_menu();
+                    return;
                 }
                 self.open_menu(x, y)
             }
@@ -1333,78 +1399,201 @@ impl App {
         }
     }
 
-    fn open_menu(&mut self, x: i32, y: i32) {
-        // Menu and settings are mutually exclusive (build #9:
-        // both open and overlapping, clicks appeared to go to
-        // the panel underneath). Opening the menu closes settings
-        // first, so the menu is the only modal surface.
-        if self.settings_open {
-            self.settings_open = false;
-            if let Some(panel) = &self.panel_settings {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::POPOVER_MS);
+    /// Create the menu popup window on first use. It is a
+    /// top-level layered WS_POPUP with its own DComp target;
+    /// the white-glass menu is drawn into it exactly like the
+    /// old in-window panel, but input and visibility belong to
+    /// this HWND alone.
+    fn ensure_menu_popup(&mut self) -> bool {
+        if self.menu_popup.is_some() {
+            return true;
+        }
+        let class_name = wide("GlassViewMenuPopup");
+        let title = wide("");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0, 0, 2, 2,
+                Some(self.hwnd),
+                None,
+                Some(HINSTANCE(GetModuleHandleW(None).map(|m| m.0).unwrap_or_default())),
+                None,
+            )
+        };
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                glass::append_log(&self.paths.logs.join("app.log"),
+                    &format!("menu popup create failed: {e}"));
+                return false;
+            }
+        };
+        // The popup proc reaches the App through its userdata,
+        // mirroring the main window.
+        let app_ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr); }
+        let target = match unsafe { self.dcomp_device.CreateTargetForHwnd(hwnd, true) } {
+            Ok(v) => v,
+            Err(e) => {
+                glass::append_log(&self.paths.logs.join("app.log"),
+                    &format!("menu popup DComp target failed: {e}"));
+                return false;
+            }
+        };
+        let root = match unsafe { self.dcomp_device.CreateVisual() } {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        unsafe {
+            if target.SetRoot(&root).is_err() {
+                return false;
             }
         }
-        // Start from a clean input state: a stale press / pressed
-        // control / drag mode (e.g. capture stolen mid-drag) must
-        // never swallow the menu's own clicks.
+        let home = ui::Rect::new(0.0, 0.0, ui::MENU_W * self.scale, ui::menu_height(self.scale));
+        let panel = match glass::create_panel(
+            &self.dcomp_device, &self.factory, &self.device, &root, home,
+        ) {
+            Ok(panel) => panel,
+            Err(e) => {
+                glass::append_log(&self.paths.logs.join("app.log"),
+                    &format!("menu popup panel failed: {e}"));
+                return false;
+            }
+        };
+        panel.set_opacity(1.0);
+        panel.set_visible(true);
+        unsafe { let _ = self.dcomp_device.Commit(); }
+        glass::append_log(&self.paths.logs.join("app.log"), "menu popup created");
+        self.menu_popup = Some(MenuPopup { hwnd, _target: target, _root: root, panel });
+        true
+    }
+
+    fn open_menu(&mut self, x: i32, y: i32) {
+        // Mutual exclusion with settings, clean input state,
+        // hold-speed restore: same hygiene as before, but the
+        // menu itself is now the popup HWND.
+        if self.settings_open {
+            self.settings_open = false;
+            self.apply_panel_offsets();
+        }
         self.press = None;
         self.pressed_hit = Hit::None;
         self.drag_mode = DragMode::None;
         self.last_left_click = None;
         self.pending_top_click = None;
-        // A hold-speed engaged before the menu opened must not
-        // stick: keys are modal-dead while the menu is up.
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
         if let Some(state) = self.right_key.take() {
             if state.engaged {
                 self.set_speed(state.prev_speed);
             }
         }
-        unsafe {
-            let _ = ReleaseCapture();
-            let _ = SetFocus(Some(self.hwnd));
+        unsafe { let _ = ReleaseCapture(); }
+        if !self.ensure_menu_popup() {
+            return;
         }
         self.show_ui();
         let rect = ui::menu_rect(
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
         self.menu_rect = Some(rect);
-        if let Some(panel) = &mut self.panel_menu {
-            panel.set_visible(true);
-            let _ = panel.resize(rect);
-            panel.set_offset(rect.x, rect.y);
-            // Pin transparent before the fade-in so a stale frame
-            // from a previous menu can never flash at the new spot.
-            panel.set_opacity(0.0);
-            // Popover entrance from the click point feel: fade only,
-            // 200ms ease-out (animate: occasional surface).
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::POPOVER_MS);
-        }
         self.hover = Hit::None;
-        // Settle safety net (same as show/hide/sidebar): after the
-        // fade, apply_panel_offsets pins offset/opacity to the
-        // exact final values, so a failed DComp animation can
-        // never leave a ghost menu that looks open but is not.
-        self.arm_settle(motion::POPOVER_MS as u64 + 60);
+        // Position in screen coords, show, capture ALL mouse
+        // input to the popup, take keyboard focus. From here
+        // every click anywhere lands in menu_wnd_proc: item =
+        // execute, padding = swallow, outside = dismiss only.
+        let mut origin = windows::Win32::Foundation::POINT {
+            x: rect.x.round() as i32,
+            y: rect.y.round() as i32,
+        };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        if let Some(popup) = &mut self.menu_popup {
+            let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+            let _ = popup.panel.resize(local);
+            popup.panel.set_offset(0.0, 0.0);
+            popup.panel.set_opacity(1.0);
+            popup.panel.set_visible(true);
+            unsafe {
+                let _ = SetWindowPos(
+                    popup.hwnd, Some(HWND_TOPMOST),
+                    origin.x, origin.y,
+                    rect.w.round() as i32, rect.h.round() as i32,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+                let _ = self.dcomp_device.Commit();
+            }
+        }
+        self.redraw_menu();
+        if let Some(popup) = &self.menu_popup {
+            unsafe {
+                SetCapture(popup.hwnd);
+                let _ = SetFocus(Some(popup.hwnd));
+            }
+        }
+        glass::append_log(&self.paths.logs.join("app.log"),
+            &format!("menu open at client=({x},{y}) rect=({:.0},{:.0},{:.0}x{:.0})",
+                rect.x, rect.y, rect.w, rect.h));
+    }
+
+    /// Synchronous close: hide the popup HWND and release
+    /// capture in the same call that clears the logical state.
+    /// No fade-out, no settle timer — pixels cannot outlive
+    /// logic, which was the ghost-menu failure mode.
+    fn close_menu(&mut self) {
+        if self.menu_rect.take().is_none() || self.closing_menu {
+            return;
+        }
+        self.closing_menu = true;
+        if matches!(self.hover, Hit::MenuItem(_)) {
+            self.hover = Hit::None;
+        }
+        if let Some(popup) = &self.menu_popup {
+            unsafe {
+                if GetCapture() == popup.hwnd {
+                    let _ = ReleaseCapture();
+                }
+                let _ = ShowWindow(popup.hwnd, SW_HIDE);
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+        self.closing_menu = false;
         self.redraw_ui();
     }
 
-    fn close_menu(&mut self) {
-        if self.menu_rect.take().is_some() {
-            if matches!(self.hover, Hit::MenuItem(_)) {
-                self.hover = Hit::None;
-            }
-            if let Some(panel) = &self.panel_menu {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::POPOVER_MS);
-            }
-            // Pin opacity to 0 after the fade even if the
-            // animation itself failed (ghost-menu guard).
-            self.arm_settle(motion::POPOVER_MS as u64 + 60);
-            self.redraw_ui();
+    fn redraw_menu(&self) {
+        if let (Some(glass), Some(popup), Some(rect)) =
+            (&self.glass, &self.menu_popup, self.menu_rect)
+        {
+            let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+            glass.draw_menu(&popup.panel, local, &self.snapshot());
         }
     }
 
+    /// Menu item activation. Toggle items (speed / amf_frc /
+    /// playback mode) keep the menu open and redraw it so the
+    /// new value is visible in place — previously the menu
+    /// closed instantly and the click looked like it did
+    /// nothing. All other items close first, then execute.
+    /// Every activation logs item + action + result.
     fn menu_activate(&mut self, index: usize) {
-        self.close_menu();
+        let (action, keep_open): (&str, bool) = match index {
+            0 => ("toggle_pause", false),
+            1 => ("open_file", false),
+            2 => ("prev", false),
+            3 => ("next", false),
+            4 => ("toggle_sidebar", false),
+            5 => ("cycle_speed", true),
+            6 => ("toggle_amf_frc", true),
+            7 => ("toggle_playback_mode", true),
+            8 => ("settings", false),
+            9 => ("toggle_fullscreen", false),
+            10 => ("exit", false),
+            _ => ("unknown", false),
+        };
+        if !keep_open {
+            self.close_menu();
+        }
         match index {
             0 => self.toggle_pause(),
             1 => self.open_file_dialog(),
@@ -1420,6 +1609,16 @@ impl App {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             _ => {}
+        }
+        glass::append_log(&self.paths.logs.join("app.log"), &format!(
+            "menu action item={index} action={action} keep_open={keep_open}              speed={:.2} amf_frc={} mode={} paused={}",
+            self.speed,
+            self.settings.amf_frc_enabled,
+            self.settings.playback_mode.label(),
+            self.get_property_flag("pause"),
+        ));
+        if keep_open {
+            self.redraw_menu();
         }
     }
 
@@ -1464,36 +1663,16 @@ impl App {
         // menu is open it is the absolute input owner — item
         // clicks activate, padding swallows, any outside click
         // (video, sidebar, settings underneath) only dismisses.
-        let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
-        let route = ui::route_click(self.menu_rect, settings_rect, x as f32, y as f32, self.scale);
-        match route {
-            ui::ClickRoute::MenuItem(i) => {
-                // Infrequent; one line per menu click makes a
-                // future "menu is fake" report diagnosable from
-                // app.log (route + settings state at click time).
-                glass::append_log(
-                    &self.paths.logs.join("app.log"),
-                    &format!("menu click item={i} settings_open={}", self.settings_open),
-                );
-                self.swallow_left_up = true;
-                self.press = None;
-                self.pressed_hit = Hit::None;
-                self.drag_mode = DragMode::None;
-                self.menu_activate(i);
-                return;
-            }
-            ui::ClickRoute::MenuPadding | ui::ClickRoute::MenuDismiss => {
-                self.swallow_left_up = true;
-                self.press = None;
-                self.pressed_hit = Hit::None;
-                self.drag_mode = DragMode::None;
-                if route == ui::ClickRoute::MenuDismiss {
-                    self.close_menu();
-                }
-                return;
-            }
-            ui::ClickRoute::Settings(_) | ui::ClickRoute::Normal => {}
+        // Menu open but the click reached the main window:
+        // capture was lost. Dismiss only, swallow the up.
+        if self.menu_rect.is_some() {
+            self.swallow_left_up = true;
+            self.press = None;
+            self.close_menu();
+            return;
         }
+        let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
+        let _ = ui::route_click(None, settings_rect, x as f32, y as f32, self.scale);
         let hit = self.hit_test(x as f32, y as f32);
         let on_top_panel = hit == Hit::Panel
             && (self.layout.capsule.contains(x as f32, y as f32)
@@ -1720,8 +1899,9 @@ impl App {
                 glass.draw_stats(panel, self.layout.stats, &self.stats_lines, self.scale);
             }
         }
-        if let (Some(panel), Some(rect)) = (&self.panel_menu, self.menu_rect) {
-            glass.draw_menu(panel, rect, &snap);
+        if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
+            let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+            glass.draw_menu(&popup.panel, local, &snap);
         }
     }
 
@@ -1765,16 +1945,6 @@ impl App {
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
-        }
-        if let Some(panel) = &self.panel_menu {
-            if let Some(rect) = self.menu_rect {
-                panel.set_offset(rect.x, rect.y);
-                panel.set_opacity(1.0);
-                panel.set_visible(true);
-            } else {
-                panel.set_opacity(0.0);
-                panel.set_visible(false);
-            }
         }
         unsafe { let _ = self.dcomp_device.Commit(); }
     }
@@ -1896,7 +2066,7 @@ impl App {
         // settings panel), then settings. The F5 stats overlay
         // is deliberately never hit-tested (click-through).
         let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
-        match ui::route_click(self.menu_rect, settings_rect, x, y, self.scale) {
+        match ui::route_click(None, settings_rect, x, y, self.scale) {
             ui::ClickRoute::MenuItem(i) => return Hit::MenuItem(i),
             ui::ClickRoute::MenuPadding => return Hit::Panel,
             ui::ClickRoute::Settings(row) => {
@@ -1998,7 +2168,7 @@ impl App {
         match self.settings.playback_mode {
             PlaybackMode::LoopOne => self.command("set loop-file inf"),
             PlaybackMode::Sequential => self.command("set loop-file no"),
-        }
+        };
     }
 
     fn toggle_playback_mode(&mut self) {
@@ -2169,11 +2339,7 @@ impl App {
         // Modal menu: hover follows menu items only. No UI wake,
         // no control highlight, no drag of any kind.
         if self.menu_rect.is_some() {
-            let hit = self.hit_test(x as f32, y as f32);
-            if hit != self.hover {
-                self.hover = hit;
-                self.redraw_ui();
-            }
+            // Popup owns hover via capture; main window stays inert.
             return;
         }
         self.show_ui();
@@ -2425,6 +2591,46 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let app = &mut *app_ptr;
+    // Menu modal gate, above every handler: while the popup is
+    // open it owns input via SetCapture, so anything reaching
+    // the main window is either non-input (paint/timer/frame)
+    // or a capture-loss leak. Input leaks dismiss-or-swallow,
+    // never act. Context-menu / NC right-button messages are
+    // swallowed always so the system menu can never appear.
+    if matches!(msg, WM_CONTEXTMENU | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP
+        | WM_NCMBUTTONDOWN | WM_NCMBUTTONUP) {
+        return LRESULT(0);
+    }
+    if app.menu_rect.is_some() {
+        match msg {
+            WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
+            | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
+            | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO => {}
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
+            | WM_NCLBUTTONDBLCLK => {
+                // Click outside the popup (capture lost): exit
+                // menu only — no pause, no resize, no drag.
+                app.swallow_left_up = true;
+                app.close_menu();
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP | WM_NCLBUTTONUP => {
+                app.swallow_left_up = false;
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+                app.close_menu();
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                // Expected: open_menu moved capture+focus to the
+                // popup. The popup proc closes the menu if IT
+                // loses capture/focus to a third party.
+                return LRESULT(0);
+            }
+            _ => return LRESULT(0),
+        }
+    }
     match msg {
         WM_DESTROY => {
             app.save_settings();
@@ -2624,6 +2830,98 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+/// Window proc for the context-menu popup. With SetCapture
+/// held, EVERY mouse message in the system routes here while
+/// the menu is open: inside an item = execute, on padding =
+/// swallow, anywhere else = dismiss only. Keyboard focus is
+/// on the popup, so Esc arrives here; all other keys die.
+/// Capture/focus loss closes the menu synchronously.
+unsafe extern "system" fn menu_wnd_proc(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+) -> LRESULT {
+    let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if app_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *app_ptr;
+    if app.menu_rect.is_none() {
+        // Stale message after close: never act on a hidden menu.
+        return LRESULT(0);
+    }
+    match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_pos(lparam);
+            let local = ui::Rect::new(
+                0.0, 0.0,
+                app.menu_rect.map(|r| r.w).unwrap_or(0.0),
+                app.menu_rect.map(|r| r.h).unwrap_or(0.0),
+            );
+            let hit = match ui::menu_item_at(local, x as f32, y as f32, app.scale) {
+                Some(i) => Hit::MenuItem(i),
+                None => Hit::None,
+            };
+            if hit != app.hover {
+                app.hover = hit;
+                app.redraw_menu();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = mouse_pos(lparam);
+            let local = ui::Rect::new(
+                0.0, 0.0,
+                app.menu_rect.map(|r| r.w).unwrap_or(0.0),
+                app.menu_rect.map(|r| r.h).unwrap_or(0.0),
+            );
+            if local.contains(x as f32, y as f32) {
+                if let Some(i) = ui::menu_item_at(local, x as f32, y as f32, app.scale) {
+                    glass::append_log(
+                        &app.paths.logs.join("app.log"),
+                        &format!("menu click item={i} via=popup"),
+                    );
+                    app.menu_activate(i);
+                }
+                // Padding: swallow, stay open.
+            } else {
+                // Outside: dismiss only. The matching up is
+                // swallowed by the main window's gate flag.
+                app.swallow_left_up = true;
+                app.close_menu();
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                app.close_menu();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture stolen (Alt-Tab/UAC/system UI): close
+            // rather than linger non-modal. Our own close path
+            // clears menu_rect first, so this only fires on
+            // external loss.
+            if GetCapture() != hwnd {
+                app.close_menu();
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            app.close_menu();
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                app.close_menu();
+            }
+            LRESULT(0)
+        }
+        // Everything else (right/middle/wheel/keys/context
+        // menu/NC messages) is dead while the menu is open.
+        _ => LRESULT(0),
+    }
+}
+
 pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i32 {
     unsafe {
         // Per-monitor V2 before any window exists: physical pixels
@@ -2635,7 +2933,7 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             Err(_) => return 1,
         };
         let class_name = wide("GlassViewPlayerWindow");
-        let title = wide("GlassView Player - 拖入视频开始播放");
+        let title = wide(&format!("GlassView Player [{BUILD_ID}] - 拖入视频开始播放"));
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
@@ -2647,6 +2945,17 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         if RegisterClassW(&wc) == 0 {
             return 1;
         }
+        // Context-menu popup class (own HWND, see menu_wnd_proc).
+        let menu_class = wide("GlassViewMenuPopup");
+        let menu_wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(menu_wnd_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(menu_class.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&menu_wc);
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             PCWSTR(class_name.as_ptr()),

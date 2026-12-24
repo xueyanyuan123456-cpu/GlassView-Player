@@ -124,7 +124,7 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
     // ~16 rows but never reaching the control bar.
     let stats_w = (352.0 * s).min(avail_w.max(1.0));
     let stats_top = SIDEBAR_TOP * s;
-    let stats_h = (452.0 * s)
+    let stats_h = (548.0 * s)
         .min((control_bar.y - PANEL_GAP * s - stats_top).max(120.0 * s));
     let stats = Rect::new(margin, stats_top, stats_w, stats_h);
     Layout { control_bar, sidebar, capsule, settings, window_bar, stats }

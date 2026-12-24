@@ -985,7 +985,7 @@ impl GlassRenderer {
             ink(0.10),
             1.0 * s,
         );
-        let row_h = 23.0 * s; // 17 rows fit the 452px panel
+        let row_h = 23.0 * s; // 21 rows fit the 548px panel
         let label_w = 108.0 * s;
         for (i, (label, value)) in lines.iter().enumerate() {
             let y = 50.0 * s + i as f32 * row_h;

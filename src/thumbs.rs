@@ -125,6 +125,20 @@ impl ThumbWorker {
     /// video track, decode error, or timeout) — show a placeholder.
     /// Drained pixel buffers are owned by the caller; the worker retains
     /// nothing.
+    /// Pause/resume extraction. The app pauses the worker while
+    /// playback speed is high (>1.5x) so soft-decode thumbnail
+    /// work never competes with the decoder for CPU.
+    pub fn set_paused(&self, paused: bool) {
+        #[cfg(windows)]
+        {
+            self.shared.set_paused(paused);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = paused;
+        }
+    }
+
     pub fn drain(&self) -> Vec<(PathBuf, Option<ThumbImage>)> {
         #[cfg(windows)]
         {
@@ -214,6 +228,7 @@ mod win {
         seen: HashSet<PathBuf>,
         results: Vec<(PathBuf, Option<ThumbImage>)>,
         shutdown: bool,
+        paused: bool,
     }
 
     pub struct Shared {
@@ -254,6 +269,11 @@ mod win {
             self.cond.notify_all();
         }
 
+        pub fn set_paused(&self, paused: bool) {
+            self.lock().paused = paused;
+            self.cond.notify_all();
+        }
+
         fn push_result(&self, path: PathBuf, image: Option<ThumbImage>) {
             let mut st = self.lock();
             if st.results.len() >= MAX_RESULTS {
@@ -279,6 +299,14 @@ mod win {
     }
 
     fn worker_loop(shared: Arc<Shared>, dll_path: PathBuf, hwnd_raw: isize, msg: u32) {
+        // Below-normal priority: thumbnail decode must never
+        // starve playback/input on the UI thread.
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
         // mpv/D3D11 do not strictly need COM on this thread (no audio, no
         // hwdec), but initializing MTA is cheap insurance for any COM use
         // inside libmpv. Balanced by CoUninitialize at thread exit.
@@ -298,8 +326,10 @@ mod win {
                         }
                         return;
                     }
-                    if let Some(path) = st.pending.pop_front() {
-                        break path;
+                    if !st.paused {
+                        if let Some(path) = st.pending.pop_front() {
+                            break path;
+                        }
                     }
                     st = shared
                         .cond
