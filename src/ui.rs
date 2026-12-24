@@ -43,6 +43,9 @@ pub struct Layout {
     pub sidebar: Rect,
     pub capsule: Rect,
     pub settings: Rect,
+    /// Floating favorite (star) button, top-left under the
+    /// capsule (QuickView floating favorite button equivalent).
+    pub favorite_btn: Rect,
     /// Window controls (min / max / close), top-right, same height
     /// and top margin as the capsule.
     pub window_bar: Rect,
@@ -60,7 +63,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 504.0; // header 48 + 8 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 556.0; // header 48 + 9 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -127,7 +130,8 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
     let stats_h = (548.0 * s)
         .min((control_bar.y - PANEL_GAP * s - stats_top).max(120.0 * s));
     let stats = Rect::new(margin, stats_top, stats_w, stats_h);
-    Layout { control_bar, sidebar, capsule, settings, window_bar, stats }
+    let favorite_btn = Rect::new(margin, SIDEBAR_TOP * s, 46.0 * s, 46.0 * s);
+    Layout { control_bar, sidebar, capsule, settings, favorite_btn, window_bar, stats }
 }
 
 /// Sub-rects inside the control bar (absolute client coordinates).
@@ -189,6 +193,14 @@ pub fn window_control_layout(bar: Rect, scale: f32) -> WindowLayout {
 
 /// Sidebar header buttons (sort, close) in client coordinates,
 /// matching where glass.rs draws them.
+/// Sidebar header favorites-mode toggle (star), left of the
+/// sort button — QuickView's gallery "Favorites" toggle
+/// equivalent, in the sidebar header.
+pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    Rect::new(sidebar.right() - 134.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s)
+}
+
 pub fn sidebar_header_buttons(sidebar: Rect, scale: f32) -> (Rect, Rect) {
     let s = sane_scale(scale);
     let sort = Rect::new(sidebar.right() - 92.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s);
@@ -220,6 +232,8 @@ pub enum Hit {
     SidebarItem(usize),
     SidebarSort,
     SidebarClose,
+    SidebarFavorites,
+    FavoriteButton,
     SidebarScrollbar,
     SettingsRow(usize),
     SettingsClose,
@@ -238,7 +252,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 8; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode
+pub const SETTINGS_ROWS: usize = 9; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
@@ -301,10 +315,15 @@ fn sane_aspect(aspect: Option<f32>) -> f32 {
 pub fn sidebar_thumb_slot_w(sidebar_w: f32, thumb_size: ThumbSize, scale: f32) -> f32 {
     let s = sane_scale(scale);
     let content_w = (sidebar_w - 44.0 * s).max(0.0);
-    if thumb_size.stacked() {
-        content_w
-    } else {
-        (thumb_size.thumb_w() * s).min(content_w)
+    match thumb_size {
+        // Stacked tiers must differ by WIDTH, not only by the
+        // height cap: at content width both, 16:9 rows were
+        // identical (build #21 report). ExtraLarge is 72% of
+        // content width, Huge the full width — visibly apart
+        // at any sidebar width, aspect still exact.
+        ThumbSize::ExtraLarge => content_w * 0.72,
+        ThumbSize::Huge => content_w,
+        _ => (thumb_size.thumb_w() * s).min(content_w),
     }
 }
 
@@ -327,7 +346,7 @@ pub fn sidebar_thumb_size(
         ThumbSize::Small => 72.0,
         ThumbSize::Medium => 96.0,
         ThumbSize::Large => 150.0,
-        ThumbSize::ExtraLarge => 300.0,
+        ThumbSize::ExtraLarge => 260.0,
         ThumbSize::Huge => 420.0,
     } * s;
     let h = slot_w / aspect;
@@ -381,6 +400,23 @@ pub fn sidebar_row_height(
             .max(text_h + 16.0 * s)
             .max(44.0 * s)
     }
+}
+
+/// Middle-click autoscroll velocity (physical px/sec) for a
+/// pointer `dy` physical px from the anchor. Dead zone around
+/// the anchor, then distance-proportional with a quadratic
+/// term so far offsets fly through a 1000+ item folder, capped
+/// so it stays controllable. Sign follows dy (down = scroll
+/// down). Pure for tests.
+pub fn autoscroll_velocity(dy: f32, scale: f32) -> f32 {
+    let s = sane_scale(scale);
+    let logical = dy / s;
+    let excess = (logical.abs() - 14.0).max(0.0);
+    if excess == 0.0 {
+        return 0.0;
+    }
+    let speed = (excess * 8.0 + excess * excess * 0.08).min(2400.0);
+    speed * s * logical.signum()
 }
 
 /// Total list content height for variable row heights.
@@ -1261,6 +1297,33 @@ mod tests {
             route_click(None, Some(settings), settings.x - 5.0, settings.y + 100.0, 1.0),
             ClickRoute::SettingsDismiss
         );
+    }
+
+    #[test]
+    fn stacked_thumb_tiers_differ_by_width() {
+        // Build #21: ExtraLarge and Huge both spanned content
+        // width, so 16:9 rows were identical. Now XL is 72%.
+        let xl = sidebar_thumb_slot_w(420.0, ThumbSize::ExtraLarge, 1.0);
+        let huge = sidebar_thumb_slot_w(420.0, ThumbSize::Huge, 1.0);
+        assert!(huge - xl > 80.0, "xl={xl} huge={huge}");
+        let (xl_w, xl_h) = sidebar_thumb_size(420.0, ThumbSize::ExtraLarge, Some(16.0/9.0), 1.0);
+        let (huge_w, huge_h) = sidebar_thumb_size(420.0, ThumbSize::Huge, Some(16.0/9.0), 1.0);
+        assert!(huge_w > xl_w && huge_h > xl_h);
+        assert!((xl_w / xl_h - 16.0 / 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn autoscroll_velocity_deadzone_and_cap() {
+        assert_eq!(autoscroll_velocity(0.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(14.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(-14.0, 1.0), 0.0);
+        let slow = autoscroll_velocity(40.0, 1.0);
+        let fast = autoscroll_velocity(160.0, 1.0);
+        assert!(slow > 0.0 && fast > slow * 3.0, "slow={slow} fast={fast}");
+        assert_eq!(autoscroll_velocity(-160.0, 1.0), -fast);
+        assert!(autoscroll_velocity(5000.0, 1.0) <= 2400.0);
+        // DPI: same logical offset, physical velocity scales.
+        assert!((autoscroll_velocity(80.0, 2.0) - 2.0 * slow).abs() < 0.01);
     }
 
     #[test]

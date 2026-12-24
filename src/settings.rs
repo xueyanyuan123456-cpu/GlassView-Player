@@ -126,6 +126,9 @@ pub struct Settings {
     pub show_file_size: bool,
     /// Sequential (folder order) vs single-video loop.
     pub playback_mode: PlaybackMode,
+    /// Sidebar mouse-wheel scroll distance multiplier (1 = base
+    /// 72 logical px per notch). Settings cycles 1/1.5/2/3/5.
+    pub wheel_scroll_multiplier: f64,
     /// Playback volume 0..=130 (mpv scale).
     pub volume: f64,
     pub muted: bool,
@@ -145,10 +148,22 @@ impl Default for Settings {
             show_filename: true,
             show_file_size: true,
             playback_mode: PlaybackMode::default(),
+            wheel_scroll_multiplier: 1.0,
             volume: 100.0,
             muted: false,
         }
     }
+}
+
+/// Wheel-distance steps cycled by the settings row.
+pub const WHEEL_SCROLL_STEPS: [f64; 5] = [1.0, 1.5, 2.0, 3.0, 5.0];
+
+pub fn next_wheel_scroll(current: f64) -> f64 {
+    let i = WHEEL_SCROLL_STEPS
+        .iter()
+        .position(|v| (*v - current).abs() < 0.01)
+        .unwrap_or(0);
+    WHEEL_SCROLL_STEPS[(i + 1) % WHEEL_SCROLL_STEPS.len()]
 }
 
 impl Settings {
@@ -188,6 +203,11 @@ impl Settings {
         self.click_seek_seconds = self.click_seek_seconds.clamp(0.5, 120.0);
         self.sidebar_width_px = self.sidebar_width_px.clamp(200, 640);
         self.volume = self.volume.clamp(0.0, 130.0);
+        self.wheel_scroll_multiplier = if self.wheel_scroll_multiplier.is_finite() {
+            self.wheel_scroll_multiplier.clamp(0.5, 5.0)
+        } else {
+            1.0
+        };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -223,6 +243,17 @@ mod tests {
         assert_eq!(s.hold_speed, 2.0);
         assert!(!s.amf_frc_enabled);
         assert_eq!(s.playback_mode, PlaybackMode::Sequential);
+    }
+
+    #[test]
+    fn wheel_scroll_steps_cycle_and_clamp() {
+        assert_eq!(next_wheel_scroll(1.0), 1.5);
+        assert_eq!(next_wheel_scroll(5.0), 1.0);
+        assert_eq!(next_wheel_scroll(99.0), 1.5);
+        let s = Settings { wheel_scroll_multiplier: 99.0, ..Settings::default() }.sanitized();
+        assert_eq!(s.wheel_scroll_multiplier, 5.0);
+        let s = Settings { wheel_scroll_multiplier: f64::NAN, ..Settings::default() }.sanitized();
+        assert_eq!(s.wheel_scroll_multiplier, 1.0);
     }
 
     #[test]

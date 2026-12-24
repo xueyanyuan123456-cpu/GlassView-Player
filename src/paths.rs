@@ -51,6 +51,11 @@ impl PortablePaths {
         self.root.join("libmpv-2.dll")
     }
 
+    /// Favorites list: data/favorites.txt, one path per line.
+    pub fn favorites_file(&self) -> PathBuf {
+        self.root.join("data").join("favorites.txt")
+    }
+
     pub fn settings_file(&self) -> PathBuf {
         self.config.join("settings.json")
     }

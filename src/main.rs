@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod favorites;
 mod gesture;
 mod ui;
 mod motion;

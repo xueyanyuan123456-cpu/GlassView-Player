@@ -96,6 +96,18 @@ pub struct UiSnapshot<'a> {
     /// drawing, hit testing, scrolling and the scrollbar.
     pub sidebar_row_heights: &'a [f32],
     pub click_seek_seconds: f64,
+    pub wheel_scroll_multiplier: f64,
+    /// Sidebar middle-click autoscroll anchor, sidebar-local
+    /// physical px; None when autoscroll is off. Drawn as a
+    /// mask + anchor marker over the list.
+    pub autoscroll_anchor: Option<(f32, f32)>,
+    /// Current file is favorited; `favorite_anim_t` 0..=1 is
+    /// the white->yellow star transition progress (1 = settled
+    /// yellow when favorited, 0 = settled white/ink).
+    pub current_favorited: bool,
+    pub favorite_anim_t: f32,
+    /// Sidebar shows the favorites list instead of the folder.
+    pub favorites_mode: bool,
     pub amf_frc_enabled: bool,
     pub has_file: bool,
     /// DPI scale factor (1.0 = 96 DPI); rects are physical pixels.
@@ -155,6 +167,7 @@ struct TextFormats {
 
 pub struct GlassRenderer {
     log_path: std::path::PathBuf,
+    d2d_factory: ID2D1Factory1,
     error_logged: std::cell::Cell<bool>,
     d2d: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
@@ -179,6 +192,7 @@ impl GlassRenderer {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let renderer = Self {
                 log_path,
+                d2d_factory: factory,
                 error_logged: std::cell::Cell::new(false),
                 d2d,
                 dwrite,
@@ -608,7 +622,7 @@ impl GlassRenderer {
         self.glass_panel(local, 30.0 * s, s);
         let fg = ink(0.92);
         self.text_shadowed(
-            "当前文件夹",
+            if snap.favorites_mode { "收藏夹" } else { "当前文件夹" },
             Rect::new(18.0 * s, 8.0 * s, sidebar.w - 120.0 * s, 28.0 * s),
             &fmt.title,
             fg,
@@ -620,6 +634,14 @@ impl GlassRenderer {
             &fmt.small_ellipsis,
             muted(0.95),
         );
+        // Favorites-mode toggle (star, yellow when active).
+        let fav_btn = ui::sidebar_favorites_button(
+            Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
+        self.button_bg(fav_btn, Hit::SidebarFavorites, snap);
+        self.stroke_rounded(fav_btn, 18.0 * s, ink(0.18), 1.0 * s);
+        self.draw_star(
+            fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
+            if snap.favorites_mode { 1.0 } else { 0.0 });
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
@@ -785,14 +807,104 @@ impl GlassRenderer {
             self.stroke_rounded(thumb, thumb.w / 2.0, white(0.55), 1.0 * s);
         }
         unsafe { self.d2d.PopAxisAlignedClip() };
+        // Middle-click autoscroll: translucent mask over the
+        // list + anchor marker (glass pill, up/down chevrons).
+        // Instant state indication, no animation (high-frequency
+        // surface; emil-design-eng).
+        if let Some((ax, ay)) = snap.autoscroll_anchor {
+            self.fill_rounded(
+                Rect::new(6.0 * s, header_h, sidebar.w - 12.0 * s,
+                    (sidebar.h - header_h - 8.0 * s).max(0.0)),
+                18.0 * s, ink(0.10));
+            let r = 17.0 * s;
+            self.fill_circle(ax, ay, r, white(0.88));
+            self.stroke_rounded(
+                Rect::new(ax - r, ay - r, r * 2.0, r * 2.0), r, ink(0.35), 1.2 * s);
+            let fg2 = ink(0.85);
+            // Up / down chevrons + center dot.
+            self.line(ax - 6.0 * s, ay - 5.0 * s, ax, ay - 11.0 * s, fg2, 2.2 * s);
+            self.line(ax, ay - 11.0 * s, ax + 6.0 * s, ay - 5.0 * s, fg2, 2.2 * s);
+            self.line(ax - 6.0 * s, ay + 5.0 * s, ax, ay + 11.0 * s, fg2, 2.2 * s);
+            self.line(ax, ay + 11.0 * s, ax + 6.0 * s, ay + 5.0 * s, fg2, 2.2 * s);
+            self.fill_circle(ax, ay, 2.2 * s, fg2);
+        }
         if snap.playlist.is_empty() {
             self.text(
-                "打开一个视频后，这里显示同文件夹的视频",
+                if snap.favorites_mode {
+                    "暂无收藏，点左上角星标收藏当前视频"
+                } else {
+                    "打开一个视频后，这里显示同文件夹的视频"
+                },
                 Rect::new(18.0 * s, header_h + 12.0 * s, sidebar.w - 36.0 * s, 44.0 * s),
                 &fmt.small,
                 muted(0.95),
             );
         }
+        self.end(panel);
+    }
+
+    /// Five-point star path filled at (cx, cy); `t` lerps the
+    /// fill white/ink -> yellow (QuickView star white->yellow).
+    fn draw_star(&self, cx: f32, cy: f32, radius: f32, t: f32) {
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+        };
+        let t = t.clamp(0.0, 1.0);
+        // Ink-white at rest on white glass would vanish, so the
+        // unfavorited star is soft ink; favorited is full yellow.
+        let c = color(
+            0.35 + 0.65 * t,
+            0.37 + 0.47 * t,
+            0.42 - 0.32 * t,
+            0.55 + 0.45 * t,
+        );
+        let Some(brush) = self.brush(c) else { return };
+        let Ok(geo) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { geo.Open() }) else { return };
+        unsafe {
+            for i in 0..10 {
+                let r = if i % 2 == 0 { radius } else { radius * 0.45 };
+                let ang = -std::f32::consts::FRAC_PI_2
+                    + i as f32 * std::f32::consts::PI / 5.0;
+                let pt = Vector2 { X: cx + r * ang.cos(), Y: cy + r * ang.sin() };
+                if i == 0 {
+                    sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED);
+                } else {
+                    sink.AddLine(pt);
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.d2d.FillGeometry(&geo, &brush, None);
+        }
+    }
+
+    /// Floating favorite button: white-glass circle + star.
+    /// Hover/press feedback is immediate; the star color/pop
+    /// transition is driven by `favorite_anim_t` from the app
+    /// timer at display rate.
+    pub fn draw_favorite_button(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
+        self.glass_panel(local, local.h / 2.0, s);
+        if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
+            self.fill_rounded(local, local.h / 2.0, ink(0.07));
+        }
+        let t = if snap.current_favorited {
+            snap.favorite_anim_t
+        } else {
+            1.0 - snap.favorite_anim_t
+        };
+        // Pop: radius swells mid-transition when favoriting.
+        let pop = if snap.current_favorited {
+            1.0 + 0.28 * (std::f32::consts::PI * snap.favorite_anim_t.clamp(0.0, 1.0)).sin()
+        } else {
+            1.0
+        };
+        self.draw_star(rect.w / 2.0, rect.h / 2.0, 13.0 * s * pop, t);
         self.end(panel);
     }
 
@@ -863,6 +975,10 @@ impl GlassRenderer {
             ("显示文件名", if snap.show_filename { "开".into() } else { "关".into() }, "点击切换"),
             ("显示文件大小", if snap.show_file_size { "开".into() } else { "关".into() }, "点击切换"),
             ("播放模式", snap.playback_mode.label().to_string(), "点击切换"),
+            ("侧边栏滚轮距离", {
+                let v = snap.wheel_scroll_multiplier;
+                if (v - v.round()).abs() < 0.01 { format!("{v:.0}x") } else { format!("{v:.1}x") }
+            }, "点击切换"),
         ];
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;

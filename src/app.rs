@@ -27,6 +27,7 @@
 //! - Title shows file + position; feedback is the glass UI only
 //!   (mpv OSD disabled: osd-level=0, osd-bar=no; subtitles unaffected)
 
+use crate::favorites::FavoritesStore;
 use crate::gesture::{self, Button, Gesture, Press};
 use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
 use crate::thumbs::ThumbWorker;
@@ -99,9 +100,15 @@ const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
+const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll }
+
+/// Sidebar middle-click autoscroll (QuickView style): anchor
+/// fixed at press point, pointer distance drives velocity.
+#[derive(Clone, Copy)]
+struct Autoscroll { anchor_x: f32, anchor_y: f32, cur_y: f32, last: Instant }
 
 /// In-flight DComp animation, tracked so interruption resumes from
 /// the current presentation value instead of jumping.
@@ -170,6 +177,7 @@ struct App {
     panel_control: Option<Panel>,
     panel_sidebar: Option<Panel>,
     panel_capsule: Option<Panel>,
+    panel_favorite: Option<Panel>,
     panel_window: Option<Panel>,
     /// DXGI factory kept for creating the menu popup's swap chain.
     factory: IDXGIFactory2,
@@ -277,6 +285,15 @@ struct App {
     /// First click on the top strip, waiting for a possible second
     /// click (maximize/restore) within the double-click window.
     pending_top_click: Option<(Instant, i32, i32)>,
+    favorites: FavoritesStore,
+    favorites_mode: bool,
+    /// Folder playlist saved while favorites view replaces it.
+    folder_playlist: Vec<PlaylistItem>,
+    autoscroll: Option<Autoscroll>,
+    /// Star transition start; progress derived in snapshot.
+    favorite_anim: Option<Instant>,
+    /// eof-reached edge latch (keep-open swallows END_FILE).
+    eof_seen: bool,
     /// The next left-button-up belongs to a menu click that was
     /// already handled on button-down; swallow it so it cannot
     /// pause / activate a stale control underneath.
@@ -466,6 +483,7 @@ impl App {
         let panel_control = make_panel("control", layout.control_bar);
         let panel_sidebar = make_panel("sidebar", layout.sidebar);
         let panel_capsule = make_panel("capsule", layout.capsule);
+        let panel_favorite = make_panel("favorite", layout.favorite_btn);
         // Settings/F5 are popup windows now (created lazily by
         // ensure_popup), not panels in this visual tree.
         // Created last: create_panel inserts above all siblings
@@ -482,7 +500,7 @@ impl App {
         }
 
         Ok(Self {
-            paths,
+            paths: paths.clone(),
             settings,
             hwnd,
             device,
@@ -496,6 +514,7 @@ impl App {
             panel_control,
             panel_sidebar,
             panel_capsule,
+            panel_favorite,
             panel_window,
             factory,
             menu_popup: None,
@@ -548,6 +567,12 @@ impl App {
             saved_style: 0,
             saved_maximized: false,
             pending_top_click: None,
+            favorites: FavoritesStore::load(&paths.favorites_file()),
+            favorites_mode: false,
+            folder_playlist: Vec::new(),
+            autoscroll: None,
+            favorite_anim: None,
+            eof_seen: false,
             swallow_left_up: false,
         })
     }
@@ -1087,7 +1112,18 @@ impl App {
             .replace('"', "\\\"");
         self.command(&format!("loadfile \"{escaped}\" replace"));
         self.set_property_flag("pause", false);
-        self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
+        self.eof_seen = false;
+        self.favorite_anim = None;
+        if self.favorites_mode {
+            self.playlist = self.favorites_items();
+            if !self.playlist.iter().any(|i| i.path == file) {
+                // Playing outside favorites exits favorites view.
+                self.favorites_mode = false;
+                self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
+            }
+        } else {
+            self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
+        }
         self.current_index = self.playlist.iter().position(|i| i.path == file);
         self.refresh_sidebar_row_heights();
         if let Some(idx) = self.current_index {
@@ -1138,7 +1174,8 @@ impl App {
         self.redraw_ui();
     }
 
-    fn seek_relative(&self, seconds: f64) {
+    fn seek_relative(&mut self, seconds: f64) {
+        self.eof_seen = false;
         self.command(&format!("seek {seconds} relative exact"));
         self.redraw_control();
     }
@@ -1399,6 +1436,7 @@ impl App {
             ("control", &mut self.panel_control, self.layout.control_bar),
             ("sidebar", &mut self.panel_sidebar, self.layout.sidebar),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
+            ("favorite", &mut self.panel_favorite, self.layout.favorite_btn),
             ("window", &mut self.panel_window, self.layout.window_bar),
         ] {
             if let Some(panel) = panel {
@@ -1698,7 +1736,7 @@ impl App {
         let title = wide("");
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW, // NOT topmost: owner keeps it above main only
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WS_POPUP,
@@ -1776,7 +1814,7 @@ impl App {
             popup.panel.set_visible(true);
             unsafe {
                 let _ = SetWindowPos(
-                    popup.hwnd, Some(HWND_TOPMOST),
+                    popup.hwnd, Some(HWND_TOP),
                     origin.x, origin.y,
                     rect.w.round() as i32, rect.h.round() as i32,
                     SWP_SHOWWINDOW | SWP_NOACTIVATE,
@@ -2024,6 +2062,7 @@ impl App {
                 }
             }
             TIMER_TITLE => self.update_title(),
+            TIMER_ANIM => self.on_anim_timer(),
             TIMER_UI => {
                 // Hold-speed watchdog: WM_KEYUP can be lost
                 // (modal popup gate/focus steal/UAC) leaving
@@ -2033,6 +2072,7 @@ impl App {
                 // the normal key-up path (restore prev speed,
                 // or short-press seek if never engaged).
                 self.poll_hold_key("timer");
+                self.check_eof();
                 self.measure_actual_rate();
                 // Safety net: once a show/hide/slide animation should be
                 // done, snap panels to their exact final offset/opacity so
@@ -2078,6 +2118,10 @@ impl App {
     }
 
     fn on_key(&mut self, vk: u16) {
+        if self.autoscroll.is_some() {
+            self.stop_autoscroll();
+            if vk == VK_ESCAPE.0 { return; }
+        }
         // Modal popup: every key is dead except Esc (exit popup).
         if self.popup_open().is_some() && vk != VK_ESCAPE.0 {
             return;
@@ -2227,6 +2271,7 @@ impl App {
     /// Focus loss must not leave hold-speed stuck on, a menu
     /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
+        self.stop_autoscroll();
         if let Some(kind) = self.popup_open() {
             self.close_popup(kind);
         }
@@ -2272,6 +2317,16 @@ impl App {
             thumb_aspects: &self.thumb_aspects,
             sidebar_row_heights: &self.sidebar_row_heights,
             click_seek_seconds: self.settings.click_seek_seconds,
+            wheel_scroll_multiplier: self.settings.wheel_scroll_multiplier,
+            autoscroll_anchor: self.autoscroll.map(|a| (
+                a.anchor_x - self.layout.sidebar.x,
+                a.anchor_y - self.layout.sidebar.y)),
+            current_favorited: self.current_file.as_ref()
+                .map(|f| self.favorites.contains(f)).unwrap_or(false),
+            favorite_anim_t: self.favorite_anim
+                .map(|at| (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0))
+                .unwrap_or(1.0),
+            favorites_mode: self.favorites_mode,
             amf_frc_enabled: self.settings.amf_frc_enabled,
             has_file: self.current_file.is_some(),
             scale: self.scale,
@@ -2293,6 +2348,7 @@ impl App {
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         self.redraw_settings();
         self.redraw_stats();
@@ -2325,6 +2381,10 @@ impl App {
         if let Some(panel) = &self.panel_capsule {
             panel.set_offset(self.layout.capsule.x, self.layout.capsule.y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_favorite {
+            panel.set_offset(self.layout.favorite_btn.x, self.layout.favorite_btn.y);
+            panel.set_opacity(if self.ui_visible && self.current_file.is_some() { 1.0 } else { 0.0 });
         }
         if let Some(panel) = &self.panel_sidebar {
             let x = if self.settings.sidebar_visible {
@@ -2377,6 +2437,11 @@ impl App {
         if let Some(panel) = &self.panel_window {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
+        if self.current_file.is_some() {
+            if let Some(panel) = &self.panel_favorite {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
+        }
         if self.settings.sidebar_visible {
             if let Some(panel) = &self.panel_sidebar {
                 glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
@@ -2405,6 +2470,9 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(panel) = &self.panel_sidebar {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        }
+        if let Some(panel) = &self.panel_favorite {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
     }
@@ -2507,8 +2575,14 @@ impl App {
             }
             return Hit::Panel;
         }
+        if self.current_file.is_some() && self.layout.favorite_btn.contains(x, y) {
+            return Hit::FavoriteButton;
+        }
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x, y) {
             let sb = self.layout.sidebar;
+            if ui::sidebar_favorites_button(sb, self.scale).contains(x, y) {
+                return Hit::SidebarFavorites;
+            }
             let (sort_btn, close_btn) = ui::sidebar_header_buttons(sb, self.scale);
             if sort_btn.contains(x, y) {
                 return Hit::SidebarSort;
@@ -2644,6 +2718,10 @@ impl App {
                 self.settings.playback_mode = self.settings.playback_mode.toggled();
                 self.apply_playback_mode();
             }
+            8 => {
+                self.settings.wheel_scroll_multiplier =
+                    crate::settings::next_wheel_scroll(self.settings.wheel_scroll_multiplier);
+            }
             _ => {}
         }
         self.save_settings();
@@ -2761,6 +2839,7 @@ impl App {
                 // the HDD head.
                 match seek_target {
                     Some(target) => {
+                        self.eof_seen = false;
                         let cmd = format!("seek {target:.3} absolute exact");
                         let ok = self.command(&cmd);
                         self.log(&format!(
@@ -2797,6 +2876,8 @@ impl App {
                 Hit::SettingsButton => self.toggle_settings(),
                 Hit::Fullscreen => self.toggle_fullscreen(),
                 Hit::SidebarClose => self.toggle_sidebar(),
+                Hit::SidebarFavorites => self.toggle_favorites_mode(),
+                Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
                     self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
                     ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
@@ -2870,6 +2951,11 @@ impl App {
             // Popup owns hover via capture; main window stays inert.
             return;
         }
+        if let Some(auto) = &mut self.autoscroll {
+            auto.cur_y = y as f32;
+            self.show_ui();
+            return;
+        }
         self.show_ui();
         // Left-drag moves the window only when the press started
         // in the top 20% band (and never in fullscreen), once
@@ -2929,7 +3015,8 @@ impl App {
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
             self.sidebar_scroll = ui::clamp_scroll(
                 self.layout.sidebar,
-                self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale,
+                self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
+                    * self.settings.wheel_scroll_multiplier as f32,
                 &self.sidebar_row_heights,
                 self.scale,
             );
@@ -3109,6 +3196,155 @@ impl App {
         self.redraw_sidebar();
     }
 
+
+    // ---- favorites / autoscroll / EOF -------------------------------
+
+    fn favorites_items(&self) -> Vec<PlaylistItem> {
+        self.favorites.list().iter().map(|path| {
+            let meta = std::fs::metadata(path).ok();
+            PlaylistItem {
+                name: path.file_name().map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                modified: meta.and_then(|m| m.modified().ok()),
+                path: path.clone(),
+            }
+        }).collect()
+    }
+
+    fn toggle_favorite_current(&mut self) {
+        let Some(file) = self.current_file.clone() else { return };
+        let now = self.favorites.toggle(&file);
+        if let Err(e) = self.favorites.save(&self.paths.favorites_file()) {
+            self.log(&format!("favorites save failed: {e}"));
+        }
+        self.log(&format!("favorite {} {} count={}", if now { "add" } else { "remove" },
+            file.display(), self.favorites.count()));
+        self.favorite_anim = Some(Instant::now());
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        if self.favorites_mode {
+            self.playlist = self.favorites_items();
+            self.current_index = self.playlist.iter().position(|i| i.path == file);
+            self.refresh_sidebar_row_heights();
+            self.thumb_window_key = None;
+            self.request_thumbs();
+        }
+        self.redraw_ui();
+    }
+
+    fn toggle_favorites_mode(&mut self) {
+        if self.favorites_mode {
+            self.favorites_mode = false;
+            self.playlist = if !self.folder_playlist.is_empty() {
+                std::mem::take(&mut self.folder_playlist)
+            } else if let Some(file) = &self.current_file {
+                ui::scan_folder(file, self.settings.sidebar_sort)
+            } else { Vec::new() };
+        } else {
+            self.folder_playlist = self.playlist.clone();
+            self.favorites_mode = true;
+            self.playlist = self.favorites_items();
+            if !self.settings.sidebar_visible { self.toggle_sidebar(); }
+        }
+        self.current_index = self.current_file.as_ref()
+            .and_then(|f| self.playlist.iter().position(|i| &i.path == f));
+        self.sidebar_scroll = 0.0;
+        self.refresh_sidebar_row_heights();
+        if let Some(idx) = self.current_index {
+            self.sidebar_scroll = ui::scroll_to_visible(
+                self.layout.sidebar, 0.0, idx, &self.sidebar_row_heights, self.scale);
+        }
+        self.thumb_window_key = None;
+        self.request_thumbs();
+        self.log(&format!("favorites mode={} count={}",
+            self.favorites_mode, self.playlist.len()));
+        self.redraw_ui();
+    }
+
+    fn start_autoscroll(&mut self, x: i32, y: i32) {
+        self.autoscroll = Some(Autoscroll {
+            anchor_x: x as f32, anchor_y: y as f32,
+            cur_y: y as f32, last: Instant::now(),
+        });
+        unsafe {
+            SetCapture(self.hwnd);
+            SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None);
+        }
+        self.show_ui();
+        self.redraw_sidebar();
+    }
+
+    fn stop_autoscroll(&mut self) {
+        if self.autoscroll.take().is_some() {
+            unsafe { let _ = ReleaseCapture(); }
+            self.redraw_sidebar();
+        }
+    }
+
+    /// 16ms tick: autoscroll integration + star transition.
+    fn on_anim_timer(&mut self) {
+        let mut active = false;
+        if let Some(auto) = &mut self.autoscroll {
+            active = true;
+            let now = Instant::now();
+            let dt = now.duration_since(auto.last).as_secs_f32().min(0.1);
+            auto.last = now;
+            let v = ui::autoscroll_velocity(auto.cur_y - auto.anchor_y, self.scale);
+            if v != 0.0 {
+                self.sidebar_scroll = ui::clamp_scroll(
+                    self.layout.sidebar,
+                    self.sidebar_scroll + v * dt,
+                    &self.sidebar_row_heights, self.scale);
+                self.request_thumbs();
+            }
+            self.redraw_sidebar();
+        }
+        if let Some(at) = self.favorite_anim {
+            if at.elapsed().as_secs_f32() >= 0.28 {
+                self.favorite_anim = None;
+            } else {
+                active = true;
+            }
+            self.redraw_ui();
+        }
+        if !active {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
+        }
+    }
+
+    /// keep-open=yes pauses on the last frame and never sends
+    /// END_FILE/EOF, so sequential advance polls eof-reached
+    /// for a false->true edge (reset on load/seek).
+    fn check_eof(&mut self) {
+        if self.mpv.is_none() || self.current_file.is_none() {
+            return;
+        }
+        let eof = self.get_property_flag("eof-reached");
+        if !eof {
+            self.eof_seen = false;
+            return;
+        }
+        if self.eof_seen {
+            return;
+        }
+        self.eof_seen = true;
+        if self.settings.playback_mode != PlaybackMode::Sequential {
+            return;
+        }
+        match ui::sequential_next(self.current_index, self.playlist.len()) {
+            Some(idx) => {
+                self.log(&format!("eof advance {:?} -> {idx}", self.current_index));
+                self.play_index(idx);
+            }
+            None => {
+                self.log("eof at last item, stop");
+                self.set_property_flag("pause", true);
+                self.update_title();
+                self.redraw_ui();
+            }
+        }
+    }
+
     fn save_settings(&self) {
         let _ = self.settings.save(&self.paths.settings_file());
     }
@@ -3276,9 +3512,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
-                // Expected: show_popup moved capture+focus to
-                // the popup. The popup proc closes it if IT
-                // loses capture/focus to a third party.
+                return LRESULT(0);
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => {
+                // App deactivated (Alt-Tab/taskbar): popup must
+                // not linger (was swallowed here, leaving a
+                // TOPMOST ghost over other apps + frozen input).
+                app.close_popup(kind);
+                app.on_focus_lost();
+                return LRESULT(0);
+            }
+            WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
+                app.close_popup(kind);
                 return LRESULT(0);
             }
             _ => return LRESULT(0),
@@ -3358,7 +3603,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_ACTIVATEAPP => {
             if wparam.0 == 0 {
-                app.end_hold_speed("app deactivated");
+                if let Some(kind) = app.popup_open() {
+                    app.close_popup(kind);
+                }
+                app.on_focus_lost();
             }
             LRESULT(0)
         }
@@ -3386,6 +3634,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if app.autoscroll.is_some() {
+                app.stop_autoscroll();
+                app.swallow_left_up = true;
+                return LRESULT(0);
+            }
             // The modal exit / item activation path.
             debug_assert!(ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::LeftDown));
             let (x, y) = mouse_pos(lparam);
@@ -3410,10 +3663,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.press = None;
             app.pressed_hit = Hit::None;
             app.drag_mode = DragMode::None;
+            if app.autoscroll.is_some() && GetCapture() != hwnd {
+                app.autoscroll = None;
+                app.redraw_sidebar();
+            }
             app.cancel_seek_preview();
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
+            if app.autoscroll.is_some() {
+                app.stop_autoscroll();
+                return LRESULT(0);
+            }
             // Modal popup: right button is dead while it is open
             // (no move, no close — only left tap outside / Esc).
             if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::RightDown) {
@@ -3432,7 +3693,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MBUTTONDOWN => {
             if ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::MiddleDown) {
                 let (x, y) = mouse_pos(lparam);
-                app.on_button_down(Button::Middle, x, y, false);
+                if app.autoscroll.is_some() {
+                    app.stop_autoscroll();
+                } else if app.settings.sidebar_visible && app.ui_visible
+                    && app.layout.sidebar.contains(x as f32, y as f32) {
+                    app.start_autoscroll(x, y);
+                } else {
+                    app.on_button_down(Button::Middle, x, y, false);
+                }
             }
             LRESULT(0)
         }
