@@ -22,6 +22,8 @@ jobs:
 
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
+        env:
+          GV_BUILD_ID: build-${{ github.run_number }}
 
       - name: Fetch pinned libmpv 0.42.0
         shell: pwsh
