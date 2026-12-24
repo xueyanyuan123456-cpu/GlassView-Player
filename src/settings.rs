@@ -15,6 +15,52 @@ pub enum SidebarSort {
     NaturalAsc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl Default for ThumbSize {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+impl ThumbSize {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "小",
+            Self::Medium => "中",
+            Self::Large => "大",
+        }
+    }
+    /// Logical thumbnail width / sidebar row height per size.
+    pub fn thumb_w(self) -> f32 {
+        match self {
+            Self::Small => 56.0,
+            Self::Medium => 80.0,
+            Self::Large => 112.0,
+        }
+    }
+    pub fn row_h(self) -> f32 {
+        match self {
+            Self::Small => 52.0,
+            Self::Medium => 66.0,
+            Self::Large => 82.0,
+        }
+    }
+}
+
 impl Default for SidebarSort {
     fn default() -> Self {
         Self::NaturalAsc
@@ -36,6 +82,10 @@ pub struct Settings {
     pub sidebar_visible: bool,
     pub sidebar_sort: SidebarSort,
     pub sidebar_width_px: u32,
+    /// Sidebar thumbnail size and which text lines rows show.
+    pub thumb_size: ThumbSize,
+    pub show_filename: bool,
+    pub show_file_size: bool,
     /// Playback volume 0..=130 (mpv scale).
     pub volume: f64,
     pub muted: bool,
@@ -51,6 +101,9 @@ impl Default for Settings {
             sidebar_visible: true,
             sidebar_sort: SidebarSort::default(),
             sidebar_width_px: 320,
+            thumb_size: ThumbSize::default(),
+            show_filename: true,
+            show_file_size: true,
             volume: 100.0,
             muted: false,
         }
@@ -70,7 +123,19 @@ impl Settings {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(path, text)
+        // Multi-instance safe: write a per-process temp file in the
+        // same folder, then rename over settings.json. Rename is
+        // atomic on Windows, so a concurrent instance never reads a
+        // half-written file; last writer wins.
+        let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     /// Clamp values coming from disk / UI into sane ranges.

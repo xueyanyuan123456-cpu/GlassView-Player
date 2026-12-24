@@ -3,12 +3,13 @@
 //!
 //! Controls (liquid-glass UI comes later; this stage proves playback):
 //! - Drag & drop a file, command-line file, or Ctrl+O / O file dialog
-//! - Space / K / middle click: pause toggle
-//! - Left click: seek back, right click: seek forward (seconds from
-//!   settings; left click waits out the OS double-click time so a
-//!   double click can mean fullscreen instead)
-//! - Hold right button: hold-speed while held, restore 1.0 on release
-//! - Left/right arrows: seek, up/down + mouse wheel: volume, M: mute
+//! - Space / K / middle click / left click on video: pause toggle
+//!   (immediate; a double click undoes the first toggle and goes
+//!   fullscreen, so playback state never flips twice)
+//! - Right click on video: glass context menu
+//! - Right arrow: short press seek forward, hold (>=400ms)
+//!   hold-speed until release; left arrow seek back
+//! - Up/down + mouse wheel: volume, M: mute
 //! - F / double click: fullscreen, Esc: leave fullscreen
 //! - Borderless window (WS_OVERLAPPEDWINDOW + WM_NCCALCSIZE): glass
 //!   window buttons top-right, drag video area to move the window,
@@ -17,7 +18,8 @@
 //!   (mpv OSD disabled: osd-level=0, osd-bar=no; subtitles unaffected)
 
 use crate::gesture::{self, Button, Gesture, Press};
-use crate::glass::{self, AnimProp, GlassRenderer, Panel, UiSnapshot};
+use crate::glass::{self, AnimProp, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
+use crate::thumbs::ThumbWorker;
 use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
@@ -75,14 +77,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MPV_FRAME: u32 = WM_APP + 1;
 const WM_MPV_EVENT: u32 = WM_APP + 2;
-const TIMER_PENDING_LEFT_CLICK: usize = 1;
-const TIMER_RIGHT_HOLD: usize = 2;
+const WM_THUMB_READY: u32 = WM_APP + 3;
+const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
-enum DragMode { None, Progress, Volume }
+enum DragMode { None, Progress, Volume, SidebarResize }
 
 /// In-flight DComp animation, tracked so interruption resumes from
 /// the current presentation value instead of jumping.
@@ -100,10 +102,8 @@ struct PressState {
     started: Instant,
     x: i32,
     y: i32,
-    /// Right-button hold-speed already engaged for this press.
-    hold_engaged: bool,
     /// Press started on the top title strip: drag moves the window,
-    /// a plain click does nothing (no seek-back).
+    /// a plain click does nothing (no pause toggle).
     suppress_click: bool,
 }
 
@@ -124,6 +124,8 @@ struct App {
     panel_capsule: Option<Panel>,
     panel_settings: Option<Panel>,
     panel_window: Option<Panel>,
+    panel_menu: Option<Panel>,
+    menu_rect: Option<ui::Rect>,
     /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
     scale: f32,
     layout: Layout,
@@ -145,8 +147,15 @@ struct App {
     height: u32,
     current_file: Option<PathBuf>,
     press: Option<PressState>,
-    /// First left click waiting out the double-click window.
-    pending_left_click: Option<(Instant, i32, i32)>,
+    /// Last completed left click on video (for double-click
+    /// detection; the pause toggle already fired immediately).
+    last_left_click: Option<(Instant, i32, i32)>,
+    /// Right-arrow key state for short-press seek vs hold-speed.
+    right_key: Option<RightKeyState>,
+    /// In-memory sidebar thumbnails (never written to disk).
+    thumbs: std::collections::HashMap<PathBuf, std::sync::Arc<ThumbPixels>>,
+    thumb_failed: std::collections::HashSet<PathBuf>,
+    thumb_worker: Option<ThumbWorker>,
     fullscreen: bool,
     saved_rect: RECT,
     saved_style: i32,
@@ -154,6 +163,11 @@ struct App {
     /// First click on the top strip, waiting for a possible second
     /// click (maximize/restore) within the double-click window.
     pending_top_click: Option<(Instant, i32, i32)>,
+}
+
+struct RightKeyState {
+    engaged: bool,
+    prev_speed: f64,
 }
 
 struct MpvPlayer {
@@ -288,6 +302,12 @@ impl App {
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
+        // Context menu created last = topmost above sidebar/settings.
+        let menu_home = ui::Rect::new(0.0, 0.0, ui::MENU_W * scale, ui::menu_height(scale));
+        let panel_menu = make_panel("menu", menu_home);
+        if let Some(panel) = &panel_menu {
+            panel.set_opacity(0.0);
+        }
         if let Some(panel) = &panel_settings {
             panel.set_opacity(0.0);
         }
@@ -316,6 +336,8 @@ impl App {
             panel_capsule,
             panel_settings,
             panel_window,
+            panel_menu,
+            menu_rect: None,
             scale,
             layout,
             playlist: Vec::new(),
@@ -336,7 +358,11 @@ impl App {
             height: init_h,
             current_file: None,
             press: None,
-            pending_left_click: None,
+            last_left_click: None,
+            right_key: None,
+            thumbs: std::collections::HashMap::new(),
+            thumb_failed: std::collections::HashSet::new(),
+            thumb_worker: None,
             fullscreen: false,
             saved_rect: RECT::default(),
             saved_style: 0,
@@ -377,7 +403,9 @@ impl App {
             &api,
             handle,
             "log-file",
-            &self.paths.logs.join("mpv.log").to_string_lossy(),
+            // Per-instance log: mpv truncates its log on start, so a
+            // shared name would clobber other instances (multi-instance).
+            &self.paths.logs.join(format!("mpv-{}.log", std::process::id())).to_string_lossy(),
         );
         // Keep the log quiet: default verbosity wrote >1000 lines in
         // ~80s of playback (user ProcMon check). Warnings/errors only.
@@ -577,9 +605,11 @@ impl App {
         self.current_index = self.playlist.iter().position(|i| i.path == file);
         if let Some(idx) = self.current_index {
             self.sidebar_scroll = ui::scroll_to_visible(
-                self.layout.sidebar, self.sidebar_scroll, idx, self.playlist.len(), self.scale);
+                self.layout.sidebar, self.sidebar_scroll, idx, self.playlist.len(), self.scale,
+                self.settings.thumb_size.row_h());
         }
         self.current_file = Some(file);
+        self.request_thumbs();
         self.show_ui();
         self.redraw_ui();
         self.set_title(&format!("{name} - GlassView Player"));
@@ -684,7 +714,7 @@ impl App {
                         };
                         self.set_title(&format!("打开失败：{msg} - GlassView Player"));
                         let log = self.paths.logs.join("app.log");
-                        let _ = std::fs::write(&log, format!("load failed: {msg}\n"));
+                        glass::append_log(&log, &format!("load failed: {msg}"));
                     } else if reason == MPV_END_FILE_REASON_EOF {
                         // keep-open=yes holds the last frame.
 
@@ -700,6 +730,21 @@ impl App {
     // ---- window / rendering ------------------------------------------
 
     fn render_frame(&mut self) {
+        self.render_frame_inner(false);
+    }
+
+    /// Force mpv to redraw the current frame even with no new-frame
+    /// flag. Required after swap-chain ResizeBuffers (resize /
+    /// fullscreen / DPI change): the back buffer is discarded, and
+    /// while paused mpv produces no new frame, so the normal
+    /// update-flag path would present black until playback resumes.
+    /// mpv keeps the last frame and re-renders it at the new size
+    /// when render is called explicitly.
+    fn render_frame_forced(&mut self) {
+        self.render_frame_inner(true);
+    }
+
+    fn render_frame_inner(&mut self, force: bool) {
         let back_buffer: ID3D11Texture2D = match unsafe { self.swap_chain.GetBuffer(0) } {
             Ok(tex) => tex,
             Err(_) => return,
@@ -708,7 +753,7 @@ impl App {
         let mut rendered = false;
         if let Some(mpv) = &self.mpv {
             let flags = unsafe { (mpv.loaded.api.render_context_update)(mpv.render) };
-            if flags & MPV_RENDER_UPDATE_FRAME != 0 {
+            if force || flags & MPV_RENDER_UPDATE_FRAME != 0 {
                 let mut fbo = mpv_d3d11_fbo {
                     tex: back_buffer.as_raw(),
                 };
@@ -733,7 +778,7 @@ impl App {
                 rendered = true;
             }
         }
-        if !rendered && self.current_file.is_none() {
+        if !rendered && (force || self.current_file.is_none()) {
             // Idle: clear to a dark glass-friendly tone.
             let mut rtv: Option<ID3D11RenderTargetView> = None;
             if unsafe {
@@ -774,7 +819,8 @@ impl App {
             self.scale,
         );
         self.sidebar_scroll = ui::clamp_scroll(
-            self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale);
+            self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale,
+            self.settings.thumb_size.row_h());
         let log_path = self.paths.logs.join("app.log");
         for (name, panel, rect) in [
             ("control", &mut self.panel_control, self.layout.control_bar),
@@ -814,7 +860,8 @@ impl App {
         // Always relayout: maximize/restore at the same pixel size
         // still needs the window-button icon (max vs restore) redrawn.
         self.relayout();
-        self.render_frame();
+        // Paused frame must survive the resize (see render_frame_forced).
+        self.render_frame_forced();
     }
 
     fn toggle_maximize(&mut self) {
@@ -885,6 +932,7 @@ impl App {
             }
         }
         self.redraw_ui();
+        self.render_frame_forced();
     }
 
     fn open_file_dialog(&mut self) {
@@ -949,63 +997,23 @@ impl App {
     // ---- input ---------------------------------------------------------
 
     fn on_button_down(&mut self, button: Button, x: i32, y: i32, suppress_click: bool) {
-        // A second left press inside the double-click window is a
-        // fullscreen toggle, and cancels the pending seek-back.
-        if button == Button::Left {
-            if let Some((started, px, py)) = self.pending_left_click.take() {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK);
-                }
-                let gap = started.elapsed().as_millis() as u64;
-                let dbl = unsafe { GetDoubleClickTime() } as u64;
-                // Gesture distances are logical px; mouse is physical.
-                let dx = ((x - px) as f32 / self.scale).round() as i32;
-                let dy = ((y - py) as f32 / self.scale).round() as i32;
-                if gesture::is_double_click(gap, dx, dy, dbl) {
-                    self.toggle_fullscreen();
-                    return;
-                }
-            }
-        }
         self.press = Some(PressState {
             button,
             started: Instant::now(),
             x,
             y,
-            hold_engaged: false,
             suppress_click,
         });
-        unsafe {
-            SetCapture(self.hwnd);
-            if button == Button::Right {
-                SetTimer(
-                    Some(self.hwnd),
-                    TIMER_RIGHT_HOLD,
-                    gesture::HOLD_THRESHOLD_MS as u32,
-                    None,
-                );
-            }
-        }
+        unsafe { SetCapture(self.hwnd) };
     }
 
     fn on_button_up(&mut self, button: Button, x: i32, y: i32) {
         let Some(press) = self.press.take() else {
             return;
         };
-        unsafe {
-            let _ = ReleaseCapture();
-            if button == Button::Right {
-                let _ = KillTimer(Some(self.hwnd), TIMER_RIGHT_HOLD);
-            }
-        }
-        if press.button != button {
-            if press.hold_engaged {
-                self.set_speed(1.0);
-            }
+        unsafe { let _ = ReleaseCapture(); }
+        if press.button != button || press.suppress_click {
             return;
-        }
-        if press.suppress_click {
-            return; // top-strip click: drag/maximize only, no seek
         }
         let gesture = gesture::classify(Press {
             button,
@@ -1014,26 +1022,77 @@ impl App {
             dy: ((y - press.y) as f32 / self.scale).round() as i32,
         });
         match gesture {
-            Gesture::SeekBack => {
-                // Wait out the double-click window before seeking.
-                self.pending_left_click = Some((press.started, press.x, press.y));
-                let dbl = unsafe { GetDoubleClickTime() };
-                unsafe {
-                    SetTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK, dbl, None);
+            Gesture::TogglePause => {
+                if button == Button::Left {
+                    // Double click: undo the first click's pause
+                    // toggle, then fullscreen. Single click toggles
+                    // immediately (no double-click-window latency).
+                    let dbl = unsafe { GetDoubleClickTime() } as u64;
+                    if let Some((started, px, py)) = self.last_left_click.take() {
+                        let gap = started.elapsed().as_millis() as u64;
+                        let dx = ((x - px) as f32 / self.scale).round() as i32;
+                        let dy = ((y - py) as f32 / self.scale).round() as i32;
+                        if gesture::is_double_click(gap, dx, dy, dbl) {
+                            self.toggle_pause();
+                            self.toggle_fullscreen();
+                            return;
+                        }
+                    }
+                    self.last_left_click = Some((Instant::now(), x, y));
+                }
+                self.toggle_pause();
+            }
+            Gesture::ContextMenu => self.open_menu(x, y),
+            Gesture::Ignored => {}
+        }
+    }
+
+    fn open_menu(&mut self, x: i32, y: i32) {
+        self.show_ui();
+        let rect = ui::menu_rect(
+            self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
+        self.menu_rect = Some(rect);
+        if let Some(panel) = &mut self.panel_menu {
+            let _ = panel.resize(rect);
+            panel.set_offset(rect.x, rect.y);
+            // Popover entrance from the click point feel: fade only,
+            // 200ms ease-out (animate: occasional surface).
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::POPOVER_MS);
+        }
+        self.hover = Hit::MenuItem(usize::MAX); // force hover refresh
+        self.hover = Hit::None;
+        self.redraw_ui();
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu_rect.take().is_some() {
+            if let Some(panel) = &self.panel_menu {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::POPOVER_MS);
+            }
+            self.redraw_ui();
+        }
+    }
+
+    fn menu_activate(&mut self, index: usize) {
+        self.close_menu();
+        match index {
+            0 => self.toggle_pause(),
+            1 => self.open_file_dialog(),
+            2 => self.play_relative(-1),
+            3 => self.play_relative(1),
+            4 => self.toggle_sidebar(),
+            5 => self.cycle_speed(),
+            6 => self.settings_row_activate(2),
+            7 => {
+                if !self.settings_open {
+                    self.toggle_settings();
                 }
             }
-            Gesture::SeekForward => self.seek_relative(self.settings.click_seek_seconds),
-            Gesture::TogglePause => self.toggle_pause(),
-            Gesture::HoldSpeed => {
-                if press.hold_engaged {
-                    self.set_speed(1.0);
-                }
-            }
-            Gesture::Ignored => {
-                if press.hold_engaged {
-                    self.set_speed(1.0);
-                }
-            }
+            8 => self.toggle_fullscreen(),
+            9 => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            _ => {}
         }
     }
 
@@ -1048,10 +1107,9 @@ impl App {
     /// the press is already cleared so no click/seek fires after.
     fn start_window_drag(&mut self, x: i32, y: i32) {
         self.press = None;
-        self.pending_left_click = None;
+        self.last_left_click = None;
         self.pending_top_click = None;
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK);
             let _ = ReleaseCapture();
             let mut pt = windows::Win32::Foundation::POINT { x, y };
             let _ = ClientToScreen(self.hwnd, &mut pt);
@@ -1065,6 +1123,14 @@ impl App {
     /// top title strip (drag + double-click maximize), then video
     /// gestures (click seek-back, double-click fullscreen).
     fn on_left_down(&mut self, x: i32, y: i32) {
+        // Click outside an open context menu closes it (and does
+        // not fall through to pause/drag).
+        if let Some(menu) = self.menu_rect {
+            if !menu.contains(x as f32, y as f32) {
+                self.close_menu();
+                return;
+            }
+        }
         let hit = self.hit_test(x as f32, y as f32);
         let on_top_panel = hit == Hit::Panel
             && (self.layout.capsule.contains(x as f32, y as f32)
@@ -1076,8 +1142,7 @@ impl App {
         }
         if self.is_top_zone(y) {
             // A top-strip click never becomes seek-back/fullscreen.
-            self.pending_left_click = None;
-            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK); }
+            self.last_left_click = None;
             if let Some((started, px, py)) = self.pending_top_click.take() {
                 let gap = started.elapsed().as_millis() as u64;
                 let dbl = unsafe { GetDoubleClickTime() } as u64;
@@ -1098,21 +1163,14 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         match id {
-            TIMER_PENDING_LEFT_CLICK => {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_PENDING_LEFT_CLICK);
-                }
-                if self.pending_left_click.take().is_some() {
-                    self.seek_relative(-self.settings.click_seek_seconds);
-                }
-            }
-            TIMER_RIGHT_HOLD => {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_RIGHT_HOLD);
-                }
-                if let Some(press) = &mut self.press {
-                    if press.button == Button::Right && !press.hold_engaged {
-                        press.hold_engaged = true;
+            TIMER_KEY_HOLD => {
+                unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
+                // Right arrow still held at the threshold: engage
+                // hold-speed, remember the speed to restore.
+                if let Some(state) = &mut self.right_key {
+                    if !state.engaged {
+                        state.engaged = true;
+                        state.prev_speed = self.speed;
                         let speed = self.settings.hold_speed;
                         self.set_speed(speed);
                     }
@@ -1138,7 +1196,7 @@ impl App {
             }
             TIMER_HIDE_UI => {
                 unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
-                if self.drag_mode == DragMode::None && !self.settings_open {
+                if self.drag_mode == DragMode::None && !self.settings_open && self.menu_rect.is_none() {
                     self.hide_ui();
                 }
             }
@@ -1151,13 +1209,25 @@ impl App {
         match vk {
             v if v == VK_SPACE.0 || v == VK_K.0 => self.toggle_pause(),
             v if v == VK_LEFT.0 => self.seek_relative(-self.settings.click_seek_seconds),
-            v if v == VK_RIGHT.0 => self.seek_relative(self.settings.click_seek_seconds),
+            v if v == VK_RIGHT.0 => {
+                // First press only (auto-repeat filtered in wnd_proc
+                // for this key): start the hold timer. Short press
+                // seeks on key-up; holding engages hold-speed.
+                if self.right_key.is_none() {
+                    self.right_key = Some(RightKeyState { engaged: false, prev_speed: self.speed });
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_KEY_HOLD, gesture::HOLD_THRESHOLD_MS as u32, None);
+                    }
+                }
+            }
             v if v == VK_UP.0 => self.adjust_volume(5.0),
             v if v == VK_DOWN.0 => self.adjust_volume(-5.0),
             v if v == VK_M.0 => self.toggle_mute(),
             v if v == VK_F.0 => self.toggle_fullscreen(),
             v if v == VK_ESCAPE.0 => {
-                if self.settings_open {
+                if self.menu_rect.is_some() {
+                    self.close_menu();
+                } else if self.settings_open {
                     self.toggle_settings();
                 } else if self.fullscreen {
                     self.toggle_fullscreen();
@@ -1173,6 +1243,29 @@ impl App {
         }
     }
 
+
+    fn on_key_up(&mut self, vk: u16) {
+        if vk == VK_RIGHT.0 {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
+            if let Some(state) = self.right_key.take() {
+                if state.engaged {
+                    self.set_speed(state.prev_speed);
+                } else {
+                    self.seek_relative(self.settings.click_seek_seconds);
+                }
+            }
+        }
+    }
+
+    /// Focus loss must not leave hold-speed stuck on.
+    fn on_focus_lost(&mut self) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
+        if let Some(state) = self.right_key.take() {
+            if state.engaged {
+                self.set_speed(state.prev_speed);
+            }
+        }
+    }
 
     // ---- glass UI ------------------------------------------------------
 
@@ -1195,6 +1288,12 @@ impl App {
             hover: self.hover,
             pressed: self.pressed_hit,
             hold_speed: self.settings.hold_speed,
+            thumb_size: self.settings.thumb_size,
+            show_filename: self.settings.show_filename,
+            show_file_size: self.settings.show_file_size,
+            sidebar_visible: self.settings.sidebar_visible,
+            fullscreen: self.fullscreen,
+            thumbs: &self.thumbs,
             click_seek_seconds: self.settings.click_seek_seconds,
             amf_frc_enabled: self.settings.amf_frc_enabled,
             has_file: self.current_file.is_some(),
@@ -1220,6 +1319,9 @@ impl App {
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         if self.settings_open {
             if let Some(panel) = &self.panel_settings { glass.draw_settings(panel, self.layout.settings, &snap); }
+        }
+        if let (Some(panel), Some(rect)) = (&self.panel_menu, self.menu_rect) {
+            glass.draw_menu(panel, rect, &snap);
         }
     }
 
@@ -1255,6 +1357,14 @@ impl App {
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_menu {
+            if let Some(rect) = self.menu_rect {
+                panel.set_offset(rect.x, rect.y);
+                panel.set_opacity(1.0);
+            } else {
+                panel.set_opacity(0.0);
+            }
         }
         unsafe { let _ = self.dcomp_device.Commit(); }
     }
@@ -1347,8 +1457,28 @@ impl App {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Hit {
+        // Context menu is topmost, even while the rest of the UI
+        // is in its auto-hidden state.
+        if let Some(menu) = self.menu_rect {
+            if menu.contains(x, y) {
+                return match ui::menu_item_at(menu, x, y, self.scale) {
+                    Some(i) => Hit::MenuItem(i),
+                    None => Hit::Panel,
+                };
+            }
+        }
         if !self.ui_visible {
             return Hit::Video;
+        }
+        // Sidebar left-edge drag handle (before sidebar items).
+        if self.settings.sidebar_visible {
+            let sb = self.layout.sidebar;
+            let handle_w = 10.0 * self.scale;
+            if x >= sb.x - handle_w / 2.0 && x < sb.x + handle_w / 2.0
+                && y >= sb.y && y < sb.bottom()
+            {
+                return Hit::SidebarResize;
+            }
         }
         // Window buttons: exact rects from ui::window_control_layout
         // (same geometry glass draws); gaps fall through to Panel,
@@ -1385,7 +1515,7 @@ impl App {
             if close_btn.contains(x, y) {
                 return Hit::SidebarClose;
             }
-            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len(), self.scale) {
+            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, self.playlist.len(), self.scale, self.settings.thumb_size.row_h()) {
                 return Hit::SidebarItem(i);
             }
             return Hit::Panel;
@@ -1464,6 +1594,14 @@ impl App {
                     self.current_index = self.playlist.iter().position(|i| &i.path == file);
                 }
             }
+            4 => {
+                self.settings.thumb_size = self.settings.thumb_size.next();
+                self.sidebar_scroll = ui::clamp_scroll(
+                    self.layout.sidebar, self.sidebar_scroll, self.playlist.len(), self.scale,
+                    self.settings.thumb_size.row_h());
+            }
+            5 => self.settings.show_filename = !self.settings.show_filename,
+            6 => self.settings.show_file_size = !self.settings.show_file_size,
             _ => {}
         }
         self.save_settings();
@@ -1479,6 +1617,9 @@ impl App {
         self.show_ui();
         self.pressed_hit = hit;
         match hit {
+            Hit::SidebarResize => {
+                self.drag_mode = DragMode::SidebarResize;
+            }
             Hit::Progress => {
                 self.drag_mode = DragMode::Progress;
                 self.drag_progress(x as f32);
@@ -1504,6 +1645,9 @@ impl App {
         self.drag_mode = DragMode::None;
         unsafe { let _ = ReleaseCapture(); }
         if was_drag {
+            if pressed == Hit::SidebarResize {
+                self.save_settings();
+            }
             self.redraw_ui();
             return true;
         }
@@ -1528,6 +1672,7 @@ impl App {
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
                 Hit::SettingsRow(row) => self.settings_row_activate(row),
+                Hit::MenuItem(i) => self.menu_activate(i),
                 Hit::WinMin => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
                 Hit::WinMax => self.toggle_maximize(),
                 Hit::WinClose => unsafe {
@@ -1580,7 +1725,25 @@ impl App {
         match self.drag_mode {
             DragMode::Progress => { self.drag_progress(x as f32); return; }
             DragMode::Volume => { self.drag_volume(x as f32); return; }
+            DragMode::SidebarResize => {
+                // 1:1 tracking (apple-design): width follows the
+                // pointer exactly, relayout live, persist on release.
+                let w = ui::sidebar_width_from_drag(self.width as f32, x as f32, self.scale);
+                if w != self.settings.sidebar_width_px {
+                    self.settings.sidebar_width_px = w;
+                    self.relayout();
+                }
+                return;
+            }
             DragMode::None => {}
+        }
+        // Resize cursor over the sidebar edge handle.
+        unsafe {
+            let hit = self.hit_test(x as f32, y as f32);
+            let cursor = if hit == Hit::SidebarResize { IDC_SIZEWE } else { IDC_ARROW };
+            if let Ok(c) = LoadCursorW(None, cursor) {
+                SetCursor(Some(c));
+            }
         }
         let hit = self.hit_test(x as f32, y as f32);
         if hit != self.hover {
@@ -1597,12 +1760,68 @@ impl App {
                 self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale,
                 self.playlist.len(),
                 self.scale,
+                self.settings.thumb_size.row_h(),
             );
             self.redraw_ui();
         } else if delta != 0 {
             self.adjust_volume((delta as f64 / 120.0) * 5.0);
             self.redraw_control();
         }
+    }
+
+    /// Queue thumbnail extraction for playlist items not yet in
+    /// memory (and not previously failed). Worker decodes off the
+    /// UI thread; results arrive via WM_THUMB_READY. Nothing is
+    /// written to disk.
+    fn request_thumbs(&mut self) {
+        if self.playlist.is_empty() {
+            return;
+        }
+        if self.thumb_worker.is_none() {
+            self.thumb_worker = Some(ThumbWorker::start(
+                self.paths.libmpv_dll(),
+                self.hwnd.0 as isize,
+                WM_THUMB_READY,
+            ));
+        }
+        if let Some(worker) = &self.thumb_worker {
+            for item in &self.playlist {
+                if !self.thumbs.contains_key(&item.path) && !self.thumb_failed.contains(&item.path) {
+                    worker.request(item.path.clone());
+                }
+            }
+        }
+    }
+
+    fn drain_thumbs(&mut self) {
+        let Some(worker) = &self.thumb_worker else { return };
+        let results = worker.drain();
+        if results.is_empty() {
+            return;
+        }
+        for (path, image) in results {
+            match image {
+                Some(img) => {
+                    // Memory cap: ~96MB of pixels; drop oldest-ish
+                    // entries (HashMap order) beyond the cap.
+                    let bytes: usize = self.thumbs.values().map(|t| t.bgra.len()).sum();
+                    if bytes > 96 * 1024 * 1024 {
+                        if let Some(old) = self.thumbs.keys().next().cloned() {
+                            self.thumbs.remove(&old);
+                        }
+                    }
+                    self.thumbs.insert(path, std::sync::Arc::new(ThumbPixels {
+                        width: img.width,
+                        height: img.height,
+                        bgra: img.bgra,
+                    }));
+                }
+                None => {
+                    self.thumb_failed.insert(path);
+                }
+            }
+        }
+        self.redraw_ui();
     }
 
     fn save_settings(&self) {
@@ -1741,7 +1960,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             app.relayout();
-            app.render_frame();
+            app.render_frame_forced();
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -1759,6 +1978,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MPV_EVENT => {
             app.drain_events();
+            LRESULT(0)
+        }
+        WM_THUMB_READY => {
+            app.drain_thumbs();
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            app.on_focus_lost();
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1822,10 +2049,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // for seek/volume so holding the key keeps stepping.
             let repeat = (lparam.0 >> 30) & 1 == 1;
             let vk = wparam.0 as u16;
-            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0);
+            // VK_RIGHT repeat is ignored: hold detection is timer-based.
+            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
             if !(repeat && toggle_key) {
                 app.on_key(vk);
             }
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            app.on_key_up(wparam.0 as u16);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1884,7 +2116,7 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         };
         if let Err(err) = app.init_mpv(file) {
             let log = app.paths.logs.join("app.log");
-            let _ = std::fs::write(&log, format!("libmpv init failed: {err}\n"));
+            glass::append_log(&log, &format!("libmpv init failed: {err}"));
             app.set_title(&format!("libmpv 初始化失败：{err}"));
         }
         app.apply_panel_offsets();

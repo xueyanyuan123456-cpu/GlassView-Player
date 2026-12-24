@@ -11,6 +11,8 @@ mod settings;
 mod app;
 #[cfg(windows)]
 mod glass;
+#[cfg(windows)]
+mod thumbs;
 
 use paths::PortablePaths;
 use settings::Settings;

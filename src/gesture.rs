@@ -2,16 +2,21 @@
 //!
 //! Kept free of Win32 types so the conflict-prone rules (click vs
 //! double-click vs hold) are unit-testable on any host:
-//! - Left short click: seek back (delayed by the system double-click
-//!   time so a second click can turn it into fullscreen instead).
-//! - Left double click: fullscreen toggle.
+//! Mouse (user rules, build #7 feedback):
+//! - Left click on video: play/pause toggle, immediately on release.
+//! - Left double click: fullscreen toggle; the first click's pause
+//!   toggle is undone so playback state does not flip twice.
+//! - Right click on video: context menu.
 //! - Middle click / Space: pause toggle.
-//! - Right short click: seek forward.
-//! - Right hold (>= HOLD_THRESHOLD_MS): hold-speed while held, restore
-//!   on release. No context menu this stage, so no menu conflict.
-//! - Dragging beyond MOVE_TOLERANCE_PX cancels click actions.
+//! - Dragging beyond MOVE_TOLERANCE_PX moves the window instead
+//!   (windowed) and cancels the click.
+//!
+//! Keyboard:
+//! - Right arrow short press: seek forward; held >= HOLD_THRESHOLD_MS:
+//!   hold-speed while held, restore previous speed on release.
+//! - Left arrow: seek back.
 
-/// Press duration at/after which a right-button press becomes a hold.
+/// Hold duration at/after which a right-arrow press becomes hold-speed.
 pub const HOLD_THRESHOLD_MS: u64 = 400;
 /// Movement (px, either axis) beyond which a press is a drag, not a click.
 pub const MOVE_TOLERANCE_PX: i32 = 8;
@@ -33,11 +38,8 @@ pub struct Press {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
-    SeekBack,
-    SeekForward,
     TogglePause,
-    /// Right button held long enough: hold-speed is (or was) active.
-    HoldSpeed,
+    ContextMenu,
     /// Dragged too far or otherwise not a click: do nothing.
     Ignored,
 }
@@ -54,15 +56,8 @@ pub fn classify(press: Press) -> Gesture {
         return Gesture::Ignored;
     }
     match press.button {
-        Button::Left => Gesture::SeekBack,
-        Button::Middle => Gesture::TogglePause,
-        Button::Right => {
-            if press.duration_ms >= HOLD_THRESHOLD_MS {
-                Gesture::HoldSpeed
-            } else {
-                Gesture::SeekForward
-            }
-        }
+        Button::Left | Button::Middle => Gesture::TogglePause,
+        Button::Right => Gesture::ContextMenu,
     }
 }
 
@@ -106,26 +101,19 @@ mod tests {
     }
 
     #[test]
-    fn left_short_click_seeks_back() {
-        assert_eq!(classify(press(Button::Left, 80, 0, 0)), Gesture::SeekBack);
+    fn left_click_toggles_pause() {
+        assert_eq!(classify(press(Button::Left, 80, 0, 0)), Gesture::TogglePause);
     }
 
     #[test]
-    fn right_short_click_seeks_forward() {
-        assert_eq!(
-            classify(press(Button::Right, HOLD_THRESHOLD_MS - 1, 0, 0)),
-            Gesture::SeekForward
-        );
+    fn right_click_opens_context_menu() {
+        assert_eq!(classify(press(Button::Right, 80, 0, 0)), Gesture::ContextMenu);
+        // Even a long right press is the menu now; hold-speed moved
+        // to the right-arrow key.
+        assert_eq!(classify(press(Button::Right, 5000, 0, 0)), Gesture::ContextMenu);
     }
 
-    #[test]
-    fn right_hold_is_hold_speed() {
-        assert_eq!(
-            classify(press(Button::Right, HOLD_THRESHOLD_MS, 0, 0)),
-            Gesture::HoldSpeed
-        );
-        assert_eq!(classify(press(Button::Right, 5000, 2, -2)), Gesture::HoldSpeed);
-    }
+
 
     #[test]
     fn middle_click_pauses() {

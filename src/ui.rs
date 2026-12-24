@@ -57,7 +57,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 300.0;
+pub const SETTINGS_H: f32 = 452.0; // header 48 + 7 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -211,6 +211,8 @@ pub enum Hit {
     SidebarSort,
     SidebarClose,
     SettingsRow(usize),
+    MenuItem(usize),
+    SidebarResize,
     WinMin,
     WinMax,
     WinClose,
@@ -220,16 +222,18 @@ pub enum Hit {
 // Base (scale = 1) row metrics; multiply by scale at use sites,
 // or use the *_px helpers. `scroll_px` values are physical pixels.
 pub const SIDEBAR_HEADER_H: f32 = 64.0;
+#[allow(dead_code)] // medium-row reference height, used by tests
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 4; // hold speed, click seek, amf_frc, sort
+pub const SETTINGS_ROWS: usize = 7; // hold speed, seek, amf_frc, sort, thumb size, filename, file size
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
 }
-pub fn sidebar_item_h(scale: f32) -> f32 {
-    SIDEBAR_ITEM_H * sane_scale(scale)
+/// Row height for a thumbnail-size setting (logical row_h from settings).
+pub fn sidebar_row_h(row_h_logical: f32, scale: f32) -> f32 {
+    row_h_logical.max(40.0) * sane_scale(scale)
 }
 pub fn settings_header_h(scale: f32) -> f32 {
     SETTINGS_HEADER_H * sane_scale(scale)
@@ -245,6 +249,7 @@ pub fn sidebar_item_at(
     py: f32,
     count: usize,
     scale: f32,
+    row_h_logical: f32,
 ) -> Option<usize> {
     let header = sidebar_header_h(scale);
     if !sidebar.contains(px, py) || py < sidebar.y + header {
@@ -254,7 +259,7 @@ pub fn sidebar_item_at(
     if rel < 0.0 {
         return None;
     }
-    let idx = (rel / sidebar_item_h(scale)) as usize;
+    let idx = (rel / sidebar_row_h(row_h_logical, scale)) as usize;
     if idx < count {
         Some(idx)
     } else {
@@ -269,8 +274,9 @@ pub fn scroll_to_visible(
     index: usize,
     count: usize,
     scale: f32,
+    row_h_logical: f32,
 ) -> f32 {
-    let item_h = sidebar_item_h(scale);
+    let item_h = sidebar_row_h(row_h_logical, scale);
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
     let max_scroll = ((count as f32 * item_h) - view_h).max(0.0);
     let top = index as f32 * item_h;
@@ -284,10 +290,65 @@ pub fn scroll_to_visible(
     s.clamp(0.0, max_scroll)
 }
 
-pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32) -> f32 {
+pub fn clamp_scroll(sidebar: Rect, scroll_px: f32, count: usize, scale: f32, row_h_logical: f32) -> f32 {
     let view_h = (sidebar.h - sidebar_header_h(scale)).max(0.0);
-    let max_scroll = ((count as f32 * sidebar_item_h(scale)) - view_h).max(0.0);
+    let max_scroll = ((count as f32 * sidebar_row_h(row_h_logical, scale)) - view_h).max(0.0);
     scroll_px.clamp(0.0, max_scroll)
+}
+
+// ---- context menu ------------------------------------------------------
+
+pub const MENU_W: f32 = 248.0;
+pub const MENU_ITEM_H: f32 = 40.0;
+pub const MENU_PAD: f32 = 8.0;
+pub const MENU_ITEMS: usize = 10;
+
+pub fn menu_height(scale: f32) -> f32 {
+    (MENU_PAD * 2.0 + MENU_ITEM_H * MENU_ITEMS as f32) * sane_scale(scale)
+}
+
+/// Menu rect anchored at the click point, clamped inside the client
+/// area (flips left/up near the right/bottom edges).
+pub fn menu_rect(client_w: f32, client_h: f32, x: f32, y: f32, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    let w = MENU_W * s;
+    let h = menu_height(s);
+    let margin = 8.0 * s;
+    let mut mx = x;
+    let mut my = y;
+    if mx + w > client_w - margin {
+        mx = (x - w).max(margin);
+    }
+    if my + h > client_h - margin {
+        my = (client_h - margin - h).max(margin);
+    }
+    Rect::new(mx.max(margin), my.max(margin), w, h)
+}
+
+pub fn menu_item_at(menu: Rect, px: f32, py: f32, scale: f32) -> Option<usize> {
+    if !menu.contains(px, py) {
+        return None;
+    }
+    let s = sane_scale(scale);
+    let rel = py - menu.y - MENU_PAD * s;
+    if rel < 0.0 {
+        return None;
+    }
+    let idx = (rel / (MENU_ITEM_H * s)) as usize;
+    if idx < MENU_ITEMS {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Sidebar width from a drag of its left edge: logical px, clamped
+/// to the settings range. `edge_x` is the pointer x (physical),
+/// `client_w` physical, margin applied on the right.
+pub fn sidebar_width_from_drag(client_w: f32, edge_x: f32, scale: f32) -> u32 {
+    let s = sane_scale(scale);
+    let logical = (client_w - PANEL_MARGIN * s - edge_x) / s;
+    logical.round().clamp(220.0, 640.0) as u32
 }
 
 // ---- folder playlist ---------------------------------------------------
@@ -527,14 +588,14 @@ mod tests {
     #[test]
     fn sidebar_hit_and_scroll() {
         let sb = Rect::new(1000.0, 76.0, 340.0, 600.0);
-        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 5.0, 20, 1.0), Some(0));
-        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 80.0, 20, 1.0), None); // header
-        assert_eq!(sidebar_item_at(sb, 0.0, 100.0, 300.0, 20, 1.0), None); // outside
-        let s = scroll_to_visible(sb, 0.0, 19, 20, 1.0);
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 76.0 + SIDEBAR_HEADER_H + 5.0, 20, 1.0, SIDEBAR_ITEM_H), Some(0));
+        assert_eq!(sidebar_item_at(sb, 0.0, 1100.0, 80.0, 20, 1.0, SIDEBAR_ITEM_H), None); // header
+        assert_eq!(sidebar_item_at(sb, 0.0, 100.0, 300.0, 20, 1.0, SIDEBAR_ITEM_H), None); // outside
+        let s = scroll_to_visible(sb, 0.0, 19, 20, 1.0, SIDEBAR_ITEM_H);
         assert!(s > 0.0);
-        assert_eq!(sidebar_item_at(sb, s, 1100.0, sb.bottom() - 5.0, 20, 1.0), Some(19));
-        assert_eq!(clamp_scroll(sb, 1e9, 20, 1.0), s);
-        assert_eq!(clamp_scroll(sb, -5.0, 20, 1.0), 0.0);
+        assert_eq!(sidebar_item_at(sb, s, 1100.0, sb.bottom() - 5.0, 20, 1.0, SIDEBAR_ITEM_H), Some(19));
+        assert_eq!(clamp_scroll(sb, 1e9, 20, 1.0, SIDEBAR_ITEM_H), s);
+        assert_eq!(clamp_scroll(sb, -5.0, 20, 1.0, SIDEBAR_ITEM_H), 0.0);
     }
 
     #[test]
@@ -543,18 +604,38 @@ mod tests {
         let sb = Rect::new(2000.0, 152.0, 680.0, 1200.0);
         let header = sidebar_header_h(2.0);
         assert_eq!(header, SIDEBAR_HEADER_H * 2.0);
-        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + 10.0, 20, 2.0), Some(0));
+        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + 10.0, 20, 2.0, SIDEBAR_ITEM_H), Some(0));
         assert_eq!(
-            sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + sidebar_item_h(2.0) + 10.0, 20, 2.0),
+            sidebar_item_at(sb, 0.0, 2200.0, sb.y + header + SIDEBAR_ITEM_H * 2.0 + 10.0, 20, 2.0, SIDEBAR_ITEM_H),
             Some(1)
         );
-        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header - 2.0, 20, 2.0), None);
-        let s = scroll_to_visible(sb, 0.0, 19, 20, 2.0);
-        assert_eq!(sidebar_item_at(sb, s, 2200.0, sb.bottom() - 10.0, 20, 2.0), Some(19));
-        assert_eq!(clamp_scroll(sb, 1e9, 20, 2.0), s);
+        assert_eq!(sidebar_item_at(sb, 0.0, 2200.0, sb.y + header - 2.0, 20, 2.0, SIDEBAR_ITEM_H), None);
+        let s = scroll_to_visible(sb, 0.0, 19, 20, 2.0, SIDEBAR_ITEM_H);
+        assert_eq!(sidebar_item_at(sb, s, 2200.0, sb.bottom() - 10.0, 20, 2.0, SIDEBAR_ITEM_H), Some(19));
+        assert_eq!(clamp_scroll(sb, 1e9, 20, 2.0, SIDEBAR_ITEM_H), s);
         // Bad scale values fall back to 1.0.
         assert_eq!(sane_scale(0.0), 1.0);
         assert_eq!(sane_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn menu_clamps_inside_client() {
+        let m = menu_rect(1600.0, 900.0, 1550.0, 850.0, 1.0);
+        assert!(m.right() <= 1600.0 && m.bottom() <= 900.0);
+        assert_eq!(menu_item_at(m, m.x + 10.0, m.y + MENU_PAD + 5.0, 1.0), Some(0));
+        assert_eq!(menu_item_at(m, m.x + 10.0, m.bottom() - MENU_PAD - 5.0, 1.0), Some(MENU_ITEMS - 1));
+        assert_eq!(menu_item_at(m, 0.0, 0.0, 1.0), None);
+        let m2 = menu_rect(1600.0, 900.0, 100.0, 100.0, 1.0);
+        assert_eq!((m2.x, m2.y), (100.0, 100.0));
+    }
+
+    #[test]
+    fn sidebar_drag_width_clamps() {
+        // client 1600, margin 20: edge at 1240 -> width 340 logical.
+        assert_eq!(sidebar_width_from_drag(1600.0, 1240.0, 1.0), 340);
+        assert_eq!(sidebar_width_from_drag(1600.0, 1590.0, 1.0), 220);
+        assert_eq!(sidebar_width_from_drag(1600.0, 0.0, 1.0), 640);
+        assert_eq!(sidebar_width_from_drag(3200.0, 2480.0, 2.0), 340);
     }
 
     #[test]
