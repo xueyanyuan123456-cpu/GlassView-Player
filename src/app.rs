@@ -339,6 +339,9 @@ impl App {
             "log-file",
             &self.paths.logs.join("mpv.log").to_string_lossy(),
         );
+        // Keep the log quiet: default verbosity wrote >1000 lines in
+        // ~80s of playback (user ProcMon check). Warnings/errors only.
+        set_option(&api, handle, "msg-level", "all=warn");
         set_option(
             &api,
             handle,
