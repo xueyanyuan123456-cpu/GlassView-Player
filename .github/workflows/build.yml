@@ -25,15 +25,11 @@ jobs:
         env:
           GV_BUILD_ID: build-${{ github.run_number }}
 
-      - name: Fetch pinned libmpv 0.42.0
-        shell: pwsh
-        run: .\scripts\fetch-libmpv.ps1 -OutDir dist\GlassView-Player
-
       - name: Assemble portable package
         shell: pwsh
         run: |
-          Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe dist\GlassView-Player\GlassView-Player.exe
           New-Item -ItemType Directory -Force dist\GlassView-Player\data\config, dist\GlassView-Player\data\cache, dist\GlassView-Player\data\logs, dist\GlassView-Player\data\watch-later | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe dist\GlassView-Player\GlassView-Player.exe
           Compress-Archive -Path dist\GlassView-Player -DestinationPath dist\GlassView-Player-portable.zip
 
       - name: Upload portable zip
