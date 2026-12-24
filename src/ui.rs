@@ -198,7 +198,33 @@ pub fn window_control_layout(bar: Rect, scale: f32) -> WindowLayout {
 /// equivalent, in the sidebar header.
 pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
-    Rect::new(sidebar.right() - 134.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s)
+    // Wide pill with star + label: a bare 36px star in the
+    // header was not discoverable as the favorites entry
+    // (build #22: user reported favorites mode missing).
+    Rect::new(sidebar.right() - 180.0 * s, sidebar.y + 14.0 * s, 82.0 * s, 36.0 * s)
+}
+
+/// Settings row rect (panel-local or client, matching `settings`),
+/// shared by drawing and hit testing so they can never disagree.
+pub fn settings_row_rect(settings: Rect, row: usize, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    Rect::new(
+        settings.x + 12.0 * s,
+        settings.y + settings_header_h(s) + row as f32 * settings_row_h(s) + 4.0 * s,
+        settings.w - 24.0 * s,
+        settings_row_h(s) - 8.0 * s,
+    )
+}
+
+pub fn settings_row_at(settings: Rect, px: f32, py: f32, scale: f32) -> Option<usize> {
+    (0..SETTINGS_ROWS).find(|&row| {
+        let r = settings_row_rect(settings, row, scale);
+        // Hit band is the full row pitch, not just the drawn pill,
+        // so gaps between rows still belong to the nearest row.
+        py >= r.y - 4.0 * sane_scale(scale)
+            && py < r.y - 4.0 * sane_scale(scale) + settings_row_h(scale)
+            && px >= settings.x && px < settings.right()
+    })
 }
 
 pub fn sidebar_header_buttons(sidebar: Rect, scale: f32) -> (Rect, Rect) {
@@ -603,7 +629,7 @@ pub fn sidebar_scroll_from_thumb_top(
 pub const MENU_W: f32 = 248.0;
 pub const MENU_ITEM_H: f32 = 40.0;
 pub const MENU_PAD: f32 = 8.0;
-pub const MENU_ITEMS: usize = 11;
+pub const MENU_ITEMS: usize = 13;
 
 pub fn menu_height(scale: f32) -> f32 {
     (MENU_PAD * 2.0 + MENU_ITEM_H * MENU_ITEMS as f32) * sane_scale(scale)
@@ -697,15 +723,7 @@ pub fn route_click(
             return ClickRoute::SettingsClose;
         }
         if settings.contains(px, py) {
-            let s = sane_scale(scale);
-            let rel = py - settings.y - SETTINGS_HEADER_H * s;
-            let row = if rel >= 0.0 {
-                let r = (rel / (SETTINGS_ROW_H * s)) as usize;
-                if r < SETTINGS_ROWS { Some(r) } else { None }
-            } else {
-                None
-            };
-            return ClickRoute::Settings(row);
+            return ClickRoute::Settings(settings_row_at(settings, px, py, scale));
         }
         return ClickRoute::SettingsDismiss;
     }
@@ -1157,6 +1175,25 @@ mod tests {
             route_click(Some(menu2), Some(settings2), menu2.x + menu2.w / 2.0, cy, s),
             ClickRoute::MenuItem(8)
         );
+    }
+
+    #[test]
+    fn settings_row_centers_hit_their_own_row() {
+        // Draw/hit share settings_row_rect: every drawn row center
+        // must route to its own index at every DPI scale (build
+        // #22 log: clicks meant for amf_frc row 2 landed on
+        // thumbnail row 4 in the user's report).
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let settings = Rect::new(0.0, 0.0, SETTINGS_W * scale, SETTINGS_H * scale);
+            for row in 0..SETTINGS_ROWS {
+                let r = settings_row_rect(settings, row, scale);
+                assert_eq!(
+                    route_click(None, Some(settings), r.x + r.w / 2.0, r.y + r.h / 2.0, scale),
+                    ClickRoute::Settings(Some(row)),
+                    "scale {scale} row {row}"
+                );
+            }
+        }
     }
 
     #[test]

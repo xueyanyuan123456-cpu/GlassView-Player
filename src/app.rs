@@ -76,7 +76,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
+    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -176,6 +176,10 @@ struct App {
     glass: Option<GlassRenderer>,
     panel_control: Option<Panel>,
     panel_sidebar: Option<Panel>,
+    /// Sidebar rows in an overscan content layer under a
+    /// clipping parent: scroll animates the child offset on
+    /// the compositor, redraws only on rebase/thumb arrival.
+    panel_sidebar_content: Option<Panel>,
     panel_capsule: Option<Panel>,
     panel_favorite: Option<Panel>,
     panel_window: Option<Panel>,
@@ -203,7 +207,13 @@ struct App {
     layout: Layout,
     playlist: Vec<PlaylistItem>,
     current_index: Option<usize>,
+    /// Scroll target (wheel/autoscroll/drag destination).
     sidebar_scroll: f32,
+    /// Scroll value currently presented (animation in flight).
+    sidebar_scroll_display: f32,
+    /// Scroll offset the content buffer was drawn for.
+    sidebar_scroll_base: f32,
+    sidebar_scroll_anim: Option<AnimState>,
     /// Pointer offset inside the scrollbar thumb while dragging it
     /// (grab point respected: thumb never snaps to pointer center
     /// unless the track itself was pressed).
@@ -385,6 +395,24 @@ fn error_text(api: &MpvApi, code: i32) -> String {
         .into_owned()
 }
 
+/// Sidebar list viewport (below header, above bottom inset).
+fn sidebar_content_rect(sidebar: ui::Rect, scale: f32) -> ui::Rect {
+    let s = ui::sane_scale(scale);
+    ui::Rect::new(
+        sidebar.x,
+        sidebar.y + ui::sidebar_header_h(s),
+        sidebar.w,
+        (sidebar.h - ui::sidebar_header_h(s) - 8.0 * s).max(2.0),
+    )
+}
+
+/// Overscan above/below the viewport in the content buffer:
+/// one big wheel step (72 * 5x multiplier) fits inside, so
+/// normal scrolling never rebases mid-animation.
+fn sidebar_overscan(scale: f32) -> f32 {
+    480.0 * ui::sane_scale(scale)
+}
+
 impl App {
     fn new(hwnd: HWND, paths: PortablePaths, settings: Settings) -> windows::core::Result<Self> {
         let mut device: Option<ID3D11Device> = None;
@@ -481,6 +509,26 @@ impl App {
             }
         };
         let panel_control = make_panel("control", layout.control_bar);
+        // Content layer first (below the frame): rows slide
+        // under the glass frame/header via DComp offset.
+        let content_rect = sidebar_content_rect(layout.sidebar, scale);
+        let panel_sidebar_content = match glass::create_panel_clipped(
+            &dcomp_device, &factory, &device, &root_visual, content_rect,
+            content_rect.h + sidebar_overscan(scale) * 2.0,
+            "sidebar-content", log_path.clone(),
+        ) {
+            Ok(panel) => {
+                glass::append_log(&log_path, &format!(
+                    "panel sidebar-content created visual3_ok={} viewport={:.0}x{:.0} overscan={:.0}",
+                    panel.visual3_ok(), content_rect.w, content_rect.h, sidebar_overscan(scale)));
+                panel.set_offset(0.0, -sidebar_overscan(scale));
+                Some(panel)
+            }
+            Err(e) => {
+                glass::append_log(&log_path, &format!("panel sidebar-content creation failed: {e}"));
+                None
+            }
+        };
         let panel_sidebar = make_panel("sidebar", layout.sidebar);
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
@@ -490,6 +538,12 @@ impl App {
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
         if !settings.sidebar_visible {
+            if let Some(panel) = &panel_sidebar_content {
+                panel.set_parent_offset(
+                    layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale,
+                    content_rect.y);
+                panel.set_parent_opacity(0.0);
+            }
             if let Some(panel) = &panel_sidebar {
                 panel.set_offset(layout.sidebar.x + layout.sidebar.w + ui::PANEL_MARGIN * scale, layout.sidebar.y);
                 panel.set_opacity(0.0);
@@ -498,6 +552,10 @@ impl App {
         if let Err(e) = dcomp_device.commit() {
             glass::append_log(&log_path, &format!("dcomp initial Commit failed: {e}"));
         }
+        glass::append_log(&log_path, &format!(
+            "favorites loaded count={} file={}",
+            FavoritesStore::load(&paths.favorites_file()).count(),
+            paths.favorites_file().display()));
 
         Ok(Self {
             paths: paths.clone(),
@@ -513,6 +571,7 @@ impl App {
             glass,
             panel_control,
             panel_sidebar,
+            panel_sidebar_content,
             panel_capsule,
             panel_favorite,
             panel_window,
@@ -527,6 +586,9 @@ impl App {
             playlist: Vec::new(),
             current_index: None,
             sidebar_scroll: 0.0,
+            sidebar_scroll_display: 0.0,
+            sidebar_scroll_base: 0.0,
+            sidebar_scroll_anim: None,
             sidebar_scroll_grab_offset: 0.0,
             hover: Hit::None,
             pressed_hit: Hit::None,
@@ -706,7 +768,7 @@ impl App {
                 &api,
                 handle,
                 "vf",
-                &format!("amf_frc=profile={}", self.settings.amf_frc_profile),
+                &format!("@amf:amf_frc=profile={}", self.settings.amf_frc_profile),
             );
         }
 
@@ -1044,6 +1106,8 @@ impl App {
                 _ => dash(),
             }),
             ("音视频同步".into(), avsync),
+            ("视频滤镜".into(), self.get_property_string("vf")
+                .filter(|v| !v.is_empty()).unwrap_or_else(dash)),
             ("音频滤镜".into(), self.get_property_string("af").unwrap_or_else(dash)),
             ("缓存".into(), cache),
         ]
@@ -1132,8 +1196,20 @@ impl App {
         }
         self.current_file = Some(file);
         self.thumb_window_key = None;
+        self.sync_sidebar_scroll(true);
         self.request_thumbs();
+        // Favorite button opacity was pinned 0 at startup (no
+        // file yet) and show_ui() early-returns while the UI is
+        // already visible, so it never came back (build #22:
+        // favorites mode looked unimplemented - the button was
+        // simply invisible). Re-apply offsets on every load.
+        self.apply_panel_offsets();
         self.show_ui();
+        self.log(&format!(
+            "favorite button visible={} rect=({:.0},{:.0},{:.0}x{:.0}) favorites={} mode={}",
+            self.ui_visible, self.layout.favorite_btn.x, self.layout.favorite_btn.y,
+            self.layout.favorite_btn.w, self.layout.favorite_btn.h,
+            self.favorites.count(), self.favorites_mode));
         self.redraw_ui();
         self.set_title(&format!("{name} - GlassView Player"));
     }
@@ -1445,7 +1521,15 @@ impl App {
                 }
             }
         }
+        let content_rect = sidebar_content_rect(self.layout.sidebar, self.scale);
+        if let Some(panel) = &mut self.panel_sidebar_content {
+            if let Err(e) = panel.resize_clipped(
+                content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0) {
+                glass::append_log(&log_path, &format!("panel sidebar-content ResizeBuffers failed: {e}"));
+            }
+        }
         self.apply_panel_offsets();
+        self.sync_sidebar_scroll(true);
         self.request_thumbs();
         self.redraw_ui();
     }
@@ -1921,7 +2005,9 @@ impl App {
             7 => ("toggle_playback_mode", true),
             8 => ("settings", false),
             9 => ("toggle_fullscreen", false),
-            10 => ("exit", false),
+            10 => ("toggle_favorite", true),
+            11 => ("toggle_favorites_mode", false),
+            12 => ("exit", false),
             _ => ("unknown", false),
         };
         if !keep_open {
@@ -1938,7 +2024,9 @@ impl App {
             7 => self.toggle_playback_mode(),
             8 => self.toggle_settings(),
             9 => self.toggle_fullscreen(),
-            10 => unsafe {
+            10 => self.toggle_favorite_current(),
+            11 => self.toggle_favorites_mode(),
+            12 => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             _ => {}
@@ -2169,6 +2257,10 @@ impl App {
                     self.toggle_fullscreen();
                 }
             }
+            v if v == VK_D.0 && ctrl => {
+                self.log("favorite toggle via Ctrl+D");
+                self.toggle_favorite_current();
+            }
             v if v == VK_TAB.0 || v == VK_L.0 => self.toggle_sidebar(),
             v if v == VK_S.0 => self.toggle_settings(),
             v if v == VK_O.0 => {
@@ -2303,7 +2395,7 @@ impl App {
             playlist: &self.playlist,
             current_index: self.current_index,
             sort_label: ui::sort_label(self.settings.sidebar_sort),
-            scroll_px: self.sidebar_scroll,
+            scroll_px: self.sidebar_display_scroll(),
             hover: self.hover,
             pressed: self.pressed_hit,
             hold_speed: self.settings.hold_speed,
@@ -2346,6 +2438,10 @@ impl App {
         };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+        if let Some(panel) = &self.panel_sidebar_content {
+            glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
+                self.sidebar_scroll_base, sidebar_overscan(self.scale));
+        }
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
         if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
@@ -2364,12 +2460,96 @@ impl App {
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
     }
 
-    /// Sidebar-only redraw for scroll/thumb-result ticks: repainting
-    /// every panel per thumbnail made large folders crawl.
-    fn redraw_sidebar(&self) {
+    fn redraw_sidebar_frame(&self) {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
+    }
+
+    fn redraw_sidebar_content(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_sidebar_content {
+            glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
+                self.sidebar_scroll_base, sidebar_overscan(self.scale));
+        }
+    }
+
+    fn redraw_sidebar(&self) {
+        self.redraw_sidebar_content();
+        self.redraw_sidebar_frame();
+    }
+
+    fn sidebar_display_scroll(&self) -> f32 {
+        self.sidebar_scroll_anim
+            .map(|a| a.current())
+            .unwrap_or(self.sidebar_scroll_display)
+    }
+
+    fn set_content_offset(&self) {
+        if let Some(panel) = &self.panel_sidebar_content {
+            panel.set_offset(0.0,
+                -(sidebar_overscan(self.scale)
+                    + (self.sidebar_display_scroll() - self.sidebar_scroll_base)));
+        }
+        self.commit_dcomp("sidebar scroll offset");
+    }
+
+    /// Pin display=target; rebase the content buffer when the
+    /// target leaves the overscan window (or when forced).
+    fn sync_sidebar_scroll(&mut self, force_rebase: bool) {
+        self.sidebar_scroll_anim = None;
+        self.sidebar_scroll_display = self.sidebar_scroll;
+        let over = sidebar_overscan(self.scale);
+        if force_rebase || (self.sidebar_scroll - self.sidebar_scroll_base).abs() > over - 40.0 * self.scale {
+            self.sidebar_scroll_base = self.sidebar_scroll;
+            self.redraw_sidebar_content();
+        }
+        self.set_content_offset();
+        self.redraw_sidebar_frame();
+    }
+
+    /// Native scroll: wheel retargets a DComp offset animation
+    /// (compositor interpolates at refresh rate, zero D2D per
+    /// frame); autoscroll/drag set the offset directly (1:1
+    /// with the pointer, no easing lag - gestures skill).
+    /// Redraw happens only on rebase or thumbnail arrival.
+    fn set_sidebar_scroll(&mut self, target: f32, animate: bool) {
+        let target = ui::clamp_scroll(
+            self.layout.sidebar, target, &self.sidebar_row_heights, self.scale);
+        if (target - self.sidebar_scroll).abs() < 0.01 && self.sidebar_scroll_anim.is_none() {
+            return;
+        }
+        self.sidebar_scroll = target;
+        self.request_thumbs();
+        let over = sidebar_overscan(self.scale);
+        if !animate {
+            self.sync_sidebar_scroll(false);
+            return;
+        }
+        let from = self.sidebar_display_scroll();
+        // Rebase first if either end leaves the buffer, keeping
+        // the presented position identical across the redraw.
+        if (target - self.sidebar_scroll_base).abs() > over - 40.0 * self.scale
+            || (from - self.sidebar_scroll_base).abs() > over - 40.0 * self.scale {
+            self.sidebar_scroll_base =
+                target - (target - from).signum() * over * 0.35;
+            self.redraw_sidebar_content();
+            self.sidebar_scroll_display = from;
+            self.set_content_offset();
+        }
+        let dist = (target - from).abs();
+        let duration = (150.0 + dist * 0.12).min(300.0) as u32;
+        if let Some(panel) = &self.panel_sidebar_content {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                -(over + (from - self.sidebar_scroll_base)),
+                -(over + (target - self.sidebar_scroll_base)),
+                duration, &self.paths.logs.join("app.log"));
+        }
+        self.sidebar_scroll_anim = Some(AnimState {
+            started: Instant::now(), from, to: target, duration_ms: duration });
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        self.redraw_sidebar_frame();
     }
 
     fn apply_panel_offsets(&self) {
@@ -2395,6 +2575,15 @@ impl App {
             panel.set_offset(x, self.layout.sidebar.y);
             panel.set_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
         }
+        if let Some(panel) = &self.panel_sidebar_content {
+            let x = if self.settings.sidebar_visible {
+                self.layout.sidebar.x
+            } else {
+                self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale
+            };
+            panel.set_parent_offset(x, sidebar_content_rect(self.layout.sidebar, self.scale).y);
+            panel.set_parent_opacity(if self.settings.sidebar_visible && self.ui_visible { 1.0 } else { 0.0 });
+        }
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
@@ -2417,6 +2606,15 @@ impl App {
     fn show_ui(&mut self) {
         unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 2600, None); }
         if self.ui_visible {
+            // Already visible: still re-pin the favorite button
+            // (its opacity depends on current_file, which may
+            // have just appeared - build #22 invisible star).
+            if self.current_file.is_some() {
+                if let Some(panel) = &self.panel_favorite {
+                    panel.set_opacity(1.0);
+                }
+                self.commit_dcomp("favorite button pin");
+            }
             return;
         }
         self.ui_visible = true;
@@ -2446,6 +2644,11 @@ impl App {
             if let Some(panel) = &self.panel_sidebar {
                 glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
+            if let Some(panel) = &self.panel_sidebar_content {
+                if let Some(parent) = &panel.parent {
+                    glass::animate(&self.dcomp_device, parent, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                }
+            }
         }
         self.redraw_ui();
     }
@@ -2472,6 +2675,11 @@ impl App {
         if let Some(panel) = &self.panel_sidebar {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
+        if let Some(panel) = &self.panel_sidebar_content {
+            if let Some(parent) = &panel.parent {
+                glass::animate(&self.dcomp_device, parent, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
+        }
         if let Some(panel) = &self.panel_favorite {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
@@ -2492,6 +2700,14 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
                 if self.settings.sidebar_visible { 0.0 } else { 1.0 },
                 if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+        }
+        if let Some(panel) = &self.panel_sidebar_content {
+            if let Some(parent) = &panel.parent {
+                glass::animate(&self.dcomp_device, parent, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+                glass::animate(&self.dcomp_device, parent, AnimProp::Opacity,
+                    if self.settings.sidebar_visible { 0.0 } else { 1.0 },
+                    if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+            }
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
         self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
@@ -2591,13 +2807,13 @@ impl App {
                 return Hit::SidebarClose;
             }
             if let Some((_track, _thumb, hit_track)) = ui::sidebar_scrollbar(
-                sb, self.sidebar_scroll, &self.sidebar_row_heights, self.scale,
+                sb, self.sidebar_display_scroll(), &self.sidebar_row_heights, self.scale,
             ) {
                 if hit_track.contains(x, y) {
                     return Hit::SidebarScrollbar;
                 }
             }
-            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_scroll, x, y, &self.sidebar_row_heights, self.scale) {
+            if let Some(i) = ui::sidebar_item_at(sb, self.sidebar_display_scroll(), x, y, &self.sidebar_row_heights, self.scale) {
                 return Hit::SidebarItem(i);
             }
             return Hit::Panel;
@@ -2668,6 +2884,38 @@ impl App {
         self.redraw_control();
     }
 
+    /// Toggle amf_frc with a labeled filter. The old disable
+    /// sent `vf clr` with NO argument; mpv requires the
+    /// argument always (`vf clr ""`), so the command was
+    /// rejected and the filter stayed on (build #22: smooth
+    /// when enabled, impossible to turn off). Labeled del +
+    /// vf readback log prove removal; fallback clears the
+    /// whole chain if the label is somehow absent.
+    fn apply_amf_frc(&mut self, enabled: bool) {
+        let profile = self.settings.amf_frc_profile.clone();
+        let (cmd, ok) = if enabled {
+            let cmd = format!("vf set @amf:amf_frc=profile={profile}");
+            let ok = self.command(&cmd);
+            (cmd, ok)
+        } else {
+            let cmd = "vf del @amf".to_string();
+            let mut ok = self.command(&cmd);
+            let vf_now = self.get_property_string("vf").unwrap_or_default();
+            if vf_now.contains("amf_frc") {
+                ok = self.command("vf clr \"\"") && ok;
+            }
+            (cmd, ok)
+        };
+        let vf = self.get_property_string("vf").unwrap_or_default();
+        let active = vf.contains("amf_frc");
+        // State syncs to reality: if mpv refused, the toggle
+        // in settings/menu must not claim the opposite.
+        self.settings.amf_frc_enabled = active;
+        self.log(&format!(
+            "amf_frc target={enabled} cmd={cmd:?} ok={ok} vf={vf:?} active={active}"));
+        self.save_settings();
+    }
+
     fn settings_row_activate(&mut self, row: usize) {
         match row {
             0 => {
@@ -2681,14 +2929,8 @@ impl App {
                 self.settings.click_seek_seconds = V[(i + 1) % V.len()];
             }
             2 => {
-                self.settings.amf_frc_enabled = !self.settings.amf_frc_enabled;
-                // Apply live; if the filter fails mpv keeps playing.
-                if self.settings.amf_frc_enabled {
-                    self.command(&format!("vf set amf_frc=profile={}", self.settings.amf_frc_profile));
-                } else {
-                    self.command("vf clr");
-                }
-                self.redraw_ui();
+                let target = !self.settings.amf_frc_enabled;
+                self.apply_amf_frc(target);
             }
             3 => {
                 self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
@@ -2725,6 +2967,7 @@ impl App {
             _ => {}
         }
         self.save_settings();
+        self.sync_sidebar_scroll(false);
         self.redraw_ui();
     }
 
@@ -2735,6 +2978,11 @@ impl App {
             return false;
         }
         self.show_ui();
+        if matches!(hit, Hit::FavoriteButton | Hit::SidebarFavorites) {
+            self.log(&format!(
+                "favorite press hit={hit:?} x={x} y={y} mode={} count={}",
+                self.favorites_mode, self.favorites.count()));
+        }
         self.pressed_hit = hit;
         // Always reset first: a drag mode left over from an
         // interrupted drag must not turn this click into a drag.
@@ -2801,10 +3049,8 @@ impl App {
             self.scale,
         );
         if (next - self.sidebar_scroll).abs() > 0.01 {
-            self.sidebar_scroll = next;
-            self.request_thumbs();
+            self.set_sidebar_scroll(next, false);
         }
-        self.redraw_sidebar();
     }
 
     fn on_ui_button_up(&mut self, x: i32, y: i32) -> bool {
@@ -3013,15 +3259,9 @@ impl App {
         }
         self.show_ui();
         if self.settings.sidebar_visible && self.layout.sidebar.contains(x as f32, y as f32) {
-            self.sidebar_scroll = ui::clamp_scroll(
-                self.layout.sidebar,
-                self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
-                    * self.settings.wheel_scroll_multiplier as f32,
-                &self.sidebar_row_heights,
-                self.scale,
-            );
-            self.request_thumbs();
-            self.redraw_sidebar();
+            let target = self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
+                * self.settings.wheel_scroll_multiplier as f32;
+            self.set_sidebar_scroll(target, true);
         } else if delta != 0 {
             self.adjust_volume((delta as f64 / 120.0) * 5.0);
             self.redraw_control();
@@ -3193,7 +3433,14 @@ impl App {
         // anchor inside refresh keeps the viewport still.
         self.refresh_sidebar_row_heights();
         self.request_thumbs();
-        self.redraw_sidebar();
+        // Thumbnail arrival redraws the content buffer only;
+        // the offset animation keeps running on the compositor.
+        if self.sidebar_scroll_anim.is_none() {
+            self.sidebar_scroll_display = self.sidebar_scroll;
+        }
+        self.redraw_sidebar_content();
+        self.set_content_offset();
+        self.redraw_sidebar_frame();
     }
 
 
@@ -3255,6 +3502,7 @@ impl App {
                 self.layout.sidebar, 0.0, idx, &self.sidebar_row_heights, self.scale);
         }
         self.thumb_window_key = None;
+        self.sync_sidebar_scroll(true);
         self.request_thumbs();
         self.log(&format!("favorites mode={} count={}",
             self.favorites_mode, self.playlist.len()));
@@ -3284,6 +3532,18 @@ impl App {
     /// 16ms tick: autoscroll integration + star transition.
     fn on_anim_timer(&mut self) {
         let mut active = false;
+        if let Some(anim) = self.sidebar_scroll_anim {
+            if anim.started.elapsed() >= std::time::Duration::from_millis(anim.duration_ms as u64) {
+                self.sidebar_scroll_display = anim.to;
+                self.sidebar_scroll_anim = None;
+                self.sync_sidebar_scroll(false);
+            } else {
+                active = true;
+                // Scrollbar thumb follows the presented scroll;
+                // rows themselves move on the compositor.
+                self.redraw_sidebar_frame();
+            }
+        }
         if let Some(auto) = &mut self.autoscroll {
             active = true;
             let now = Instant::now();
@@ -3291,13 +3551,11 @@ impl App {
             auto.last = now;
             let v = ui::autoscroll_velocity(auto.cur_y - auto.anchor_y, self.scale);
             if v != 0.0 {
-                self.sidebar_scroll = ui::clamp_scroll(
-                    self.layout.sidebar,
-                    self.sidebar_scroll + v * dt,
-                    &self.sidebar_row_heights, self.scale);
-                self.request_thumbs();
+                let target = self.sidebar_scroll + v * dt;
+                self.set_sidebar_scroll(target, false);
+            } else {
+                self.redraw_sidebar_frame();
             }
-            self.redraw_sidebar();
         }
         if let Some(at) = self.favorite_anim {
             if at.elapsed().as_secs_f32() >= 0.28 {
@@ -3853,6 +4111,9 @@ unsafe extern "system" fn popup_wnd_proc(
                         ui::ClickRoute::Settings(Some(row)) => {
                             // Press-to-activate + immediate redraw:
                             // the new value is visible in place.
+                            app.log(&format!(
+                                "settings click x={x} y={y} row={row} rect=({:.0},{:.0},{:.0}x{:.0}) scale={:.2}",
+                                rect.x, rect.y, rect.w, rect.h, app.scale));
                             app.settings_row_activate(row);
                             app.log(&format!(
                                 "settings action row={row} via=popup                                  hold_speed={:.2} seek={:.0}s amf_frc={} sort={}                                  thumb={:?} filename={} size={} mode={}",

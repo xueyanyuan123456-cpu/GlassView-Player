@@ -142,6 +142,10 @@ pub struct ThumbPixels {
 /// swap chain, drawn with D2D in panel-local coordinates.
 pub struct Panel {
     pub visual: IDCompositionVisual,
+    /// Optional clipping parent visual (sidebar content layer):
+    /// parent sits at the list viewport with a clip rect, the
+    /// panel visual itself is offset by the scroll animation.
+    pub parent: Option<IDCompositionVisual>,
     swap_chain: IDXGISwapChain1,
     pub rect: Rect, // current layout rect in client coordinates
     name: &'static str,
@@ -619,18 +623,35 @@ impl GlassRenderer {
         let s = ui::sane_scale(snap.scale);
         let header_h = ui::sidebar_header_h(s);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
-        self.glass_panel(local, 30.0 * s, s);
+        // Frame only: header/bottom glass bands + side strips +
+        // outline. The list area stays transparent here - rows
+        // live in the content layer BELOW this panel and carry
+        // their own glass background; a full glass fill would
+        // wash them out under 68% white.
+        for band in [
+            Rect::new(0.0, 0.0, sidebar.w, header_h),
+            Rect::new(0.0, sidebar.h - 30.0 * s, sidebar.w, 30.0 * s),
+        ] {
+            unsafe {
+                self.d2d.PushAxisAlignedClip(&d2d_rect(band), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            self.glass_panel(local, 30.0 * s, s);
+            unsafe { self.d2d.PopAxisAlignedClip() };
+        }
+        self.fill_rounded(Rect::new(1.0, header_h, 7.0 * s, sidebar.h - header_h - 30.0 * s), 3.0 * s, white(0.45));
+        self.fill_rounded(Rect::new(sidebar.w - 8.0 * s, header_h, 7.0 * s, sidebar.h - header_h - 30.0 * s), 3.0 * s, white(0.45));
+        self.stroke_rounded(local, 30.0 * s, ink(0.18), 1.0 * s);
         let fg = ink(0.92);
         self.text_shadowed(
             if snap.favorites_mode { "收藏夹" } else { "当前文件夹" },
-            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 120.0 * s, 28.0 * s),
+            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 210.0 * s, 28.0 * s),
             &fmt.title,
             fg,
             s,
         );
         self.text(
             &format!("{} 个视频 · {}", snap.playlist.len(), snap.sort_label),
-            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 120.0 * s, 22.0 * s),
+            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 210.0 * s, 22.0 * s),
             &fmt.small_ellipsis,
             muted(0.95),
         );
@@ -642,6 +663,12 @@ impl GlassRenderer {
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
+        self.text(
+            "收藏夹",
+            Rect::new(fav_btn.x + 30.0 * s, fav_btn.y, fav_btn.w - 34.0 * s, fav_btn.h),
+            &fmt.center,
+            fg,
+        );
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
@@ -657,7 +684,6 @@ impl GlassRenderer {
         self.line(cx - 5.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
         self.line(cx + 5.0 * s, cy - 5.0 * s, cx - 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
 
-        // Items (clipped to list area)
         unsafe {
             self.d2d.PushAxisAlignedClip(
                 &d2d_rect(Rect::new(
@@ -669,12 +695,101 @@ impl GlassRenderer {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
         }
+        // Drag-to-resize handle hint on the left edge.
+        let handle_y = sidebar.h / 2.0;
+        let handle_c = if snap.hover == Hit::SidebarResize { accent(0.85) } else { ink(0.25) };
+        self.fill_rounded(
+            Rect::new(2.5 * s, handle_y - 22.0 * s, 3.5 * s, 44.0 * s),
+            1.75 * s,
+            handle_c,
+        );
+        // Scrollbar: slim white-glass track + pill thumb on the
+        // right edge, draggable (hit geometry shared via ui.rs).
+        // Press/hover feedback is immediate color only — the drag
+        // itself tracks the pointer 1:1 with no animation.
+        if let Some((track, thumb, _hit)) = ui::sidebar_scrollbar(
+            Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
+            snap.scroll_px,
+            snap.sidebar_row_heights,
+            s,
+        ) {
+            self.fill_rounded(track, track.w / 2.0, ink(0.08));
+            let thumb_color = if snap.pressed == Hit::SidebarScrollbar {
+                accent(0.85)
+            } else if snap.hover == Hit::SidebarScrollbar {
+                ink(0.48)
+            } else {
+                ink(0.30)
+            };
+            self.fill_rounded(thumb, thumb.w / 2.0, thumb_color);
+            self.stroke_rounded(thumb, thumb.w / 2.0, white(0.55), 1.0 * s);
+        }
+        unsafe { self.d2d.PopAxisAlignedClip() };
+        // Middle-click autoscroll: translucent mask over the
+        // list + anchor marker (glass pill, up/down chevrons).
+        // Instant state indication, no animation (high-frequency
+        // surface; emil-design-eng).
+        if let Some((ax, ay)) = snap.autoscroll_anchor {
+            self.fill_rounded(
+                Rect::new(6.0 * s, header_h, sidebar.w - 12.0 * s,
+                    (sidebar.h - header_h - 8.0 * s).max(0.0)),
+                18.0 * s, ink(0.10));
+            let r = 17.0 * s;
+            self.fill_circle(ax, ay, r, white(0.88));
+            self.stroke_rounded(
+                Rect::new(ax - r, ay - r, r * 2.0, r * 2.0), r, ink(0.35), 1.2 * s);
+            let fg2 = ink(0.85);
+            // Up / down chevrons + center dot.
+            self.line(ax - 6.0 * s, ay - 5.0 * s, ax, ay - 11.0 * s, fg2, 2.2 * s);
+            self.line(ax, ay - 11.0 * s, ax + 6.0 * s, ay - 5.0 * s, fg2, 2.2 * s);
+            self.line(ax - 6.0 * s, ay + 5.0 * s, ax, ay + 11.0 * s, fg2, 2.2 * s);
+            self.line(ax, ay + 11.0 * s, ax + 6.0 * s, ay + 5.0 * s, fg2, 2.2 * s);
+            self.fill_circle(ax, ay, 2.2 * s, fg2);
+        }
+        if snap.playlist.is_empty() {
+            self.text(
+                if snap.favorites_mode {
+                    "暂无收藏，点左上角星标收藏当前视频"
+                } else {
+                    "打开一个视频后，这里显示同文件夹的视频"
+                },
+                Rect::new(18.0 * s, header_h + 12.0 * s, sidebar.w - 36.0 * s, 44.0 * s),
+                &fmt.small,
+                muted(0.95),
+            );
+        }
+        self.end(panel);
+    }
+
+
+    /// Sidebar rows only, into the overscan content layer.
+    /// `base_scroll` is the scroll offset the buffer was drawn
+    /// for; the DComp child offset carries (display - base), so
+    /// wheel/autoscroll motion never redraws. Thumbnail arrivals
+    /// redraw this layer only and cannot stall the animation.
+    pub fn draw_sidebar_content(
+        &self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot,
+        base_scroll: f32, overscan: f32,
+    ) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let fg = ink(0.92);
+        // Glass background for the whole overscan buffer (the
+        // frame panel above is transparent over the list).
+        self.fill_rounded(
+            Rect::new(0.0, 0.0, sidebar.w, panel.rect.h), 0.0, white(0.66));
         // Only rows intersecting the viewport: a 1000+ item folder
         // must not walk (or thumbnail-lookup) the whole playlist on
         // every redraw/scroll tick.
+        // Rows intersecting the overscan buffer around the
+        // viewport: drawn once per rebase, then the compositor
+        // slides them with the offset animation.
         let visible = ui::sidebar_visible_range(
-            Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
-            snap.scroll_px,
+            Rect::new(0.0, 0.0, sidebar.w, sidebar.h + overscan * 2.0),
+            base_scroll - overscan,
             snap.sidebar_row_heights,
             s,
         );
@@ -690,7 +805,7 @@ impl GlassRenderer {
                     s,
                 )
             });
-            let y = header_h + ui::sidebar_row_top(snap.sidebar_row_heights, i) - snap.scroll_px;
+            let y = overscan + ui::sidebar_row_top(snap.sidebar_row_heights, i) - base_scroll;
             // Right gutter reserved for the scrollbar thumb.
             let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
@@ -776,69 +891,6 @@ impl GlassRenderer {
                     muted(0.92),
                 );
             }
-        }
-        // Drag-to-resize handle hint on the left edge.
-        let handle_y = sidebar.h / 2.0;
-        let handle_c = if snap.hover == Hit::SidebarResize { accent(0.85) } else { ink(0.25) };
-        self.fill_rounded(
-            Rect::new(2.5 * s, handle_y - 22.0 * s, 3.5 * s, 44.0 * s),
-            1.75 * s,
-            handle_c,
-        );
-        // Scrollbar: slim white-glass track + pill thumb on the
-        // right edge, draggable (hit geometry shared via ui.rs).
-        // Press/hover feedback is immediate color only — the drag
-        // itself tracks the pointer 1:1 with no animation.
-        if let Some((track, thumb, _hit)) = ui::sidebar_scrollbar(
-            Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
-            snap.scroll_px,
-            snap.sidebar_row_heights,
-            s,
-        ) {
-            self.fill_rounded(track, track.w / 2.0, ink(0.08));
-            let thumb_color = if snap.pressed == Hit::SidebarScrollbar {
-                accent(0.85)
-            } else if snap.hover == Hit::SidebarScrollbar {
-                ink(0.48)
-            } else {
-                ink(0.30)
-            };
-            self.fill_rounded(thumb, thumb.w / 2.0, thumb_color);
-            self.stroke_rounded(thumb, thumb.w / 2.0, white(0.55), 1.0 * s);
-        }
-        unsafe { self.d2d.PopAxisAlignedClip() };
-        // Middle-click autoscroll: translucent mask over the
-        // list + anchor marker (glass pill, up/down chevrons).
-        // Instant state indication, no animation (high-frequency
-        // surface; emil-design-eng).
-        if let Some((ax, ay)) = snap.autoscroll_anchor {
-            self.fill_rounded(
-                Rect::new(6.0 * s, header_h, sidebar.w - 12.0 * s,
-                    (sidebar.h - header_h - 8.0 * s).max(0.0)),
-                18.0 * s, ink(0.10));
-            let r = 17.0 * s;
-            self.fill_circle(ax, ay, r, white(0.88));
-            self.stroke_rounded(
-                Rect::new(ax - r, ay - r, r * 2.0, r * 2.0), r, ink(0.35), 1.2 * s);
-            let fg2 = ink(0.85);
-            // Up / down chevrons + center dot.
-            self.line(ax - 6.0 * s, ay - 5.0 * s, ax, ay - 11.0 * s, fg2, 2.2 * s);
-            self.line(ax, ay - 11.0 * s, ax + 6.0 * s, ay - 5.0 * s, fg2, 2.2 * s);
-            self.line(ax - 6.0 * s, ay + 5.0 * s, ax, ay + 11.0 * s, fg2, 2.2 * s);
-            self.line(ax, ay + 11.0 * s, ax + 6.0 * s, ay + 5.0 * s, fg2, 2.2 * s);
-            self.fill_circle(ax, ay, 2.2 * s, fg2);
-        }
-        if snap.playlist.is_empty() {
-            self.text(
-                if snap.favorites_mode {
-                    "暂无收藏，点左上角星标收藏当前视频"
-                } else {
-                    "打开一个视频后，这里显示同文件夹的视频"
-                },
-                Rect::new(18.0 * s, header_h + 12.0 * s, sidebar.w - 36.0 * s, 44.0 * s),
-                &fmt.small,
-                muted(0.95),
-            );
         }
         self.end(panel);
     }
@@ -982,7 +1034,7 @@ impl GlassRenderer {
         ];
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
-            let row = Rect::new(12.0 * s, y + 4.0 * s, rect.w - 24.0 * s, row_h - 8.0 * s);
+            let row = ui::settings_row_rect(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
             if snap.hover == Hit::SettingsRow(i) {
                 self.fill_rounded(row, 14.0 * s, ink(0.06));
             }
@@ -1191,6 +1243,8 @@ impl GlassRenderer {
             ("播放模式".into(), snap.playback_mode.label().into()),
             ("设置…".into(), "S".into()),
             (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, "F".into()),
+            (if snap.current_favorited { "取消收藏".into() } else { "收藏当前视频".into() }, "Ctrl+D".into()),
+            (if snap.favorites_mode { "返回文件夹".into() } else { "收藏夹".into() }, String::new()),
             ("退出".into(), String::new()),
         ];
         for (i, (label, hint)) in items.iter().enumerate() {
@@ -1450,6 +1504,60 @@ pub fn create_panel(
         root.AddVisual(&visual, false, None)?;
         Ok(Panel {
             visual,
+            parent: None,
+            swap_chain,
+            rect,
+            name,
+            log_path,
+            logged_failures: std::cell::Cell::new(0),
+        })
+    }
+}
+
+/// Create a panel whose visual is a child of a clipping parent
+/// visual at `rect` (the sidebar list viewport). The swap chain
+/// is `content_h` tall (viewport + overscan above/below) so the
+/// compositor can animate the child offset through the overscan
+/// without any redraw; the parent clip keeps rows inside the
+/// viewport. Scrolling then costs zero D2D work per frame —
+/// transform-only on the compositor thread (animation-performance).
+pub fn create_panel_clipped(
+    dcomp: &DcompDevice,
+    factory: &IDXGIFactory2,
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    root: &IDCompositionVisual,
+    rect: Rect,
+    content_h: f32,
+    name: &'static str,
+    log_path: std::path::PathBuf,
+) -> windows::core::Result<Panel> {
+    unsafe {
+        let parent = dcomp.create_visual()?;
+        parent.SetOffsetX2(rect.x)?;
+        parent.SetOffsetY2(rect.y)?;
+        let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
+        parent.SetClip2(&clip)?;
+        root.AddVisual(&parent, false, None)?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: rect.w.max(2.0) as u32,
+            Height: content_h.max(2.0) as u32,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain = factory.CreateSwapChainForComposition(device, &desc, None)?;
+        let visual = dcomp.create_visual()?;
+        visual.SetContent(&swap_chain)?;
+        parent.AddVisual(&visual, false, None)?;
+        Ok(Panel {
+            visual,
+            parent: Some(parent),
             swap_chain,
             rect,
             name,
@@ -1460,6 +1568,65 @@ pub fn create_panel(
 }
 
 impl Panel {
+    /// Resize a clipped content panel: viewport rect + taller
+    /// swap chain (viewport + overscan). Updates parent offset
+    /// and clip to the new viewport.
+    pub fn resize_clipped(&mut self, rect: Rect, content_h: f32) -> windows::core::Result<()> {
+        if let Some(parent) = &self.parent {
+            unsafe {
+                parent.SetOffsetX2(rect.x)?;
+                parent.SetOffsetY2(rect.y)?;
+                let clip = D2D_RECT_F { left: 0.0, top: 0.0, right: rect.w, bottom: rect.h };
+                parent.SetClip2(&clip)?;
+            }
+        }
+        let size_changed = (rect.w - self.rect.w).abs() > 0.5
+            || (content_h - self.rect.h).abs() > 0.5;
+        self.rect = Rect::new(rect.x, rect.y, rect.w, content_h);
+        if size_changed {
+            unsafe {
+                self.swap_chain.ResizeBuffers(
+                    0, rect.w.max(2.0) as u32, content_h.max(2.0) as u32,
+                    DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_parent_offset(&self, x: f32, y: f32) {
+        if let Some(parent) = &self.parent {
+            unsafe {
+                if let Err(e) = parent.SetOffsetX(None::<&IDCompositionAnimation>) {
+                    self.log_failure(1, "clear parent offset-x animation", &e);
+                }
+                if let Err(e) = parent.SetOffsetY(None::<&IDCompositionAnimation>) {
+                    self.log_failure(2, "clear parent offset-y animation", &e);
+                }
+                if let Err(e) = parent.SetOffsetX2(x) {
+                    self.log_failure(4, "parent SetOffsetX2", &e);
+                }
+                if let Err(e) = parent.SetOffsetY2(y) {
+                    self.log_failure(8, "parent SetOffsetY2", &e);
+                }
+            }
+        }
+    }
+
+    pub fn set_parent_opacity(&self, opacity: f32) {
+        if let Some(parent) = &self.parent {
+            match parent.cast::<IDCompositionVisual3>() {
+                Ok(v3) => unsafe {
+                    let _ = v3.SetOpacity(None::<&IDCompositionAnimation>);
+                    if let Err(e) = v3.SetOpacity2(opacity.clamp(0.0, 1.0)) {
+                        self.log_failure(32, "parent SetOpacity2", &e);
+                    }
+                },
+                Err(e) => self.log_failure(64, "cast parent IDCompositionVisual3", &e),
+            }
+        }
+    }
+
     pub fn resize(&mut self, rect: Rect) -> windows::core::Result<()> {
         let size_changed =
             (rect.w - self.rect.w).abs() > 0.5 || (rect.h - self.rect.h).abs() > 0.5;
