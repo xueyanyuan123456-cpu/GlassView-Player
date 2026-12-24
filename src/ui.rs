@@ -46,6 +46,9 @@ pub struct Layout {
     /// Window controls (min / max / close), top-right, same height
     /// and top margin as the capsule.
     pub window_bar: Rect,
+    /// F5 playback-data overlay, top-left under the capsule.
+    /// Click-through: never returned by hit testing.
+    pub stats: Rect,
 }
 
 // Base sizes at scale 1.0 (modernz: panel_margin 20, panel_radius 34).
@@ -117,7 +120,14 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
         settings_w,
         settings_h,
     );
-    Layout { control_bar, sidebar, capsule, settings, window_bar }
+    // F5 data overlay: top-left, under the capsule, tall enough for
+    // ~16 rows but never reaching the control bar.
+    let stats_w = (352.0 * s).min(avail_w.max(1.0));
+    let stats_top = SIDEBAR_TOP * s;
+    let stats_h = (452.0 * s)
+        .min((control_bar.y - PANEL_GAP * s - stats_top).max(120.0 * s));
+    let stats = Rect::new(margin, stats_top, stats_w, stats_h);
+    Layout { control_bar, sidebar, capsule, settings, window_bar, stats }
 }
 
 /// Sub-rects inside the control bar (absolute client coordinates).
@@ -340,6 +350,79 @@ pub fn menu_item_at(menu: Rect, px: f32, py: f32, scale: f32) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Who owns a left click, in strict priority order. This is the
+/// single routing decision for button-down; `hit_test` (hover) and
+/// `on_left_down` (activation) both derive from it so the visual
+/// topmost panel and the input owner can never disagree.
+///
+/// Order: context menu (absolute owner while open — even over the
+/// settings panel it overlaps) > settings panel > everything else
+/// (sidebar / control bar / window buttons / video, resolved by
+/// the caller's normal hit test). Menu and settings are mutually
+/// exclusive in the app (opening one closes the other); the
+/// priority here is the belt-and-braces guarantee if both are
+/// somehow open, which is exactly the build #9 screenshot: menu
+/// over settings, clicks must go to the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickRoute {
+    /// On a menu item: activate it.
+    MenuItem(usize),
+    /// On menu padding: swallow, menu stays open.
+    MenuPadding,
+    /// Menu open, click outside it: close the menu only.
+    MenuDismiss,
+    /// Settings open and click inside it (row index if on a row).
+    Settings(Option<usize>),
+    /// No modal panel claims the click.
+    Normal,
+}
+
+pub fn route_click(
+    menu: Option<Rect>,
+    settings: Option<Rect>,
+    px: f32,
+    py: f32,
+    scale: f32,
+) -> ClickRoute {
+    if let Some(menu) = menu {
+        if menu.contains(px, py) {
+            return match menu_item_at(menu, px, py, scale) {
+                Some(i) => ClickRoute::MenuItem(i),
+                None => ClickRoute::MenuPadding,
+            };
+        }
+        return ClickRoute::MenuDismiss;
+    }
+    if let Some(settings) = settings {
+        if settings.contains(px, py) {
+            let s = sane_scale(scale);
+            let rel = py - settings.y - SETTINGS_HEADER_H * s;
+            let row = if rel >= 0.0 {
+                let r = (rel / (SETTINGS_ROW_H * s)) as usize;
+                if r < SETTINGS_ROWS { Some(r) } else { None }
+            } else {
+                None
+            };
+            return ClickRoute::Settings(row);
+        }
+    }
+    ClickRoute::Normal
+}
+
+/// Fit `src_w`×`src_h` inside `dest` preserving aspect ratio
+/// (contain, never crop/stretch), centered. Used for sidebar
+/// thumbnails: the whole frame stays visible, leftover space is
+/// filled by the caller (glass tint / dimmed backdrop).
+pub fn contain_rect(dest: Rect, src_w: f32, src_h: f32) -> Rect {
+    if dest.w <= 0.0 || dest.h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
+        return dest;
+    }
+    let scale = (dest.w / src_w).min(dest.h / src_h);
+    let w = src_w * scale;
+    let h = src_h * scale;
+    Rect::new(dest.x + (dest.w - w) / 2.0, dest.y + (dest.h - h) / 2.0, w, h)
 }
 
 /// Next index for sequential playback: the following item in
@@ -662,6 +745,79 @@ mod tests {
         let m = menu_rect(1600.0, 900.0, 1590.0, 890.0, 1.5);
         assert!(m.right() <= 1600.0 && m.bottom() <= 900.0);
         assert_eq!(menu_item_at(m, m.x + 10.0, m.bottom() - MENU_PAD * 1.5 - 5.0, 1.5), Some(MENU_ITEMS - 1));
+    }
+
+    #[test]
+    fn menu_owns_clicks_over_settings() {
+        // Build #9 screenshot geometry: menu overlapping the
+        // settings panel. Every point inside the menu must route
+        // to the menu, never to the settings rows underneath.
+        let settings = Rect::new(700.0, 300.0, SETTINGS_W, SETTINGS_H);
+        let menu = menu_rect(1600.0, 900.0, 650.0, 380.0, 1.0);
+        for i in 0..MENU_ITEMS {
+            let cy = menu.y + MENU_PAD + MENU_ITEM_H * i as f32 + MENU_ITEM_H / 2.0;
+            assert_eq!(
+                route_click(Some(menu), Some(settings), menu.x + menu.w / 2.0, cy, 1.0),
+                ClickRoute::MenuItem(i),
+                "item {i} must belong to the menu even over settings"
+            );
+        }
+        // Menu padding swallows; outside the menu dismisses it,
+        // even when the outside point is on the settings panel.
+        assert_eq!(
+            route_click(Some(menu), Some(settings), menu.x + 4.0, menu.y + 4.0, 1.0),
+            ClickRoute::MenuPadding
+        );
+        assert_eq!(
+            route_click(Some(menu), Some(settings), settings.x + 200.0, settings.y + 100.0, 1.0),
+            ClickRoute::MenuDismiss
+        );
+        assert_eq!(
+            route_click(Some(menu), Some(settings), 100.0, 100.0, 1.0),
+            ClickRoute::MenuDismiss
+        );
+        // No menu: settings rows route to settings; elsewhere normal.
+        assert_eq!(
+            route_click(None, Some(settings), settings.x + 50.0,
+                settings.y + SETTINGS_HEADER_H + SETTINGS_ROW_H * 2.0 + 5.0, 1.0),
+            ClickRoute::Settings(Some(2))
+        );
+        assert_eq!(
+            route_click(None, Some(settings), settings.x + 50.0, settings.y + 10.0, 1.0),
+            ClickRoute::Settings(None)
+        );
+        assert_eq!(route_click(None, Some(settings), 10.0, 10.0, 1.0), ClickRoute::Normal);
+        assert_eq!(route_click(None, None, 10.0, 10.0, 1.0), ClickRoute::Normal);
+        // Same overlap at 150% DPI.
+        let s = 1.5;
+        let settings2 = Rect::new(700.0 * s, 300.0 * s, SETTINGS_W * s, SETTINGS_H * s);
+        let menu2 = menu_rect(1600.0 * s, 900.0 * s, 650.0 * s, 380.0 * s, s);
+        let cy = menu2.y + (MENU_PAD + MENU_ITEM_H * 8.0 + MENU_ITEM_H / 2.0) * s;
+        assert_eq!(
+            route_click(Some(menu2), Some(settings2), menu2.x + menu2.w / 2.0, cy, s),
+            ClickRoute::MenuItem(8)
+        );
+    }
+
+    #[test]
+    fn contain_preserves_aspect() {
+        let dest = Rect::new(10.0, 20.0, 300.0, 120.0);
+        // Wide 16:9 into a wider box: height-bound, pillarboxed.
+        let r = contain_rect(dest, 1920.0, 1080.0);
+        assert!((r.h - 120.0).abs() < 0.01);
+        assert!((r.w - 120.0 * 16.0 / 9.0).abs() < 0.01);
+        assert!((r.x - (10.0 + (300.0 - r.w) / 2.0)).abs() < 0.01);
+        // Vertical 9:16: full height, narrow, centered — whole
+        // frame visible, no crop.
+        let r = contain_rect(dest, 1080.0, 1920.0);
+        assert!((r.h - 120.0).abs() < 0.01);
+        assert!((r.w - 120.0 * 9.0 / 16.0).abs() < 0.01);
+        // Square source in a tall box: width-bound, letterboxed.
+        let r = contain_rect(Rect::new(0.0, 0.0, 100.0, 300.0), 480.0, 480.0);
+        assert_eq!((r.w, r.h), (100.0, 100.0));
+        assert_eq!(r.y, 100.0);
+        // Degenerate inputs return dest unchanged.
+        assert_eq!(contain_rect(dest, 0.0, 0.0), dest);
     }
 
     #[test]

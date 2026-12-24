@@ -839,8 +839,13 @@ impl GlassRenderer {
     }
 
 
-    /// Draw an in-memory thumbnail cover-cropped into `dest` with
-    /// rounded corners. Creates/caches the D2D bitmap on first use.
+    /// Draw an in-memory thumbnail into `dest` preserving the
+    /// frame's original aspect ratio (contain — the whole frame
+    /// stays visible, never stretched or cropped; user feedback
+    /// build #9). Leftover space gets a dimmed cover-fill of the
+    /// same frame under a white-glass wash, so pillar/letterbox
+    /// bars read as frosted glass instead of empty holes.
+    /// Creates/caches the D2D bitmap on first use.
     fn draw_thumb_bitmap(
         &self,
         path: &std::path::Path,
@@ -894,8 +899,11 @@ impl GlassRenderer {
                 }
             }
         };
-        // Cover-crop: source rect with dest aspect, centered.
         let (sw, sh) = (px.width as f32, px.height as f32);
+        // Foreground: whole frame, original aspect, centered.
+        let fit = ui::contain_rect(dest, sw, sh);
+        // Backdrop: cover-fill source crop (only for the dimmed
+        // filler behind the contain frame; never the main image).
         let dest_aspect = dest.w / dest.h;
         let src_aspect = sw / sh;
         let (mut sx, mut sy, mut cw, mut ch) = (0.0, 0.0, sw, sh);
@@ -911,17 +919,93 @@ impl GlassRenderer {
             // to the thumb rect plus the rim stroke reads fine.
             let _ = radius;
             self.d2d.PushAxisAlignedClip(&d2d_rect(dest), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if fit.w < dest.w - 0.5 || fit.h < dest.h - 0.5 {
+                // Frosted filler: same frame cover-filled at low
+                // opacity, washed toward white glass.
+                windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
+                    &self.d2d,
+                    &bitmap,
+                    Some(&d2d_rect(dest)),
+                    0.38,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&d2d_rect(Rect::new(sx, sy, cw, ch))),
+                );
+                if let Some(b) = self.brush(white(0.42)) {
+                    self.d2d.FillRectangle(&d2d_rect(dest), &b);
+                }
+            }
             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
                 &self.d2d,
                 &bitmap,
-                Some(&d2d_rect(dest)),
+                Some(&d2d_rect(fit)),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                Some(&d2d_rect(Rect::new(sx, sy, cw, ch))),
+                None,
             );
             self.d2d.PopAxisAlignedClip();
         }
         true
+    }
+
+    /// F5 playback-data overlay (PotPlayer-style): white glass,
+    /// label/value rows. Click-through — the app never hit-tests
+    /// this panel, so video gestures work right through it.
+    pub fn draw_stats(
+        &self,
+        panel: &Panel,
+        rect: Rect,
+        lines: &[(String, String)],
+        scale: f32,
+    ) {
+        let Some(fmt) = self.formats(scale) else { return };
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(scale);
+        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
+        self.glass_panel(local, 24.0 * s, s);
+        self.text_shadowed(
+            "播放信息",
+            Rect::new(18.0 * s, 10.0 * s, rect.w - 90.0 * s, 28.0 * s),
+            &fmt.title,
+            ink(0.92),
+            s,
+        );
+        self.text(
+            "F5 关闭",
+            Rect::new(rect.w - 78.0 * s, 12.0 * s, 62.0 * s, 24.0 * s),
+            &fmt.small_ellipsis,
+            muted(0.95),
+        );
+        self.line(
+            18.0 * s,
+            44.0 * s,
+            rect.w - 18.0 * s,
+            44.0 * s,
+            ink(0.10),
+            1.0 * s,
+        );
+        let row_h = 23.0 * s; // 17 rows fit the 452px panel
+        let label_w = 108.0 * s;
+        for (i, (label, value)) in lines.iter().enumerate() {
+            let y = 50.0 * s + i as f32 * row_h;
+            if y + row_h > rect.h - 8.0 * s {
+                break;
+            }
+            self.text(
+                label,
+                Rect::new(18.0 * s, y, label_w, row_h),
+                &fmt.small_ellipsis,
+                muted(0.98),
+            );
+            self.text(
+                value,
+                Rect::new(18.0 * s + label_w, y, rect.w - 36.0 * s - label_w, row_h),
+                &fmt.small_ellipsis,
+                ink(0.92),
+            );
+        }
+        self.end(panel);
     }
 
     /// Right-click context menu (white glass, dark ink). Item order
@@ -1121,6 +1205,13 @@ impl Panel {
     }
     pub fn set_offset(&self, x: f32, y: f32) {
         unsafe {
+            // Clear any running animation first: a static value set
+            // while an animation owns the property can be ignored
+            // by the compositor, leaving the visual at the
+            // animation's end value (ghost panel: logic closed,
+            // pixels still on screen — build #9 menu).
+            let _ = self.visual.SetOffsetX(None::<&IDCompositionAnimation>);
+            let _ = self.visual.SetOffsetY(None::<&IDCompositionAnimation>);
             let _ = self.visual.SetOffsetX2(x);
             let _ = self.visual.SetOffsetY2(y);
         }
@@ -1128,7 +1219,19 @@ impl Panel {
     pub fn set_opacity(&self, opacity: f32) {
         if let Ok(visual2) = self.visual.cast::<IDCompositionVisual3>() {
             unsafe {
+                let _ = visual2.SetOpacity(None::<&IDCompositionAnimation>);
                 let _ = visual2.SetOpacity2(opacity.clamp(0.0, 1.0));
+            }
+        }
+    }
+    /// Hard visibility switch, independent of opacity/animation
+    /// state. The settle path pins closed modal panels invisible
+    /// so a failed fade can never leave a ghost menu/settings
+    /// panel painted over the video.
+    pub fn set_visible(&self, visible: bool) {
+        if let Ok(visual3) = self.visual.cast::<IDCompositionVisual3>() {
+            unsafe {
+                let _ = visual3.SetVisible(visible);
             }
         }
     }

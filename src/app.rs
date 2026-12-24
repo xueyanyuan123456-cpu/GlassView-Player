@@ -11,6 +11,8 @@
 //!   hold-speed until release; left arrow seek back
 //! - Up/down + mouse wheel: volume, M: mute
 //! - F / double click: fullscreen, Esc: leave fullscreen
+//! - F5: playback-data overlay (fps/codec/bitrate/hwdec/drops…),
+//!   click-through, Esc also closes it
 //! - Borderless window (WS_OVERLAPPEDWINDOW + WM_NCCALCSIZE): glass
 //!   window buttons top-right, drag video area to move the window,
 //!   double-click the top strip to maximize/restore, edges resize
@@ -66,7 +68,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_F, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
+    VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -123,6 +125,7 @@ struct App {
     panel_sidebar: Option<Panel>,
     panel_capsule: Option<Panel>,
     panel_settings: Option<Panel>,
+    panel_stats: Option<Panel>,
     panel_window: Option<Panel>,
     panel_menu: Option<Panel>,
     menu_rect: Option<ui::Rect>,
@@ -136,6 +139,11 @@ struct App {
     pressed_hit: Hit,
     ui_visible: bool,
     settings_open: bool,
+    /// F5 playback-data overlay (click-through, stays up while
+    /// the rest of the UI auto-hides).
+    stats_open: bool,
+    stats_lines: Vec<(String, String)>,
+    stats_refreshed: Option<Instant>,
     drag_mode: DragMode,
     speed: f64,
     sidebar_anim: Option<AnimState>,
@@ -303,6 +311,10 @@ impl App {
         let panel_sidebar = make_panel("sidebar", layout.sidebar);
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_settings = make_panel("settings", layout.settings);
+        let panel_stats = make_panel("stats", layout.stats);
+        if let Some(panel) = &panel_stats {
+            panel.set_opacity(0.0);
+        }
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
         let panel_window = make_panel("window", layout.window_bar);
@@ -339,6 +351,7 @@ impl App {
             panel_sidebar,
             panel_capsule,
             panel_settings,
+            panel_stats,
             panel_window,
             panel_menu,
             menu_rect: None,
@@ -351,6 +364,9 @@ impl App {
             pressed_hit: Hit::None,
             ui_visible: true,
             settings_open: false,
+            stats_open: false,
+            stats_lines: Vec::new(),
+            stats_refreshed: None,
             drag_mode: DragMode::None,
             speed: 1.0,
             sidebar_anim: None,
@@ -594,6 +610,144 @@ impl App {
             }
         }
         false
+    }
+
+    fn get_property_string(&self, name: &str) -> Option<String> {
+        let mpv = self.mpv.as_ref()?;
+        let n = CString::new(name).ok()?;
+        let mut ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            (mpv.loaded.api.get_property)(
+                mpv.handle,
+                n.as_ptr(),
+                MPV_FORMAT_STRING,
+                &mut ptr as *mut _ as *mut c_void,
+            )
+        };
+        if rc < 0 || ptr.is_null() {
+            return None;
+        }
+        let value = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { (mpv.loaded.api.free)(ptr as *mut c_void) };
+        if value.is_empty() { None } else { Some(value) }
+    }
+
+    fn get_property_int(&self, name: &str) -> Option<i64> {
+        let mpv = self.mpv.as_ref()?;
+        let n = CString::new(name).ok()?;
+        let mut v: i64 = 0;
+        let rc = unsafe {
+            (mpv.loaded.api.get_property)(
+                mpv.handle,
+                n.as_ptr(),
+                MPV_FORMAT_INT64,
+                &mut v as *mut _ as *mut c_void,
+            )
+        };
+        if rc < 0 { None } else { Some(v) }
+    }
+
+    /// F5 overlay data: everything mpv exposes that PotPlayer's
+    /// overlay shows. Missing properties render as "—" rather
+    /// than hiding the row, so the panel shape stays stable.
+    fn collect_stats(&self) -> Vec<(String, String)> {
+        let dash = || "—".to_string();
+        let fps = |name: &str| match self.get_property_double(name) {
+            Some(v) if v > 0.0 => format!("{v:.2} fps"),
+            _ => dash(),
+        };
+        let bitrate = |name: &str| match self.get_property_double(name) {
+            Some(v) if v > 0.0 => {
+                if v >= 1_000_000.0 {
+                    format!("{:.2} Mbps", v / 1_000_000.0)
+                } else {
+                    format!("{:.0} kbps", v / 1000.0)
+                }
+            }
+            _ => dash(),
+        };
+        let w = self.get_property_int("video-params/w")
+            .or_else(|| self.get_property_int("width"));
+        let h = self.get_property_int("video-params/h")
+            .or_else(|| self.get_property_int("height"));
+        let resolution = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w} × {h}"),
+            _ => dash(),
+        };
+        let codec = self.get_property_string("video-codec")
+            .or_else(|| self.get_property_string("video-format"))
+            .unwrap_or_else(dash);
+        let hwdec = self.get_property_string("hwdec-current")
+            .map(|v| if v == "no" { "软解".to_string() } else { v })
+            .unwrap_or_else(dash);
+        let drops = self.get_property_int("frame-drop-count");
+        let mistimed = self.get_property_int("mistimed-frame-count");
+        let audio_codec = self.get_property_string("audio-codec-name")
+            .unwrap_or_else(dash);
+        let samplerate = self.get_property_int("audio-params/samplerate")
+            .map(|v| format!("{} Hz", v))
+            .unwrap_or_else(dash);
+        let channels = self.get_property_int("audio-params/channel-count")
+            .map(|v| format!("{v} 声道"))
+            .unwrap_or_else(dash);
+        let cache_dur = self.get_property_double("demuxer-cache-duration");
+        let buffering = self.get_property_flag("paused-for-cache");
+        let cache = match cache_dur {
+            Some(v) => format!(
+                "{v:.1} s{}",
+                if buffering { "（缓冲中）" } else { "" }
+            ),
+            None => dash(),
+        };
+        let avsync = self.get_property_double("avsync")
+            .map(|v| format!("{:+.0} ms", v * 1000.0))
+            .unwrap_or_else(dash);
+        let pos = self.get_property_double("time-pos").unwrap_or(0.0);
+        let dur = self.get_property_double("duration").unwrap_or(0.0);
+        vec![
+            ("文件".into(), self.current_file.as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(dash)),
+            ("进度".into(), format!(
+                "{} / {}{}",
+                gesture::format_time(pos),
+                gesture::format_time(dur),
+                if self.get_property_flag("pause") { "（已暂停）" } else { "" }
+            )),
+            ("容器帧率".into(), fps("container-fps")),
+            ("实际帧率".into(), fps("estimated-vf-fps")),
+            ("显示刷新".into(), fps("display-fps")),
+            ("分辨率".into(), resolution),
+            ("视频编码".into(), codec),
+            ("视频码率".into(), bitrate("video-bitrate")),
+            ("音频码率".into(), bitrate("audio-bitrate")),
+            ("硬解".into(), hwdec),
+            ("丢帧".into(), match (drops, mistimed) {
+                (Some(d), Some(m)) => format!("{d}（mistimed {m}）"),
+                (Some(d), None) => format!("{d}"),
+                _ => dash(),
+            }),
+            ("音频编码".into(), audio_codec),
+            ("采样率".into(), samplerate),
+            ("声道".into(), channels),
+            ("播放速度".into(), format!("{:.2}x", self.speed)),
+            ("音视频同步".into(), avsync),
+            ("缓存".into(), cache),
+        ]
+    }
+
+    fn toggle_stats(&mut self) {
+        // Keyboard-initiated: instant, no animation (animate skill).
+        self.stats_open = !self.stats_open;
+        if self.stats_open {
+            self.stats_lines = self.collect_stats();
+            self.stats_refreshed = Some(Instant::now());
+        }
+        self.apply_panel_offsets();
+        self.redraw_ui();
     }
 
     fn load_file(&mut self, file: PathBuf) {
@@ -852,6 +1006,7 @@ impl App {
             ("sidebar", &mut self.panel_sidebar, self.layout.sidebar),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("settings", &mut self.panel_settings, self.layout.settings),
+            ("stats", &mut self.panel_stats, self.layout.stats),
             ("window", &mut self.panel_window, self.layout.window_bar),
         ] {
             if let Some(panel) = panel {
@@ -1086,6 +1241,16 @@ impl App {
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
+        // Menu and settings are mutually exclusive (build #9:
+        // both open and overlapping, clicks appeared to go to
+        // the panel underneath). Opening the menu closes settings
+        // first, so the menu is the only modal surface.
+        if self.settings_open {
+            self.settings_open = false;
+            if let Some(panel) = &self.panel_settings {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::POPOVER_MS);
+            }
+        }
         // Start from a clean input state: a stale press / pressed
         // control / drag mode (e.g. capture stolen mid-drag) must
         // never swallow the menu's own clicks.
@@ -1101,8 +1266,12 @@ impl App {
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
         self.menu_rect = Some(rect);
         if let Some(panel) = &mut self.panel_menu {
+            panel.set_visible(true);
             let _ = panel.resize(rect);
             panel.set_offset(rect.x, rect.y);
+            // Pin transparent before the fade-in so a stale frame
+            // from a previous menu can never flash at the new spot.
+            panel.set_opacity(0.0);
             // Popover entrance from the click point feel: fade only,
             // 200ms ease-out (animate: occasional surface).
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::POPOVER_MS);
@@ -1112,8 +1281,7 @@ impl App {
         // fade, apply_panel_offsets pins offset/opacity to the
         // exact final values, so a failed DComp animation can
         // never leave a ghost menu that looks open but is not.
-        self.settle_at = Some(Instant::now()
-            + std::time::Duration::from_millis(motion::POPOVER_MS as u64 + 60));
+        self.arm_settle(motion::POPOVER_MS as u64 + 60);
         self.redraw_ui();
     }
 
@@ -1127,8 +1295,7 @@ impl App {
             }
             // Pin opacity to 0 after the fade even if the
             // animation itself failed (ghost-menu guard).
-            self.settle_at = Some(Instant::now()
-                + std::time::Duration::from_millis(motion::POPOVER_MS as u64 + 60));
+            self.arm_settle(motion::POPOVER_MS as u64 + 60);
             self.redraw_ui();
         }
     }
@@ -1144,11 +1311,7 @@ impl App {
             5 => self.cycle_speed(),
             6 => self.settings_row_activate(2),
             7 => self.toggle_playback_mode(),
-            8 => {
-                if !self.settings_open {
-                    self.toggle_settings();
-                }
-            }
+            8 => self.toggle_settings(),
             9 => self.toggle_fullscreen(),
             10 => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1194,19 +1357,39 @@ impl App {
         // the menu. Activation no longer depends on the release
         // landing on the exact same hit, which a stale capture or
         // a few px of pointer drift used to silently swallow.
-        if let Some(menu) = self.menu_rect {
-            self.swallow_left_up = true;
-            self.press = None;
-            self.pressed_hit = Hit::None;
-            self.drag_mode = DragMode::None;
-            if menu.contains(x as f32, y as f32) {
-                if let Some(i) = ui::menu_item_at(menu, x as f32, y as f32, self.scale) {
-                    self.menu_activate(i);
-                }
-            } else {
-                self.close_menu();
+        // Single routing decision (ui::route_click): while the
+        // menu is open it is the absolute input owner — item
+        // clicks activate, padding swallows, any outside click
+        // (video, sidebar, settings underneath) only dismisses.
+        let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
+        let route = ui::route_click(self.menu_rect, settings_rect, x as f32, y as f32, self.scale);
+        match route {
+            ui::ClickRoute::MenuItem(i) => {
+                // Infrequent; one line per menu click makes a
+                // future "menu is fake" report diagnosable from
+                // app.log (route + settings state at click time).
+                glass::append_log(
+                    &self.paths.logs.join("app.log"),
+                    &format!("menu click item={i} settings_open={}", self.settings_open),
+                );
+                self.swallow_left_up = true;
+                self.press = None;
+                self.pressed_hit = Hit::None;
+                self.drag_mode = DragMode::None;
+                self.menu_activate(i);
+                return;
             }
-            return;
+            ui::ClickRoute::MenuPadding | ui::ClickRoute::MenuDismiss => {
+                self.swallow_left_up = true;
+                self.press = None;
+                self.pressed_hit = Hit::None;
+                self.drag_mode = DragMode::None;
+                if route == ui::ClickRoute::MenuDismiss {
+                    self.close_menu();
+                }
+                return;
+            }
+            ui::ClickRoute::Settings(_) | ui::ClickRoute::Normal => {}
         }
         let hit = self.hit_test(x as f32, y as f32);
         let on_top_panel = hit == Hit::Panel
@@ -1270,6 +1453,20 @@ impl App {
                     // the progress bar (no mpv OSD anymore).
                     self.redraw_control();
                 }
+                // F5 overlay refresh, throttled to ~3x/s so the
+                // property reads never tax playback.
+                if self.stats_open {
+                    let due = self.stats_refreshed
+                        .map(|at| at.elapsed() >= std::time::Duration::from_millis(333))
+                        .unwrap_or(true);
+                    if due {
+                        self.stats_lines = self.collect_stats();
+                        self.stats_refreshed = Some(Instant::now());
+                        if let (Some(glass), Some(panel)) = (&self.glass, &self.panel_stats) {
+                            glass.draw_stats(panel, self.layout.stats, &self.stats_lines, self.scale);
+                        }
+                    }
+                }
             }
             TIMER_HIDE_UI => {
                 unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
@@ -1306,11 +1503,14 @@ impl App {
             v if v == VK_DOWN.0 => self.adjust_volume(-5.0),
             v if v == VK_M.0 => self.toggle_mute(),
             v if v == VK_F.0 => self.toggle_fullscreen(),
+            v if v == VK_F5.0 => self.toggle_stats(),
             v if v == VK_ESCAPE.0 => {
                 if self.menu_rect.is_some() {
                     self.close_menu();
                 } else if self.settings_open {
                     self.toggle_settings();
+                } else if self.stats_open {
+                    self.toggle_stats();
                 } else if self.fullscreen {
                     self.toggle_fullscreen();
                 }
@@ -1408,6 +1608,11 @@ impl App {
         if self.settings_open {
             if let Some(panel) = &self.panel_settings { glass.draw_settings(panel, self.layout.settings, &snap); }
         }
+        if self.stats_open {
+            if let Some(panel) = &self.panel_stats {
+                glass.draw_stats(panel, self.layout.stats, &self.stats_lines, self.scale);
+            }
+        }
         if let (Some(panel), Some(rect)) = (&self.panel_menu, self.menu_rect) {
             glass.draw_menu(panel, rect, &snap);
         }
@@ -1441,6 +1646,14 @@ impl App {
         if let Some(panel) = &self.panel_settings {
             panel.set_offset(self.layout.settings.x, self.layout.settings.y);
             panel.set_opacity(if self.settings_open { 1.0 } else { 0.0 });
+            panel.set_visible(self.settings_open);
+        }
+        if let Some(panel) = &self.panel_stats {
+            panel.set_offset(self.layout.stats.x, self.layout.stats.y);
+            // Independent of UI auto-hide: the overlay stays until
+            // F5/Esc, like PotPlayer's.
+            panel.set_opacity(if self.stats_open { 1.0 } else { 0.0 });
+            panel.set_visible(self.stats_open);
         }
         if let Some(panel) = &self.panel_window {
             panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
@@ -1450,11 +1663,25 @@ impl App {
             if let Some(rect) = self.menu_rect {
                 panel.set_offset(rect.x, rect.y);
                 panel.set_opacity(1.0);
+                panel.set_visible(true);
             } else {
                 panel.set_opacity(0.0);
+                panel.set_visible(false);
             }
         }
         unsafe { let _ = self.dcomp_device.Commit(); }
+    }
+
+    /// Arm the settle safety net, keeping the EARLIEST deadline:
+    /// later animations must not push back pinning an already
+    /// closed panel invisible (that delay is the ghost-menu
+    /// window where pixels outlive logic).
+    fn arm_settle(&mut self, ms: u64) {
+        let at = Instant::now() + std::time::Duration::from_millis(ms);
+        self.settle_at = Some(match self.settle_at {
+            Some(existing) if existing < at => existing,
+            _ => at,
+        });
     }
 
     fn show_ui(&mut self) {
@@ -1473,7 +1700,7 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
-        self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::CONTROL_BAR_MS as u64 + 60));
+        self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
         }
@@ -1500,7 +1727,7 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
-        self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::CONTROL_BAR_MS as u64 + 60));
+        self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
         }
@@ -1529,34 +1756,49 @@ impl App {
                 if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS);
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
-        self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::SIDEBAR_MS as u64 + 60));
+        self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
         self.redraw_ui();
     }
 
     fn toggle_settings(&mut self) {
+        if !self.settings_open {
+            // Mutual exclusion: opening settings closes the menu.
+            self.close_menu();
+        }
         self.settings_open = !self.settings_open;
         self.show_ui();
+        if self.settings_open {
+            if let Some(panel) = &self.panel_settings {
+                panel.set_visible(true);
+            }
+        }
         if let Some(panel) = &self.panel_settings {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity,
                 if self.settings_open { 0.0 } else { 1.0 },
                 if self.settings_open { 1.0 } else { 0.0 }, motion::POPOVER_MS);
         }
         // Same ghost-panel guard as the menu.
-        self.settle_at = Some(Instant::now()
-            + std::time::Duration::from_millis(motion::POPOVER_MS as u64 + 60));
+        self.arm_settle(motion::POPOVER_MS as u64 + 60);
         self.redraw_ui();
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Hit {
-        // Context menu is topmost, even while the rest of the UI
-        // is in its auto-hidden state.
-        if let Some(menu) = self.menu_rect {
-            if menu.contains(x, y) {
-                return match ui::menu_item_at(menu, x, y, self.scale) {
-                    Some(i) => Hit::MenuItem(i),
+        // Hover derives from the same routing decision as
+        // activation (ui::route_click): menu first (even while
+        // the rest of the UI is auto-hidden, and even over the
+        // settings panel), then settings. The F5 stats overlay
+        // is deliberately never hit-tested (click-through).
+        let settings_rect = if self.settings_open { Some(self.layout.settings) } else { None };
+        match ui::route_click(self.menu_rect, settings_rect, x, y, self.scale) {
+            ui::ClickRoute::MenuItem(i) => return Hit::MenuItem(i),
+            ui::ClickRoute::MenuPadding => return Hit::Panel,
+            ui::ClickRoute::Settings(row) => {
+                return match row {
+                    Some(r) => Hit::SettingsRow(r),
                     None => Hit::Panel,
                 };
             }
+            ui::ClickRoute::MenuDismiss | ui::ClickRoute::Normal => {}
         }
         if !self.ui_visible {
             return Hit::Video;
@@ -1584,16 +1826,6 @@ impl App {
             }
             if w.close.contains(x, y) {
                 return Hit::WinClose;
-            }
-            return Hit::Panel;
-        }
-        if self.settings_open && self.layout.settings.contains(x, y) {
-            let rel = y - self.layout.settings.y - ui::SETTINGS_HEADER_H * self.scale;
-            if rel >= 0.0 {
-                let row = (rel / (ui::SETTINGS_ROW_H * self.scale)) as usize;
-                if row < ui::SETTINGS_ROWS {
-                    return Hit::SettingsRow(row);
-                }
             }
             return Hit::Panel;
         }
@@ -2185,7 +2417,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let repeat = (lparam.0 >> 30) & 1 == 1;
             let vk = wparam.0 as u16;
             // VK_RIGHT repeat is ignored: hold detection is timer-based.
-            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
+            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_F5.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
             if !(repeat && toggle_key) {
                 app.on_key(vk);
             }
