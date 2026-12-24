@@ -1040,7 +1040,7 @@ impl GlassRenderer {
                 let v = snap.wheel_scroll_multiplier;
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0}x") } else { format!("{v:.1}x") }
             }, "点击切换"),
-            ("启动时窗口全屏", if snap.start_fullscreen { "开".into() } else { "关".into() }, "下次启动生效"),
+            ("启动时窗口全屏", if snap.start_fullscreen { "开".into() } else { "关".into() }, "铺满工作区·保留任务栏"),
             ("界面自动隐藏", {
                 let v = snap.ui_hide_seconds;
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }

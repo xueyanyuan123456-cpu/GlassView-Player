@@ -146,7 +146,8 @@ pub struct Settings {
     /// use the default spot).
     pub favorite_btn_x_ratio: f32,
     pub favorite_btn_y_ratio: f32,
-    /// Enter fullscreen at startup (QuickView option).
+    /// Start window-fullscreen (maximized into the work area,
+    /// taskbar kept; QuickView option). Not true fullscreen.
     pub start_fullscreen: bool,
     /// Seconds of pointer inactivity before the UI (and the
     /// cursor) auto-hide. Settings cycles fixed steps.

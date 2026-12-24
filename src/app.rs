@@ -1654,20 +1654,58 @@ impl App {
                 self.fullscreen = false;
                 // Restore the overlapped style without WS_MAXIMIZE;
                 // re-maximize below if that is where we came from.
-                let style = (self.saved_style as u32) & !WS_MAXIMIZE.0;
+                // WS_VISIBLE is forced: entering fullscreen before
+                // the first ShowWindow (old startup path) saved a
+                // style without it, and restoring that made the
+                // window vanish on manual exit — looked exactly
+                // like a crash (build #25). Fall back to the
+                // normal overlapped style if nothing sane saved.
+                let mut style = (self.saved_style as u32) & !WS_MAXIMIZE.0;
+                if style & WS_POPUP.0 != 0 || style == 0 {
+                    style = WS_OVERLAPPEDWINDOW.0;
+                }
+                style |= WS_VISIBLE.0;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
+                // Validate the restore rect: a never-shown window
+                // can report an empty rcNormalPosition, and a
+                // zero/negative SetWindowPos size leaves an
+                // invisible sliver. Fall back to a centered
+                // default on the current monitor's work area.
+                let (mut x, mut y) = (self.saved_rect.left, self.saved_rect.top);
+                let (mut w, mut h) = (
+                    self.saved_rect.right - self.saved_rect.left,
+                    self.saved_rect.bottom - self.saved_rect.top,
+                );
+                if w < 320 || h < 240 {
+                    let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                        info.rcWork
+                    } else {
+                        RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+                    };
+                    w = ((work.right - work.left) * 2 / 3).max(640);
+                    h = ((work.bottom - work.top) * 2 / 3).max(360);
+                    x = work.left + ((work.right - work.left) - w) / 2;
+                    y = work.top + ((work.bottom - work.top) - h) / 2;
+                    self.log(&format!(
+                        "fullscreen exit: saved rect invalid, fallback {x},{y} {w}x{h}"));
+                }
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(HWND_NOTOPMOST),
-                    self.saved_rect.left,
-                    self.saved_rect.top,
-                    self.saved_rect.right - self.saved_rect.left,
-                    self.saved_rect.bottom - self.saved_rect.top,
-                    SWP_FRAMECHANGED,
+                    x, y, w, h,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
                 if self.saved_maximized {
                     let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
                 }
+                self.log(&format!(
+                    "fullscreen exit -> window {x},{y} {w}x{h} maximized={}",
+                    self.saved_maximized));
             } else {
                 // rcNormalPosition is the restore rect even when the
                 // window is currently maximized.
@@ -4596,11 +4634,13 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
         if start_fullscreen {
-            // Before first ShowWindow: no windowed flash. The
-            // saved restore rect is the initial window rect, so
-            // Esc returns to the normal windowed size/place.
-            (*app_ptr).toggle_fullscreen();
-            (*app_ptr).log("startup fullscreen (settings)");
+            // Window-fullscreen (QuickView semantics): maximized
+            // into the work area, taskbar kept — NOT the true
+            // WS_POPUP fullscreen that covers the taskbar. Done
+            // via the first ShowWindow below (SW_SHOWMAXIMIZED)
+            // so there is no windowed flash, and the normal
+            // restore rect stays the initial window rect.
+            (*app_ptr).log("startup window-fullscreen maximized (settings)");
         }
         // Force WM_NCCALCSIZE now that the app exists, so the client
         // area is borderless from the first shown frame.
@@ -4611,7 +4651,7 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         SetTimer(Some(hwnd), TIMER_TITLE, 500, None);
         SetTimer(Some(hwnd), TIMER_UI, 120, None);
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, if start_fullscreen { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = UpdateWindow(hwnd);
 
         let mut msg = MSG::default();

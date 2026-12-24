@@ -80,8 +80,10 @@ pub fn sane_scale(scale: f32) -> f32 {
 /// the screen (build #24 screenshots: DPI-only scale made the
 /// UI relatively huge in a 720p window and small in 1440p
 /// fullscreen, and the favorite button drifted). Reference
-/// 1080 logical px tall = factor 1; clamped 0.70..=1.33 for
-/// usability at extremes. Width guards narrow-tall windows.
+/// 1080 logical px tall = factor 1; clamped 0.92..=1.18
+/// (build #25 floor 0.70 made windowed UI/fonts far too
+/// small at 720p; cap trimmed so 1440p fullscreen is not
+/// bloated). Width guards narrow-tall windows.
 /// Every panel/control uses this one scale, so control bar,
 /// sidebar and favorite button always share a size tier.
 pub fn ui_scale(dpi_scale: f32, client_w: f32, client_h: f32) -> f32 {
@@ -91,7 +93,7 @@ pub fn ui_scale(dpi_scale: f32, client_w: f32, client_h: f32) -> f32 {
     }
     let logical_h = client_h / dpi;
     let logical_w = client_w / dpi;
-    let factor = (logical_h / 1080.0).min(logical_w / 1600.0).clamp(0.70, 1.33);
+    let factor = (logical_h / 1080.0).min(logical_w / 1600.0).clamp(0.92, 1.18);
     dpi * factor
 }
 
@@ -1513,14 +1515,16 @@ mod tests {
         // physically larger in fullscreen, same proportion tier.
         let win = ui_scale(1.0, 1280.0, 720.0);
         let full = ui_scale(1.0, 2560.0, 1440.0);
-        assert!((win - 0.70).abs() < 0.01, "win={win}");
-        assert!((full - 1.33).abs() < 0.01, "full={full}");
+        // Windowed floor: 720p UI/fonts stay readable (was 0.70).
+        assert!((win - 0.92).abs() < 0.01, "win={win}");
+        // Fullscreen cap: 1440p not bloated (was 1.33).
+        assert!((full - 1.18).abs() < 0.01, "full={full}");
         assert_eq!(ui_scale(1.0, 1920.0, 1080.0), 1.0);
         // DPI still multiplies; degenerate size falls back.
         assert!((ui_scale(1.5, 2880.0, 1620.0) - 1.5).abs() < 0.01);
         assert_eq!(ui_scale(1.5, 0.0, 0.0), 1.5);
-        // Narrow-tall window is width-guarded.
-        assert!(ui_scale(1.0, 700.0, 1400.0) <= 0.71);
+        // Narrow-tall window hits the same readable floor.
+        assert!((ui_scale(1.0, 700.0, 1400.0) - 0.92).abs() < 0.01);
     }
 
     #[test]
