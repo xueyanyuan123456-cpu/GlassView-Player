@@ -231,16 +231,6 @@ pub fn glass_opacity_at(settings: Rect, px: f32, scale: f32) -> f64 {
     0.05 + track_fraction(track, px) * 0.90
 }
 
-/// Downscale target for the glass shader's blur chain: fixed
-/// ~270 rows (plugin pass 1), so the frost looks the same at
-/// any window size and the blur cost stays tiny. Never
-/// upscales a small window.
-pub fn glass_small_size(w: u32, h: u32) -> (u32, u32) {
-    let sh = h.min(270).max(2);
-    let sw = ((w as f32 * sh as f32 / h.max(1) as f32).round() as u32).max(2);
-    (sw.min(w.max(2)), sh)
-}
-
 /// Seek knob radius by interaction state (glass knob, user
 /// build #28): rest < hover < pressed/dragging. Feedback is
 /// immediate size (press response), no easing lag on drag.
@@ -1681,15 +1671,6 @@ mod tests {
         assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.0 GB");
     }
 
-    #[test]
-    fn glass_small_size_fixed_270_rows() {
-        assert_eq!(glass_small_size(2560, 1440), (480, 270));
-        assert_eq!(glass_small_size(1920, 1080), (480, 270));
-        assert_eq!(glass_small_size(1280, 720), (480, 270));
-        // Small window: never upscale.
-        assert_eq!(glass_small_size(640, 200), (640, 200));
-        assert_eq!(glass_small_size(2, 2), (2, 2));
-    }
 
     #[test]
     fn seek_knob_radius_states() {

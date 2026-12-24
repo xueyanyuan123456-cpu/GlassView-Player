@@ -30,7 +30,6 @@
 use crate::favorites::FavoritesStore;
 use crate::gesture::{self, Button, Gesture, Press};
 use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
-use crate::glass_shader::{GlassShader, GlassSurface};
 use crate::thumbs::ThumbWorker;
 use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
@@ -203,14 +202,17 @@ struct App {
     /// offset/opacity animation moves all three, so their
     /// geometry can never diverge into a double layer (#28).
     sidebar_root: Option<IDCompositionVisual>,
-    /// D3D11 glass shader (four-pass ModernGlass port); None
-    /// or failed => D2D backdrop-capture fallback.
-    glass_shader: Option<GlassShader>,
     /// Last backdrop capture instant (throttle ~25Hz).
     last_backdrop_capture: Option<Instant>,
     panel_capsule: Option<Panel>,
     panel_favorite: Option<Panel>,
     panel_window: Option<Panel>,
+    /// Single parent visual for the window-button pill (same
+    /// fix as sidebar_root): the panel lives at local (0,0)
+    /// under this root and ONLY the root carries offset/opacity,
+    /// so pill geometry has one source and cannot split into
+    /// the offset double frame seen in build #29.
+    window_root: Option<IDCompositionVisual>,
     /// DXGI factory kept for creating the menu popup's swap chain.
     factory: IDXGIFactory2,
     /// Context menu: a SEPARATE top-level layered popup window
@@ -640,7 +642,33 @@ impl App {
         // ensure_popup), not panels in this visual tree.
         // Created last: create_panel inserts above all siblings
         // (insertAbove=false), so window buttons stay topmost.
-        let panel_window = make_panel("window", layout.window_bar);
+        // Panel under its own root visual at local (0,0); the
+        // root alone is offset/faded (single-layer pill).
+        let window_root = match dcomp_device.create_visual() {
+            Ok(v) => {
+                let _ = unsafe { root_visual.AddVisual(&v, false, None) };
+                glass::set_visual_offset(
+                    &v, layout.window_bar.x, layout.window_bar.y, &log_path);
+                Some(v)
+            }
+            Err(e) => {
+                glass::append_log(&log_path, &format!("window root visual failed: {e}"));
+                None
+            }
+        };
+        let window_local = ui::Rect::new(0.0, 0.0, layout.window_bar.w, layout.window_bar.h);
+        let panel_window = match &window_root {
+            Some(root) => match glass::create_panel(
+                &dcomp_device, &factory, &device, root, window_local, "window", log_path.clone(),
+            ) {
+                Ok(panel) => Some(panel),
+                Err(e) => {
+                    glass::append_log(&log_path, &format!("panel window creation failed: {e}"));
+                    None
+                }
+            },
+            None => None,
+        };
         {
             // Edge-reveal model: sidebar starts retracted even
             // when enabled; pointer to the right edge pops it.
@@ -654,7 +682,6 @@ impl App {
                 glass::set_visual_opacity(root, 0.0);
             }
         }
-        let glass_shader = GlassShader::new(&device, log_path.clone());
         if let Err(e) = dcomp_device.commit() {
             glass::append_log(&log_path, &format!("dcomp initial Commit failed: {e}"));
         }
@@ -680,11 +707,11 @@ impl App {
             panel_sidebar_content,
             panel_sidebar_backdrop,
             sidebar_root,
-            glass_shader,
             last_backdrop_capture: None,
             panel_capsule,
             panel_favorite,
             panel_window,
+            window_root,
             factory,
             menu_popup: None,
             menu_rect: None,
@@ -1268,7 +1295,7 @@ impl App {
             if self.stats_open {
                 let r = self.layout.stats;
                 let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
-                glass.draw_stats(&popup.panel, local, r, &self.stats_lines, self.scale, self.settings.glass_opacity, self.glass_shader_active());
+                glass.draw_stats(&popup.panel, local, r, &self.stats_lines, self.scale, self.settings.glass_opacity);
             }
         }
     }
@@ -1514,84 +1541,6 @@ impl App {
 
     // ---- window / rendering ------------------------------------------
 
-    fn glass_shader_active(&self) -> bool {
-        self.glass_shader.as_ref().map(|g| !g.failed()).unwrap_or(false)
-    }
-
-    /// UI fade progress 0..=1 from the control-bar animation
-    /// (its y travels layout.y .. layout.y+28*scale).
-    fn ui_alpha(&self) -> f32 {
-        match self.control_anim {
-            Some(a) => {
-                let t = (a.current() - self.layout.control_bar.y)
-                    / (28.0 * self.scale).max(1.0);
-                (1.0 - t).clamp(0.0, 1.0)
-            }
-            None => if self.ui_visible { 1.0 } else { 0.0 },
-        }
-    }
-
-    /// Glass surfaces for the shader, at their PRESENTED
-    /// rects (animation values), so glass and foreground
-    /// panels move as one. Empty when UI is hidden: the
-    /// shader then does not run at all.
-    fn glass_surfaces(&self) -> Vec<GlassSurface> {
-        let s = self.scale;
-        let ua = self.ui_alpha();
-        let mut out = Vec::new();
-        if ua > 0.01 {
-            let bar_y = self.control_anim.map(|a| a.current())
-                .unwrap_or(self.layout.control_bar.y);
-            out.push(GlassSurface {
-                rect: ui::Rect::new(self.layout.control_bar.x, bar_y,
-                    self.layout.control_bar.w, self.layout.control_bar.h),
-                radius: 34.0 * s, alpha: ua, frost: 0.0,
-            });
-            out.push(GlassSurface {
-                rect: self.layout.capsule, radius: self.layout.capsule.h / 2.0,
-                alpha: ua, frost: 0.0,
-            });
-            out.push(GlassSurface {
-                rect: self.layout.window_bar, radius: self.layout.window_bar.h / 2.0,
-                alpha: ua, frost: 0.0,
-            });
-            if self.current_file.is_some() {
-                out.push(GlassSurface {
-                    rect: self.layout.favorite_btn,
-                    radius: self.layout.favorite_btn.h / 2.0,
-                    alpha: ua, frost: 0.0,
-                });
-            }
-        }
-        // Sidebar: slide position + fade, frostier (regular
-        // glass like the plugin's menus).
-        let sb = self.layout.sidebar;
-        let hidden_x = sb.x + sb.w + ui::PANEL_MARGIN * s;
-        let sb_x = self.sidebar_anim.map(|a| a.current())
-            .unwrap_or(if self.sidebar_revealed { sb.x } else { hidden_x });
-        let sb_alpha = ua * (1.0 - (sb_x - sb.x) / (sb.w + ui::PANEL_MARGIN * s).max(1.0))
-            .clamp(0.0, 1.0);
-        if sb_alpha > 0.01 {
-            out.push(GlassSurface {
-                rect: ui::Rect::new(sb_x, sb.y, sb.w, sb.h),
-                radius: 30.0 * s, alpha: sb_alpha, frost: 1.0,
-            });
-        }
-        // Open popup: its HWND sits above the main window; the
-        // shader glass in the video frame shows through its
-        // transparent panel (foreground only there too).
-        if let Some(kind) = self.popup_open() {
-            let r = self.popup_rect(kind);
-            let radius = match kind {
-                PopupKind::Menu => 20.0 * s,
-                PopupKind::Settings => 28.0 * s,
-                PopupKind::Stats => 24.0 * s,
-            };
-            out.push(GlassSurface { rect: r, radius, alpha: 1.0, frost: 1.0 });
-        }
-        out
-    }
-
     fn render_frame(&mut self) {
         // Per-frame hold watchdog: WM_TIMER is low priority and
         // can starve behind frame messages at high speed, so
@@ -1616,28 +1565,11 @@ impl App {
             Ok(tex) => tex,
             Err(_) => return,
         };
-        // Glass shader: mpv renders offscreen, four passes
-        // composite glass into the back buffer. No surfaces
-        // (UI hidden) or no shader => direct render as before.
-        let surfaces = if self.glass_shader_active() {
-            self.glass_surfaces()
-        } else {
-            Vec::new()
-        };
-        let mut shader_target: Option<ID3D11Texture2D> = None;
-        if !surfaces.is_empty() {
-            if let Some(shader) = &mut self.glass_shader {
-                shader_target = shader
-                    .ensure(&self.device, self.width, self.height)
-                    .cloned();
-            }
-            if shader_target.is_none() {
-                // Ensure failed: shader now marked failed;
-                // panels must repaint with fallback tint.
-                self.redraw_ui();
-            }
-        }
-        let target: &ID3D11Texture2D = shader_target.as_ref().unwrap_or(&back_buffer);
+        // mpv renders straight to the swap-chain back buffer
+        // (build #28 path; the #29 glass shader was removed
+        // for performance - backdrop capture below is the
+        // only glass cost, throttled ~25Hz, UI visible only).
+        let target: &ID3D11Texture2D = &back_buffer;
 
         let mut rendered = false;
         if let Some(mpv) = &self.mpv {
@@ -1699,26 +1631,8 @@ impl App {
         // Quarter-res downscale + Gaussian blur is GPU work on
         // the D2D context; the 240Hz Present path is untouched
         // and playback never waits on it beyond the throttle.
-        // Shader composite (or fallback blit on failure).
-        if shader_target.is_some() && (rendered || force) {
-            let tint = ui::glass_tint_alpha(self.settings.glass_opacity);
-            let ok = match &mut self.glass_shader {
-                Some(shader) => shader.run(
-                    &self.device, &self.context, &back_buffer,
-                    &surfaces, self.scale, tint),
-                None => false,
-            };
-            if !ok {
-                if let Some(shader) = &self.glass_shader {
-                    shader.blit_to(&self.context, &back_buffer);
-                }
-                self.redraw_ui();
-            }
-        }
         let mut backdrop_captured = false;
-        if shader_target.is_none()
-            && !self.glass_shader_active()
-            && (rendered || force)
+        if (rendered || force)
             && (self.ui_visible || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
                 .map(|at| at.elapsed() >= std::time::Duration::from_millis(40))
@@ -1781,7 +1695,8 @@ impl App {
             ("sidebar-backdrop", &mut self.panel_sidebar_backdrop, sidebar_local),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("favorite", &mut self.panel_favorite, self.layout.favorite_btn),
-            ("window", &mut self.panel_window, self.layout.window_bar),
+            ("window", &mut self.panel_window,
+             ui::Rect::new(0.0, 0.0, self.layout.window_bar.w, self.layout.window_bar.h)),
         ] {
             if let Some(panel) = panel {
                 if let Err(e) = panel.resize(rect) {
@@ -2222,9 +2137,6 @@ impl App {
         self.log(&format!(
             "{} popup open rect=({:.0},{:.0},{:.0}x{:.0})",
             kind.name(), rect.x, rect.y, rect.w, rect.h));
-        if self.glass_shader_active() {
-            self.render_frame_forced();
-        }
     }
 
     /// Synchronous close: clear the logical state FIRST (so
@@ -2257,9 +2169,6 @@ impl App {
         self.closing_popup = None;
         self.log(&format!("{} popup close", kind.name()));
         self.redraw_ui();
-        if self.glass_shader_active() {
-            self.render_frame_forced();
-        }
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
@@ -2738,7 +2647,6 @@ impl App {
             start_fullscreen: self.settings.start_fullscreen,
             ui_hide_seconds: self.settings.ui_hide_seconds,
             glass_opacity: self.settings.glass_opacity,
-            glass_shader_active: self.glass_shader_active(),
             seek_active: self.seek_preview.is_some()
                 || self.pressed_hit == Hit::Progress,
             has_file: self.current_file.is_some(),
@@ -2918,9 +2826,11 @@ impl App {
             glass::set_visual_opacity(
                 root, if self.sidebar_revealed && self.ui_visible { 1.0 } else { 0.0 });
         }
-        if let Some(panel) = &self.panel_window {
-            panel.set_offset(self.layout.window_bar.x, self.layout.window_bar.y);
-            panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+        if let Some(root) = &self.window_root {
+            glass::set_visual_offset(
+                root, self.layout.window_bar.x, self.layout.window_bar.y,
+                &self.paths.logs.join("app.log"));
+            glass::set_visual_opacity(root, if self.ui_visible { 1.0 } else { 0.0 });
         }
         self.commit_dcomp("apply panel offsets");
     }
@@ -2985,8 +2895,8 @@ impl App {
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        if let Some(panel) = &self.panel_window {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        if let Some(root) = &self.window_root {
+            glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if self.current_file.is_some() {
             if let Some(panel) = &self.panel_favorite {
@@ -2998,8 +2908,8 @@ impl App {
                 glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
         }
-        // Glass shader rects must track the fade/slide even
-        // while paused (no mpv frame messages then).
+        // DComp fade/slide runs on the compositor; the timer
+        // only drives autoscroll/star/settle bookkeeping.
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.redraw_ui();
     }
@@ -3025,8 +2935,8 @@ impl App {
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        if let Some(panel) = &self.panel_window {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        if let Some(root) = &self.window_root {
+            glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         if let Some(root) = &self.sidebar_root {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
@@ -3647,9 +3557,6 @@ impl App {
             panel.set_opacity(1.0);
         }
         self.commit_dcomp("favorite button drag");
-        if self.glass_shader_active() {
-            self.render_frame_forced();
-        }
     }
 
     fn drag_volume(&mut self, x: f32) {
@@ -3714,9 +3621,6 @@ impl App {
                 if w != self.settings.sidebar_width_px {
                     self.settings.sidebar_width_px = w;
                     self.relayout();
-                    if self.glass_shader_active() {
-                        self.render_frame_forced();
-                    }
                 }
                 return;
             }
@@ -4113,20 +4017,6 @@ impl App {
     /// 16ms tick: autoscroll integration + star transition.
     fn on_anim_timer(&mut self) {
         let mut active = false;
-        // Sidebar slide / UI fade: shader rects track the
-        // presented position, which needs frames even while
-        // paused (mpv sends none then).
-        let glass_anim = [self.sidebar_anim, self.control_anim]
-            .iter()
-            .flatten()
-            .any(|a| a.started.elapsed()
-                < std::time::Duration::from_millis(a.duration_ms as u64));
-        if glass_anim {
-            active = true;
-            if self.glass_shader_active() {
-                self.render_frame_forced();
-            }
-        }
         if self.autoscroll.is_none() {
             if let Some(anim) = self.sidebar_scroll_anim {
             if anim.started.elapsed() >= std::time::Duration::from_millis(anim.duration_ms as u64) {
@@ -4678,9 +4568,6 @@ unsafe extern "system" fn popup_wnd_proc(
                 app.settings.glass_opacity = ui::glass_opacity_at(local, x as f32, app.scale);
                 app.redraw_settings();
                 app.redraw_ui();
-                if app.glass_shader_active() {
-                    app.render_frame_forced();
-                }
                 return LRESULT(0);
             }
             let hit = match kind {
@@ -4739,9 +4626,6 @@ unsafe extern "system" fn popup_wnd_proc(
                                 ui::glass_opacity_at(local, x as f32, app.scale);
                             app.redraw_settings();
                             app.redraw_ui();
-                            if app.glass_shader_active() {
-                                app.render_frame_forced();
-                            }
                         }
                         ui::ClickRoute::Settings(Some(row)) => {
                             // Press-to-activate + immediate redraw:

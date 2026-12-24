@@ -4,15 +4,13 @@
 //!
 //! Glass material: unified modernz dark liquid glass on EVERY
 //! surface (control bar, sidebar, settings, menu, capsule, star,
-//! window buttons, stats). Primary path is the D3D11 glass
-//! shader (glass_shader.rs: downscale + H/V Gaussian + SDF
-//! refraction/rim/shadow composite into the video frame, the
-//! ModernGlass four-pass model); panels then draw foreground
-//! only. Fallback (shader unavailable): tint #17181C over a
-//! D2D backdrop blur sampled from the frame. The glass-opacity
-//! slider drives tint alpha on all surfaces at once. Panel
-//! radius 34, margin 20 (modernz geometry). All sizes are
-//! physical pixels; base sizes multiply by `UiSnapshot::scale`.
+//! window buttons, stats): tint #17181C over a D2D backdrop blur
+//! sampled from the video frame (build #28 path; the #29 D3D11
+//! glass shader was removed - performance bug, no visible gain).
+//! The glass-opacity slider drives tint alpha on all surfaces at
+//! once. Panel radius 34, margin 20 (modernz geometry). All
+//! sizes are physical pixels; base sizes multiply by
+//! `UiSnapshot::scale`.
 
 use crate::gesture::format_time;
 use crate::ui::{self, Hit, PlaylistItem, Rect};
@@ -121,10 +119,6 @@ pub struct UiSnapshot<'a> {
     pub start_fullscreen: bool,
     pub ui_hide_seconds: f64,
     pub glass_opacity: f64,
-    /// True when the D3D11 glass shader composites the glass
-    /// into the video frame: panels then draw foreground only
-    /// (no backdrop/tint of their own, or it would double).
-    pub glass_shader_active: bool,
     /// Progress knob pressed/dragging (glass knob enlarges).
     pub seek_active: bool,
     pub has_file: bool,
@@ -204,9 +198,8 @@ struct Backdrop {
     src_h: u32,
 }
 
-/// Backdrop downscale factor: plugin shader downscales then
-/// blurs; quarter res + Gaussian stddev 6 ~= 24px full-res
-/// frost at a fraction of the GPU cost.
+/// Backdrop downscale factor: quarter res + Gaussian stddev 6
+/// ~= 24px full-res frost at a fraction of the GPU cost.
 const BACKDROP_DOWN: f32 = 4.0;
 
 pub struct GlassRenderer {
@@ -415,9 +408,8 @@ impl GlassRenderer {
     }
     /// Capture the current video frame as the blurred glass
     /// backdrop: downscale the swap-chain back buffer to
-    /// quarter resolution, then D2D Gaussian blur. This is the
-    /// plugin shader's downscale + H/V blur + composite,
-    /// expressed with D2D effects on the sampled frame.
+    /// quarter resolution, then D2D Gaussian blur (D2D effects
+    /// on the sampled frame).
     /// Called throttled (~25Hz, UI visible only) BEFORE Present
     /// while the back buffer still holds the frame. GPU-only;
     /// failure leaves the previous backdrop (or tint-only).
@@ -578,17 +570,8 @@ impl GlassRenderer {
     /// hairline light edge (plugin glass_border_opacity 8) +
     /// specular top line. `client` locates the panel over the
     /// video for backdrop sampling; `r` is panel-local.
-    fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64, shader_active: bool) {
+    fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) {
         let s = ui::sane_scale(scale);
-        if shader_active {
-            // The shader already composited blur+refraction+
-            // tint+rim+shadow into the video frame under this
-            // panel; drawing our own backdrop/tint here would
-            // double the glass (build #28 double layer). Keep
-            // only the faintest hairline (plugin ASS edge 8%).
-            self.stroke_rounded(r.inset(0.5 * s, 0.5 * s), radius, white(0.08), 1.0 * s);
-            return;
-        }
         self.draw_backdrop(client, r, radius);
         let a = ui::glass_tint_alpha(opacity);
         let tint = |alpha: f32| color(0x17 as f32 / 255.0, 0x18 as f32 / 255.0, 0x1C as f32 / 255.0, alpha);
@@ -697,7 +680,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, bar.w - 2.0, bar.h - 2.0);
-        self.glass_panel(bar, local, 34.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(bar, local, 34.0 * s, s, snap.glass_opacity);
         let c = ui::control_layout(Rect::new(0.0, 0.0, bar.w, bar.h), s);
         let fg = white(0.96);
         // Filename row
@@ -806,7 +789,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
-        self.glass_panel(sidebar, local, 30.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(sidebar, local, 30.0 * s, s, snap.glass_opacity);
         self.end(panel);
     }
 
@@ -819,8 +802,8 @@ impl GlassRenderer {
         let header_h = ui::sidebar_header_h(s);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
         // Frame only: header text/buttons + scrollbar. NO
-        // outline stroke here: the backdrop panel (or the
-        // glass shader) already draws the rim, and a second
+        // outline stroke here: the backdrop panel already
+        // draws the rim, and a second
         // outline from this layer read as a double UI layer
         // whenever the two rects differed by a pixel (#28).
         let _ = local;
@@ -1118,7 +1101,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
         if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
@@ -1145,7 +1128,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, capsule.w - 2.0, capsule.h - 2.0);
-        self.glass_panel(capsule, local, local.h / 2.0, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(capsule, local, local.h / 2.0, s, snap.glass_opacity);
         let fg = ink(0.92);
         self.fill_circle(22.0 * s, capsule.h / 2.0, 11.0 * s, white(0.10));
         self.stroke_rounded(
@@ -1178,7 +1161,7 @@ impl GlassRenderer {
         let header_h = ui::settings_header_h(s);
         let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         self.text_shadowed(
             "设置",
@@ -1369,7 +1352,6 @@ impl GlassRenderer {
         lines: &[(String, String)],
         scale: f32,
         glass_opacity: f64,
-        glass_shader_active: bool,
     ) {
         let Some(fmt) = self.formats(scale) else { return };
         if !self.begin(panel) {
@@ -1377,7 +1359,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 24.0 * s, s, glass_opacity, glass_shader_active);
+        self.glass_panel(client, local, 24.0 * s, s, glass_opacity);
         self.text_shadowed(
             "播放信息",
             Rect::new(18.0 * s, 10.0 * s, rect.w - 90.0 * s, 28.0 * s),
@@ -1431,7 +1413,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         let items: [(String, String); ui::MENU_ITEMS] = [
             (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, "空格".into()),
@@ -1494,7 +1476,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity, snap.glass_shader_active);
+        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
         let w = ui::window_control_layout(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         // (button rect, hit, hover tint)
         let buttons = [
