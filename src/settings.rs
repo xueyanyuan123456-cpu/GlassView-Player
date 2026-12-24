@@ -85,3 +85,33 @@ impl Settings {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_clamps_out_of_range() {
+        let s = Settings {
+            hold_speed: 100.0,
+            click_seek_seconds: 0.0,
+            sidebar_width_px: 10,
+            volume: 999.0,
+            amf_frc_profile: "bogus".to_string(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(s.hold_speed, 8.0);
+        assert_eq!(s.click_seek_seconds, 0.5);
+        assert_eq!(s.sidebar_width_px, 200);
+        assert_eq!(s.volume, 130.0);
+        assert_eq!(s.amf_frc_profile, "auto");
+    }
+
+    #[test]
+    fn defaults_are_sane() {
+        let s = Settings::default().sanitized();
+        assert_eq!(s.hold_speed, 2.0);
+        assert!(!s.amf_frc_enabled);
+    }
+}

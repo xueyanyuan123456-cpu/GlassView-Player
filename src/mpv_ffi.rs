@@ -75,6 +75,55 @@ pub type FnMpvRenderContextSetUpdateCallback = unsafe extern "C" fn(
     *mut c_void,
 );
 
+// Property formats (mpv_format in client.h).
+pub const MPV_FORMAT_NONE: c_int = 0;
+pub const MPV_FORMAT_STRING: c_int = 1;
+pub const MPV_FORMAT_FLAG: c_int = 3;
+pub const MPV_FORMAT_INT64: c_int = 4;
+pub const MPV_FORMAT_DOUBLE: c_int = 5;
+
+// Event ids (mpv_event_id in client.h).
+pub const MPV_EVENT_NONE: c_int = 0;
+pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_START_FILE: c_int = 6;
+pub const MPV_EVENT_END_FILE: c_int = 7;
+pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+
+/// `mpv_event` from client.h.
+#[repr(C)]
+pub struct mpv_event {
+    pub event_id: c_int,
+    pub error: c_int,
+    pub reply_userdata: u64,
+    pub data: *mut c_void,
+}
+
+/// `mpv_event_end_file` from client.h (reason: 0 EOF, 2 stop, 3 quit,
+/// 4 error, 5 redirect).
+#[repr(C)]
+pub struct mpv_event_end_file {
+    pub reason: c_int,
+    pub error: c_int,
+    pub playlist_entry_id: i64,
+    pub playlist_insert_id: i64,
+    pub playlist_insert_num_entries: c_int,
+}
+
+pub const MPV_END_FILE_REASON_EOF: c_int = 0;
+pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
+pub type FnMpvGetProperty =
+    unsafe extern "C" fn(*mut mpv_handle, *const c_char, c_int, *mut c_void) -> c_int;
+pub type FnMpvSetProperty =
+    unsafe extern "C" fn(*mut mpv_handle, *const c_char, c_int, *mut c_void) -> c_int;
+pub type FnMpvWaitEvent = unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event;
+pub type FnMpvSetWakeupCallback = unsafe extern "C" fn(
+    *mut mpv_handle,
+    Option<unsafe extern "C" fn(*mut c_void)>,
+    *mut c_void,
+);
+pub type FnMpvFree = unsafe extern "C" fn(*mut c_void);
+
 #[derive(Clone, Copy)]
 pub struct MpvApi {
     pub create: FnMpvCreate,
@@ -91,6 +140,11 @@ pub struct MpvApi {
     pub render_context_report_swap: FnMpvRenderContextReportSwap,
     pub render_context_free: FnMpvRenderContextFree,
     pub render_context_set_update_callback: FnMpvRenderContextSetUpdateCallback,
+    pub get_property: FnMpvGetProperty,
+    pub set_property: FnMpvSetProperty,
+    pub wait_event: FnMpvWaitEvent,
+    pub set_wakeup_callback: FnMpvSetWakeupCallback,
+    pub free: FnMpvFree,
 }
 
 #[cfg(windows)]
@@ -158,6 +212,11 @@ mod loader {
                 "mpv_render_context_set_update_callback",
                 FnMpvRenderContextSetUpdateCallback
             ),
+            get_property: sym!("mpv_get_property", FnMpvGetProperty),
+            set_property: sym!("mpv_set_property", FnMpvSetProperty),
+            wait_event: sym!("mpv_wait_event", FnMpvWaitEvent),
+            set_wakeup_callback: sym!("mpv_set_wakeup_callback", FnMpvSetWakeupCallback),
+            free: sym!("mpv_free", FnMpvFree),
         };
         Ok(LoadedMpv {
             _module: module,

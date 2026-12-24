@@ -1,3 +1,4 @@
+#![allow(dead_code)] // tokens consumed by the glass UI stage
 //! Motion tokens for the DirectComposition UI.
 //!
 //! Rules carried over from the design-engineering skills
