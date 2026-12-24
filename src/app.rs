@@ -207,6 +207,12 @@ struct App {
     stats_refreshed: Option<Instant>,
     drag_mode: DragMode,
     speed: f64,
+    /// User-chosen base speed (menu/control cycle). Hold-speed
+    /// restores THIS, never the current speed: if a previous
+    /// hold ever stuck, capturing self.speed at engage would
+    /// make restore == hold speed and the bug self-perpetuating
+    /// (build #16 still stuck after keyup+watchdog fixes).
+    base_speed: f64,
     /// framedrop mode last sent to mpv; set_speed only sends
     /// the command when the mode actually changes (flipping it
     /// mid-GOP on every speed change stuttered).
@@ -484,6 +490,7 @@ impl App {
             stats_refreshed: None,
             drag_mode: DragMode::None,
             speed: 1.0,
+            base_speed: 1.0,
             framedrop_mode: ui::framedrop_mode(1.0),
             seek_preview: None,
             stats_rc_logged: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -736,13 +743,18 @@ impl App {
         if let Some(mpv) = &self.mpv {
             if let Ok(n) = CString::new(name) {
                 let mut v = value;
-                unsafe {
+                let rc = unsafe {
                     (mpv.loaded.api.set_property)(
                         mpv.handle,
                         n.as_ptr(),
                         MPV_FORMAT_DOUBLE,
                         &mut v as *mut _ as *mut c_void,
-                    );
+                    )
+                };
+                if rc < 0 {
+                    self.log(&format!(
+                        "mpv set_property {name}={value} rejected rc={rc} {}",
+                        error_text(&mpv.loaded.api, rc)));
                 }
             }
         }
@@ -1134,6 +1146,23 @@ impl App {
         }
         self.speed = speed;
         self.set_property_double("speed", speed);
+        // Verify mpv actually took it (build #16 log showed
+        // restore executed yet playback stayed fast): read
+        // back, and if it disagrees retry via command path.
+        let readback = self.get_property_double("speed");
+        self.log(&format!(
+            "set_speed {speed:.2} mpv_readback={}",
+            readback.map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "<unavailable>".into())));
+        if readback.map(|v| (v - speed).abs() > 0.01).unwrap_or(true) {
+            self.log("set_speed readback mismatch, retrying via command");
+            self.command(&format!("set speed {speed}"));
+            self.log(&format!(
+                "set_speed after command mpv_readback={}",
+                self.get_property_double("speed")
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "<unavailable>".into())));
+        }
         // Thumbnail extraction is soft-decode on a background
         // thread; at high speed it competes for CPU with the
         // decoder, so pause it until speed returns to normal
@@ -1213,6 +1242,10 @@ impl App {
     // ---- window / rendering ------------------------------------------
 
     fn render_frame(&mut self) {
+        // Per-frame hold watchdog: WM_TIMER is low priority and
+        // can starve behind frame messages at high speed, so
+        // also poll the physical key on every frame.
+        self.poll_hold_key("frame");
         self.render_frame_inner(false);
     }
 
@@ -1939,7 +1972,7 @@ impl App {
                             self.on_key_up(VK_RIGHT.0);
                         } else {
                             state.engaged = true;
-                            state.prev_speed = self.speed;
+                            state.prev_speed = self.base_speed;
                             let speed = self.settings.hold_speed;
                             let prev = state.prev_speed;
                             self.log(&format!(
@@ -1958,12 +1991,7 @@ impl App {
                 // is up while we still think it is held, run
                 // the normal key-up path (restore prev speed,
                 // or short-press seek if never engaged).
-                if self.right_key.is_some()
-                    && unsafe { GetAsyncKeyState(VK_RIGHT.0 as i32) } >= 0
-                {
-                    self.log("hold-speed watchdog: key physically up, restoring");
-                    self.on_key_up(VK_RIGHT.0);
-                }
+                self.poll_hold_key("timer");
                 // Safety net: once a show/hide/slide animation should be
                 // done, snap panels to their exact final offset/opacity so
                 // a broken animation can never leave the UI invisible.
@@ -2021,7 +2049,19 @@ impl App {
                 // for this key): start the hold timer. Short press
                 // seeks on key-up; holding engages hold-speed.
                 if self.right_key.is_none() {
-                    self.right_key = Some(RightKeyState { engaged: false, prev_speed: self.speed });
+                    // Self-heal a previously stuck hold: current
+                    // speed differs from base with no hold active.
+                    if (self.speed - self.base_speed).abs() > 0.01 {
+                        self.log(&format!(
+                            "hold-speed self-heal: speed={:.2} base={:.2}, restoring base",
+                            self.speed, self.base_speed));
+                        let base = self.base_speed;
+                        self.set_speed(base);
+                    }
+                    self.log(&format!(
+                        "hold-speed keydown base={:.2} hold={:.2}",
+                        self.base_speed, self.settings.hold_speed));
+                    self.right_key = Some(RightKeyState { engaged: false, prev_speed: self.base_speed });
                     unsafe {
                         SetTimer(Some(self.hwnd), TIMER_KEY_HOLD, gesture::HOLD_THRESHOLD_MS as u32, None);
                     }
@@ -2054,16 +2094,32 @@ impl App {
     }
 
 
+    /// Physical-key watchdog, called from TIMER_UI and every
+    /// rendered frame. High bit of GetAsyncKeyState = key down.
+    fn poll_hold_key(&mut self, source: &str) {
+        if self.right_key.is_some()
+            && unsafe { GetAsyncKeyState(VK_RIGHT.0 as i32) } & (0x8000u16 as i16) == 0
+        {
+            self.log(&format!(
+                "hold-speed watchdog ({source}): key physically up, restoring"));
+            self.on_key_up(VK_RIGHT.0);
+        }
+    }
+
     fn on_key_up(&mut self, vk: u16) {
         if vk == VK_RIGHT.0 {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
-            if let Some(state) = self.right_key.take() {
-                if state.engaged {
+            match self.right_key.take() {
+                Some(state) if state.engaged => {
                     self.log(&format!(
                         "hold-speed end restore={:.2}", state.prev_speed));
                     self.set_speed(state.prev_speed);
-                } else {
+                }
+                Some(_state) => {
                     self.seek_relative(self.settings.click_seek_seconds);
+                }
+                None => {
+                    self.log("hold-speed keyup with no active hold (ignored)");
                 }
             }
         }
@@ -2423,9 +2479,12 @@ impl App {
 
     fn cycle_speed(&mut self) {
         const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
-        let idx = SPEEDS.iter().position(|s| (*s - self.speed).abs() < 0.01).unwrap_or(2);
-        self.speed = SPEEDS[(idx + 1) % SPEEDS.len()];
-        self.set_speed(self.speed);
+        let idx = SPEEDS.iter().position(|s| (*s - self.base_speed).abs() < 0.01).unwrap_or(2);
+        self.base_speed = SPEEDS[(idx + 1) % SPEEDS.len()];
+        self.log(&format!("base speed -> {:.2}", self.base_speed));
+        if self.right_key.as_ref().map(|s| s.engaged) != Some(true) {
+            self.set_speed(self.base_speed);
+        }
         self.redraw_control();
     }
 
@@ -3134,6 +3193,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             // VK_RIGHT repeat is ignored: hold detection is timer-based.
             let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_F5.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
+            if vk == VK_RIGHT.0 && repeat && app.right_key.is_none() {
+                // Suspicious: auto-repeat arriving with no hold
+                // active (queued repeats after key-up). Filtered
+                // below; logged to prove/disprove re-engage.
+                app.log("right-arrow repeat keydown with no active hold (filtered)");
+            }
             if !(repeat && toggle_key) {
                 app.on_key(vk);
             }
