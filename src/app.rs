@@ -28,7 +28,7 @@
 //!   (mpv OSD disabled: osd-level=0, osd-bar=no; subtitles unaffected)
 
 use crate::gesture::{self, Button, Gesture, Press};
-use crate::glass::{self, AnimProp, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
+use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
 use crate::thumbs::ThumbWorker;
 use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
@@ -47,9 +47,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
@@ -76,7 +74,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -164,7 +162,7 @@ struct App {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
-    dcomp_device: IDCompositionDevice,
+    dcomp_device: DcompDevice,
     _dcomp_target: IDCompositionTarget,
     _root_visual: IDCompositionVisual,
     _video_visual: IDCompositionVisual,
@@ -392,21 +390,23 @@ impl App {
         };
         let swap_chain = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None)? };
 
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device)? };
-        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true)? };
-        let root_visual = unsafe { dcomp_device.CreateVisual()? };
-        let video_visual = unsafe { dcomp_device.CreateVisual()? };
+        let log_path = paths.logs.join("app.log");
+        // Modern DComp device first (Visual3 opacity/visibility/
+        // animation); legacy fallback inside, logged either way.
+        let dcomp_device = DcompDevice::create(&dxgi_device, &log_path)?;
+        let dcomp_target = dcomp_device.create_target_for_hwnd(hwnd)?;
+        let root_visual = dcomp_device.create_visual()?;
+        let video_visual = dcomp_device.create_visual()?;
         unsafe {
             video_visual.SetContent(&swap_chain)?;
             // NULL reference + insertAbove=TRUE = below all siblings (bottom).
             // The video must stay under every glass panel; see glass::create_panel.
             root_visual.AddVisual(&video_visual, true, None)?;
             dcomp_target.SetRoot(&root_visual)?;
-            dcomp_device.Commit()?;
+            dcomp_device.commit()?;
         }
         let layout = ui::compute_layout(
             init_w as f32, init_h as f32, settings.sidebar_width_px as f32, scale);
-        let log_path = paths.logs.join("app.log");
         let glass = match GlassRenderer::new(&dxgi_device, log_path.clone()) {
             Ok(g) => Some(g),
             Err(e) => {
@@ -444,7 +444,7 @@ impl App {
                 panel.set_opacity(0.0);
             }
         }
-        if let Err(e) = unsafe { dcomp_device.Commit() } {
+        if let Err(e) = dcomp_device.commit() {
             glass::append_log(&log_path, &format!("dcomp initial Commit failed: {e}"));
         }
 
@@ -727,7 +727,7 @@ impl App {
     /// DComp Commit with failure logging. A silently failed
     /// Commit is exactly how closed panels stayed on screen.
     fn commit_dcomp(&self, context: &str) {
-        if let Err(e) = unsafe { self.dcomp_device.Commit() } {
+        if let Err(e) = self.dcomp_device.commit() {
             self.log(&format!("dcomp Commit failed ({context}): {e}"));
         }
     }
@@ -1646,14 +1646,14 @@ impl App {
         // mirroring the main window.
         let app_ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) };
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr); }
-        let target = match unsafe { self.dcomp_device.CreateTargetForHwnd(hwnd, true) } {
+        let target = match self.dcomp_device.create_target_for_hwnd(hwnd) {
             Ok(v) => v,
             Err(e) => {
                 self.log(&format!("{name} popup DComp target failed: {e}"));
                 return false;
             }
         };
-        let root = match unsafe { self.dcomp_device.CreateVisual() } {
+        let root = match self.dcomp_device.create_visual() {
             Ok(v) => v,
             Err(_) => return false,
         };
@@ -1763,12 +1763,7 @@ impl App {
         self.drag_mode = DragMode::None;
         self.last_left_click = None;
         self.pending_top_click = None;
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
-        if let Some(state) = self.right_key.take() {
-            if state.engaged {
-                self.set_speed(state.prev_speed);
-            }
-        }
+        self.end_hold_speed("menu open");
         unsafe { let _ = ReleaseCapture(); }
         if !self.ensure_popup(PopupKind::Menu) {
             return;
@@ -1937,15 +1932,38 @@ impl App {
                 // hold-speed, remember the speed to restore.
                 if let Some(state) = &mut self.right_key {
                     if !state.engaged {
-                        state.engaged = true;
-                        state.prev_speed = self.speed;
-                        let speed = self.settings.hold_speed;
-                        self.set_speed(speed);
+                        // Key already physically up (keyup lost
+                        // before the threshold): treat as the
+                        // short press it was, never engage.
+                        if unsafe { GetAsyncKeyState(VK_RIGHT.0 as i32) } >= 0 {
+                            self.on_key_up(VK_RIGHT.0);
+                        } else {
+                            state.engaged = true;
+                            state.prev_speed = self.speed;
+                            let speed = self.settings.hold_speed;
+                            let prev = state.prev_speed;
+                            self.log(&format!(
+                                "hold-speed start speed={speed:.2} prev={prev:.2}"));
+                            self.set_speed(speed);
+                        }
                     }
                 }
             }
             TIMER_TITLE => self.update_title(),
             TIMER_UI => {
+                // Hold-speed watchdog: WM_KEYUP can be lost
+                // (modal popup gate/focus steal/UAC) leaving
+                // hold-speed stuck on after release — the
+                // reported bug. Poll the physical key; if it
+                // is up while we still think it is held, run
+                // the normal key-up path (restore prev speed,
+                // or short-press seek if never engaged).
+                if self.right_key.is_some()
+                    && unsafe { GetAsyncKeyState(VK_RIGHT.0 as i32) } >= 0
+                {
+                    self.log("hold-speed watchdog: key physically up, restoring");
+                    self.on_key_up(VK_RIGHT.0);
+                }
                 // Safety net: once a show/hide/slide animation should be
                 // done, snap panels to their exact final offset/opacity so
                 // a broken animation can never leave the UI invisible.
@@ -2041,10 +2059,25 @@ impl App {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
             if let Some(state) = self.right_key.take() {
                 if state.engaged {
+                    self.log(&format!(
+                        "hold-speed end restore={:.2}", state.prev_speed));
                     self.set_speed(state.prev_speed);
                 } else {
                     self.seek_relative(self.settings.click_seek_seconds);
                 }
+            }
+        }
+    }
+
+    /// Restore hold-speed if engaged (focus loss / popup open /
+    /// app deactivation): same end state as key-up, logged.
+    fn end_hold_speed(&mut self, why: &str) {
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
+        if let Some(state) = self.right_key.take() {
+            if state.engaged {
+                self.log(&format!(
+                    "hold-speed end ({why}) restore={:.2}", state.prev_speed));
+                self.set_speed(state.prev_speed);
             }
         }
     }
@@ -2059,12 +2092,7 @@ impl App {
         self.press = None;
         self.pressed_hit = Hit::None;
         self.drag_mode = DragMode::None;
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_KEY_HOLD); }
-        if let Some(state) = self.right_key.take() {
-            if state.engaged {
-                self.set_speed(state.prev_speed);
-            }
-        }
+        self.end_hold_speed("focus lost");
     }
 
     // ---- glass UI ------------------------------------------------------
@@ -2901,6 +2929,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.close_popup(kind);
                 return LRESULT(0);
             }
+            WM_KEYUP | WM_SYSKEYUP => {
+                // Never swallow key-up: a right-arrow released
+                // while a popup owns focus must still end
+                // hold-speed (stuck-fast-forward bug).
+                app.on_key_up(wparam.0 as u16);
+                return LRESULT(0);
+            }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
                 // Expected: show_popup moved capture+focus to
                 // the popup. The popup proc closes it if IT
@@ -2980,6 +3015,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_KILLFOCUS => {
             app.on_focus_lost();
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                app.end_hold_speed("app deactivated");
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -3098,7 +3139,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
-        WM_KEYUP => {
+        WM_KEYUP | WM_SYSKEYUP => {
             // Allowed even with a popup open so hold-speed can
             // never stick; on_key_up only restores speed/seeks
             // for a right-arrow press that started before.
@@ -3236,6 +3277,12 @@ unsafe extern "system" fn popup_wnd_proc(
             } else if !repeat && kind == PopupKind::Stats && vk == VK_F5.0 {
                 app.set_stats_open(false, "toggle key");
             }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            // Focus is on the popup, so key-up lands here:
+            // still end hold-speed, never swallow it.
+            app.on_key_up(wparam.0 as u16);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {

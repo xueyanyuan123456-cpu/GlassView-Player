@@ -42,4 +42,6 @@ Portable Windows video player: Rust shell + libmpv 0.42, liquid glass UI, Direct
 - 高倍速：上限 3x；mpv 按显示刷新率对齐帧节奏（display-resample + 实测刷新率覆盖），>1.5x 自动启用解码+输出双重丢帧保流畅，缩略图抽帧在高倍速时暂停；常驻 scaletempo2 音频滤镜，长按进/出倍速不再重建音频链；F5 第一行显示构建号，并回读视频同步/丢帧策略/刷新率覆盖/音频滤镜
 - 设置面板与 F5 覆盖层（与右键菜单同为独立弹窗窗口 + 鼠标捕获模态，三者互斥）：选项按下即生效并即时重绘；点面板外、右上角 ×（设置）或 Esc 同步关闭，无残影；F5 行高自适应不截断
 - 机械硬盘：进度条拖动只预览位置、松开才精确跳转一次；深内存 demuxer 缓存（预读 25s / 400MiB，不写磁盘缓存），拖动时暂停缩略图抽帧
+- 长按 → 倍速松开必恢复：keyup 全路径放行（弹窗模态/焦点在弹窗时也不吞）+ 120ms 物理键状态看门狗兜底，失焦/切走自动恢复；日志记录 hold-speed start/end
+- DirectComposition 设备走现代接口（CreateDevice3/DesktopDevice，失败逐级回退旧接口并记日志）：Visual3 透明度/可见性/原生动画真生效，面板自检 visual3_ok 应为 true
 - 设置：长按倍速、方向键快进秒数、amf_frc 开关、排序、缩略图大小、文件名/大小显示、播放模式，保存到 `data/config/settings.json`（多实例原子写）

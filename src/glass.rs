@@ -26,7 +26,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionAnimation, IDCompositionDevice, IDCompositionVisual, IDCompositionVisual3,
+    DCompositionCreateDevice, DCompositionCreateDevice2, DCompositionCreateDevice3,
+    IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionDevice,
+    IDCompositionDevice2, IDCompositionDevice3, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionVisual3,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -1164,9 +1167,113 @@ impl GlassRenderer {
     }
 }
 
+
+/// DirectComposition device, modern path first.
+///
+/// The legacy `DCompositionCreateDevice` + `IDCompositionDevice`
+/// path creates visuals that do NOT support
+/// `IDCompositionVisual3` (app.log: every panel
+/// `visual3_ok=false`, opacity/visibility/animation calls all
+/// failing silently — the ghost-panel root cause). Visual3 is
+/// only reachable when the device is created through
+/// `DCompositionCreateDevice3` (IDCompositionDevice3) or
+/// `DCompositionCreateDevice2` (IDCompositionDesktopDevice):
+/// their `CreateVisual` (via IDCompositionDevice2) returns
+/// visuals that QI to Visual3. The desktop interface is still
+/// required for HWND targets, so the modern variant holds both
+/// (same underlying object, QI'd — the Chromium dc_layer_tree
+/// pattern). Any failure falls back one rung, logged, so the
+/// player still presents exactly as before on old systems.
+pub enum DcompDevice {
+    Modern {
+        device: IDCompositionDevice2,
+        desktop: IDCompositionDesktopDevice,
+        // Kept alive when created via CreateDevice3; the other
+        // interfaces are QI views of the same object.
+        _device3: Option<IDCompositionDevice3>,
+    },
+    Legacy(IDCompositionDevice),
+}
+
+impl DcompDevice {
+    pub fn create(dxgi: &IDXGIDevice, log_path: &std::path::Path) -> windows::core::Result<Self> {
+        unsafe {
+            // Rung 1: Device3 + QI desktop.
+            match DCompositionCreateDevice3::<_, IDCompositionDevice3>(dxgi) {
+                Ok(device3) => match device3.cast::<IDCompositionDesktopDevice>() {
+                    Ok(desktop) => {
+                        append_log(log_path, "dcomp device: CreateDevice3 + DesktopDevice");
+                        let device = device3.cast::<IDCompositionDevice2>()?;
+                        return Ok(Self::Modern { device, desktop, _device3: Some(device3) });
+                    }
+                    Err(e) => append_log(log_path,
+                        &format!("dcomp CreateDevice3 desktop QI failed: {e}; trying CreateDevice2")),
+                },
+                Err(e) => append_log(log_path,
+                    &format!("dcomp CreateDevice3 failed: {e}; trying CreateDevice2")),
+            }
+            // Rung 2: CreateDevice2 straight to the desktop device.
+            match DCompositionCreateDevice2::<_, IDCompositionDesktopDevice>(dxgi) {
+                Ok(desktop) => {
+                    append_log(log_path, "dcomp device: CreateDevice2 + DesktopDevice");
+                    let device = desktop.cast::<IDCompositionDevice2>()?;
+                    return Ok(Self::Modern { device, desktop, _device3: None });
+                }
+                Err(e) => append_log(log_path,
+                    &format!("dcomp CreateDevice2 failed: {e}; falling back to legacy device")),
+            }
+            // Rung 3: legacy device (presents fine; Visual3
+            // opacity/visibility/animation unavailable).
+            let legacy: IDCompositionDevice = DCompositionCreateDevice(dxgi)?;
+            append_log(log_path, "dcomp device: legacy IDCompositionDevice (visual3 unavailable)");
+            Ok(Self::Legacy(legacy))
+        }
+    }
+
+    pub fn create_target_for_hwnd(
+        &self, hwnd: windows::Win32::Foundation::HWND,
+    ) -> windows::core::Result<IDCompositionTarget> {
+        unsafe {
+            match self {
+                Self::Modern { desktop, .. } => desktop.CreateTargetForHwnd(hwnd, true),
+                Self::Legacy(device) => device.CreateTargetForHwnd(hwnd, true),
+            }
+        }
+    }
+
+    pub fn create_visual(&self) -> windows::core::Result<IDCompositionVisual> {
+        unsafe {
+            match self {
+                // Visual2 from a modern device QIs to Visual3;
+                // hand back the base interface (same object).
+                Self::Modern { device, .. } => device.CreateVisual()?.cast(),
+                Self::Legacy(device) => device.CreateVisual(),
+            }
+        }
+    }
+
+    pub fn create_animation(&self) -> windows::core::Result<IDCompositionAnimation> {
+        unsafe {
+            match self {
+                Self::Modern { device, .. } => device.CreateAnimation(),
+                Self::Legacy(device) => device.CreateAnimation(),
+            }
+        }
+    }
+
+    pub fn commit(&self) -> windows::core::Result<()> {
+        unsafe {
+            match self {
+                Self::Modern { device, .. } => device.Commit(),
+                Self::Legacy(device) => device.Commit(),
+            }
+        }
+    }
+}
+
 /// Create a panel visual + swap chain as a child of `root`.
 pub fn create_panel(
-    dcomp: &IDCompositionDevice,
+    dcomp: &DcompDevice,
     factory: &IDXGIFactory2,
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     root: &IDCompositionVisual,
@@ -1189,7 +1296,7 @@ pub fn create_panel(
             Flags: 0,
         };
         let swap_chain = factory.CreateSwapChainForComposition(device, &desc, None)?;
-        let visual = dcomp.CreateVisual()?;
+        let visual = dcomp.create_visual()?;
         visual.SetContent(&swap_chain)?;
         visual.SetOffsetX2(rect.x)?;
         visual.SetOffsetY2(rect.y)?;
@@ -1309,7 +1416,7 @@ pub fn ease_out_value(from: f32, to: f32, elapsed_s: f32, duration_s: f32) -> f3
 }
 
 fn ease_out_animation(
-    dcomp: &IDCompositionDevice,
+    dcomp: &DcompDevice,
     from: f32,
     to: f32,
     duration_ms: u32,
@@ -1320,7 +1427,7 @@ fn ease_out_animation(
     }
     let d = (to - from) as f64;
     unsafe {
-        let anim = dcomp.CreateAnimation().ok()?;
+        let anim = dcomp.create_animation().ok()?;
         // value(t) = from + d*(3u - 3u^2 + u^3), u = t/T
         anim.AddCubic(0.0, from, (d * 3.0 / t) as f32, (d * -3.0 / (t * t)) as f32, (d / (t * t * t)) as f32)
             .ok()?;
@@ -1338,7 +1445,7 @@ pub enum AnimProp {
 
 /// Animate one visual property on the compositor thread.
 pub fn animate(
-    dcomp: &IDCompositionDevice,
+    dcomp: &DcompDevice,
     visual: &IDCompositionVisual,
     prop: AnimProp,
     from: f32,
@@ -1381,10 +1488,10 @@ pub fn animate(
             }
             None => set_static(visual),
         }
-        if let Err(e) = dcomp.Commit() {
+        if let Err(e) = dcomp.commit() {
             append_log(log_path, &format!("dcomp animate Commit failed: {e}"));
             set_static(visual);
-            if let Err(e) = dcomp.Commit() {
+            if let Err(e) = dcomp.commit() {
                 append_log(log_path, &format!("dcomp animate retry Commit failed: {e}"));
             }
         }
