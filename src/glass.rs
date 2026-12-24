@@ -86,6 +86,8 @@ pub struct Panel {
 }
 
 pub struct GlassRenderer {
+    log_path: std::path::PathBuf,
+    error_logged: std::cell::Cell<bool>,
     d2d: ID2D1DeviceContext,
     text_normal: IDWriteTextFormat,
     text_small: IDWriteTextFormat,
@@ -94,7 +96,7 @@ pub struct GlassRenderer {
 }
 
 impl GlassRenderer {
-    pub fn new(dxgi_device: &IDXGIDevice) -> windows::core::Result<Self> {
+    pub fn new(dxgi_device: &IDXGIDevice, log_path: std::path::PathBuf) -> windows::core::Result<Self> {
         unsafe {
             let factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -122,6 +124,8 @@ impl GlassRenderer {
                 Ok::<_, windows::core::Error>(fmt)
             };
             Ok(Self {
+                log_path,
+                error_logged: std::cell::Cell::new(false),
                 d2d,
                 text_normal: make(13.5, DWRITE_FONT_WEIGHT_NORMAL, false)?,
                 text_small: make(11.5, DWRITE_FONT_WEIGHT_NORMAL, false)?,
@@ -221,11 +225,21 @@ impl GlassRenderer {
         }
     }
 
+    fn log_once(&self, msg: String) {
+        if !self.error_logged.replace(true) {
+            append_log(&self.log_path, &msg);
+        }
+    }
+
     /// Begin drawing into a panel swap chain; returns false on failure.
     fn begin(&self, panel: &Panel) -> bool {
         unsafe {
-            let Ok(surface) = panel.swap_chain.GetBuffer::<IDXGISurface>(0) else {
-                return false;
+            let surface = match panel.swap_chain.GetBuffer::<IDXGISurface>(0) {
+                Ok(surface) => surface,
+                Err(e) => {
+                    self.log_once(format!("glass: GetBuffer failed: {e}"));
+                    return false;
+                }
             };
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -237,8 +251,12 @@ impl GlassRenderer {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let Ok(bitmap) = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
-                return false;
+            let bitmap = match self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props)) {
+                Ok(bitmap) => bitmap,
+                Err(e) => {
+                    self.log_once(format!("glass: CreateBitmapFromDxgiSurface failed: {e}"));
+                    return false;
+                }
             };
             self.d2d.SetTarget(&bitmap);
             self.d2d.BeginDraw();
@@ -249,9 +267,14 @@ impl GlassRenderer {
 
     fn end(&self, panel: &Panel) {
         unsafe {
-            let _ = self.d2d.EndDraw(None, None);
+            if let Err(e) = self.d2d.EndDraw(None, None) {
+                self.log_once(format!("glass: EndDraw failed: {e}"));
+            }
             self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
-            let _ = panel.swap_chain.Present(0, DXGI_PRESENT(0));
+            let hr = panel.swap_chain.Present(0, DXGI_PRESENT(0));
+            if hr.is_err() {
+                self.log_once(format!("glass: Present failed: {hr:?}"));
+            }
         }
     }
 
@@ -537,27 +560,32 @@ pub fn create_panel(
         visual.SetContent(&swap_chain)?;
         visual.SetOffsetX2(rect.x)?;
         visual.SetOffsetY2(rect.y)?;
-        root.AddVisual(&visual, true, None)?;
+        // Z-order gotcha: with a NULL reference visual, insertAbove=TRUE
+        // puts the child BELOW all siblings and FALSE puts it ABOVE all
+        // (MSDN IDCompositionVisual::AddVisual). Panels must be on top
+        // of the video visual, so insertAbove=FALSE here.
+        root.AddVisual(&visual, false, None)?;
         Ok(Panel { visual, swap_chain, rect })
     }
 }
 
 impl Panel {
-    pub fn resize(&mut self, rect: Rect) {
+    pub fn resize(&mut self, rect: Rect) -> windows::core::Result<()> {
         let size_changed =
             (rect.w - self.rect.w).abs() > 0.5 || (rect.h - self.rect.h).abs() > 0.5;
         self.rect = rect;
-        unsafe {
-            if size_changed {
-                let _ = self.swap_chain.ResizeBuffers(
+        if size_changed {
+            unsafe {
+                self.swap_chain.ResizeBuffers(
                     0,
                     rect.w.max(2.0) as u32,
                     rect.h.max(2.0) as u32,
                     DXGI_FORMAT_UNKNOWN,
                     DXGI_SWAP_CHAIN_FLAG(0),
-                );
+                )?;
             }
         }
+        Ok(())
     }
     pub fn set_offset(&self, x: f32, y: f32) {
         unsafe {
@@ -646,5 +674,16 @@ pub fn animate(
             }
         }
         let _ = dcomp.Commit();
+    }
+}
+
+/// Append one line to the portable app log (data/logs/app.log).
+pub fn append_log(path: &std::path::Path, msg: &str) {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
     }
 }

@@ -121,6 +121,8 @@ struct App {
     drag_mode: DragMode,
     speed: f64,
     sidebar_anim: Option<AnimState>,
+    settle_at: Option<Instant>,
+    logged_no_glass: std::cell::Cell<bool>,
     control_anim: Option<AnimState>,
     mpv: Option<MpvPlayer>,
     width: u32,
@@ -219,16 +221,37 @@ impl App {
         let video_visual = unsafe { dcomp_device.CreateVisual()? };
         unsafe {
             video_visual.SetContent(&swap_chain)?;
-            root_visual.AddVisual(&video_visual, false, None)?;
+            // NULL reference + insertAbove=TRUE = below all siblings (bottom).
+            // The video must stay under every glass panel; see glass::create_panel.
+            root_visual.AddVisual(&video_visual, true, None)?;
             dcomp_target.SetRoot(&root_visual)?;
             dcomp_device.Commit()?;
         }
         let layout = ui::compute_layout(1280.0, 720.0, settings.sidebar_width_px as f32);
-        let glass = GlassRenderer::new(&dxgi_device).ok();
-        let panel_control = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.control_bar).ok();
-        let panel_sidebar = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.sidebar).ok();
-        let panel_capsule = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.capsule).ok();
-        let panel_settings = glass::create_panel(&dcomp_device, &factory, &device, &root_visual, layout.settings).ok();
+        let log_path = paths.logs.join("app.log");
+        let glass = match GlassRenderer::new(&dxgi_device, log_path.clone()) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                glass::append_log(&log_path, &format!("glass renderer init failed: {e}"));
+                None
+            }
+        };
+        let make_panel = |name: &str, rect: ui::Rect| match glass::create_panel(
+            &dcomp_device, &factory, &device, &root_visual, rect,
+        ) {
+            Ok(panel) => {
+                glass::append_log(&log_path, &format!("panel {name} created"));
+                Some(panel)
+            }
+            Err(e) => {
+                glass::append_log(&log_path, &format!("panel {name} creation failed: {e}"));
+                None
+            }
+        };
+        let panel_control = make_panel("control", layout.control_bar);
+        let panel_sidebar = make_panel("sidebar", layout.sidebar);
+        let panel_capsule = make_panel("capsule", layout.capsule);
+        let panel_settings = make_panel("settings", layout.settings);
         if let Some(panel) = &panel_settings {
             panel.set_opacity(0.0);
         }
@@ -267,6 +290,8 @@ impl App {
             drag_mode: DragMode::None,
             speed: 1.0,
             sidebar_anim: None,
+            settle_at: None,
+            logged_no_glass: std::cell::Cell::new(false),
             control_anim: None,
             mpv: None,
             width: 1280,
@@ -718,10 +743,19 @@ impl App {
         }
         self.layout = ui::compute_layout(
             width as f32, height as f32, self.settings.sidebar_width_px as f32);
-        if let Some(panel) = &mut self.panel_control { panel.resize(self.layout.control_bar); }
-        if let Some(panel) = &mut self.panel_sidebar { panel.resize(self.layout.sidebar); }
-        if let Some(panel) = &mut self.panel_capsule { panel.resize(self.layout.capsule); }
-        if let Some(panel) = &mut self.panel_settings { panel.resize(self.layout.settings); }
+        let log_path = self.paths.logs.join("app.log");
+        for (name, panel, rect) in [
+            ("control", &mut self.panel_control, self.layout.control_bar),
+            ("sidebar", &mut self.panel_sidebar, self.layout.sidebar),
+            ("capsule", &mut self.panel_capsule, self.layout.capsule),
+            ("settings", &mut self.panel_settings, self.layout.settings),
+        ] {
+            if let Some(panel) = panel {
+                if let Err(e) = panel.resize(rect) {
+                    glass::append_log(&log_path, &format!("panel {name} ResizeBuffers failed: {e}"));
+                }
+            }
+        }
         self.apply_panel_offsets();
         self.redraw_ui();
         self.render_frame();
@@ -935,6 +969,16 @@ impl App {
             }
             TIMER_TITLE => self.update_title(),
             TIMER_UI => {
+                // Safety net: once a show/hide/slide animation should be
+                // done, snap panels to their exact final offset/opacity so
+                // a broken animation can never leave the UI invisible.
+                if let Some(at) = self.settle_at {
+                    if Instant::now() >= at {
+                        self.settle_at = None;
+                        self.apply_panel_offsets();
+                        self.redraw_ui();
+                    }
+                }
                 if self.ui_visible && !self.get_property_flag("pause") {
                     self.redraw_control();
                 }
@@ -1005,7 +1049,15 @@ impl App {
     }
 
     fn redraw_ui(&self) {
-        let Some(glass) = &self.glass else { return };
+        let Some(glass) = &self.glass else {
+            if !self.logged_no_glass.replace(true) {
+                glass::append_log(
+                    &self.paths.logs.join("app.log"),
+                    "redraw_ui skipped: glass renderer unavailable",
+                );
+            }
+            return;
+        };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
@@ -1063,6 +1115,7 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
+        self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::CONTROL_BAR_MS as u64 + 60));
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS);
         }
@@ -1086,6 +1139,7 @@ impl App {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS });
+        self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::CONTROL_BAR_MS as u64 + 60));
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS);
         }
@@ -1111,6 +1165,7 @@ impl App {
                 if self.settings.sidebar_visible { 1.0 } else { 0.0 }, motion::SIDEBAR_MS);
         }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS });
+        self.settle_at = Some(Instant::now() + std::time::Duration::from_millis(motion::SIDEBAR_MS as u64 + 60));
         self.redraw_ui();
     }
 
@@ -1520,7 +1575,9 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             let _ = std::fs::write(&log, format!("libmpv init failed: {err}\n"));
             app.set_title(&format!("libmpv 初始化失败：{err}"));
         }
+        app.apply_panel_offsets();
         app.redraw_ui();
+        app.show_ui(); // visible at startup; starts the auto-hide timer
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
         SetTimer(Some(hwnd), TIMER_TITLE, 500, None);
         SetTimer(Some(hwnd), TIMER_UI, 120, None);
