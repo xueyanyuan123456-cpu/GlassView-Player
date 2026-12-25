@@ -25,7 +25,8 @@ jobs:
             mingw-w64-x86_64-libplacebo mingw-w64-x86_64-spirv-cross
             mingw-w64-x86_64-shaderc mingw-w64-x86_64-vulkan-headers
             mingw-w64-x86_64-lcms2 mingw-w64-x86_64-libjpeg-turbo
-            mingw-w64-x86_64-libarchive  
+            mingw-w64-x86_64-libarchive
+           
       - name: Clone mpv v0.42.0 and apply speed patches
         run: |
           git config --global core.autocrlf false
@@ -39,10 +40,40 @@ jobs:
           meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled
           meson compile -C build
           ls -la build/libmpv-2.dll
+      # MSYS2 builds link ffmpeg/libass/libplacebo etc. dynamically, so
+      # libmpv-2.dll alone (~1.5MB) cannot start on a clean machine.
+      # Collect every /mingw64 dependency (transitively) next to it;
+      # the portable package ships them all in the exe's directory,
+      # which Windows searches first. Static linking was rejected:
+      # MSYS2 ffmpeg/libplacebo/shaderc static archives are incomplete
+      # and meson prefer_static routinely fails to link this stack.
+      - name: Collect libmpv runtime dependencies
+        run: |
+          set -e
+          mkdir -p libmpv-dist
+          cp mpv-src/build/libmpv-2.dll libmpv-dist/
+          for pass in 1 2 3 4 5; do
+            before=$(ls libmpv-dist | wc -l)
+            for f in libmpv-dist/*.dll; do
+              ldd "$f" | awk '{print $3}' | grep '^/mingw64/' | while read -r dep; do
+                cp -n "$dep" libmpv-dist/
+              done
+            done
+            after=$(ls libmpv-dist | wc -l)
+            echo "pass $pass: $before -> $after dlls"
+            [ "$before" = "$after" ] && break
+          done
+          strip libmpv-dist/*.dll || true
+          ls -la libmpv-dist
+          du -sh libmpv-dist
+          if ldd libmpv-dist/libmpv-2.dll | grep -i 'not found'; then
+            echo "missing dependencies" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: libmpv-custom
-          path: mpv-src/build/libmpv-2.dll
+          path: libmpv-dist/
 
   windows:
     needs: libmpv
@@ -66,15 +97,18 @@ jobs:
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-new-1
+          GV_BUILD_ID: build-new-2
 
       - name: Assemble portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist\GlassView-Player\data\config, dist\GlassView-Player\data\cache, dist\GlassView-Player\data\logs, dist\GlassView-Player\data\watch-later | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe dist\GlassView-Player\GlassView-Player.exe
-          Copy-Item libmpv\libmpv-2.dll dist\GlassView-Player\libmpv-2.dll
+          if (-not (Test-Path libmpv\libmpv-2.dll)) { throw "libmpv-2.dll missing from artifact" }
+          Copy-Item libmpv\*.dll dist\GlassView-Player\
+          Get-ChildItem dist\GlassView-Player -Filter *.dll | Format-Table Name, Length
           Compress-Archive -Path dist\GlassView-Player -DestinationPath dist\GlassView-Player-portable.zip
+          Get-Item dist\GlassView-Player-portable.zip | Format-Table Name, Length
 
       - name: Upload portable zip
         uses: actions/upload-artifact@v4
