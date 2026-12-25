@@ -172,10 +172,13 @@ pub struct ControlLayout {
     pub next: Rect,
     pub progress: Rect,
     pub volume: Rect,
-    /// Eye toggle for control-bar auto-hide mode, immediately
-    /// left of the speed pill (user-marked spot, build-new 5).
-    pub auto_hide: Rect,
+    /// Favorites star, leftmost of the right cluster
+    /// (user-marked spot, build-new 11).
+    pub favorites: Rect,
     pub speed: Rect,
+    /// Eye toggle for control-bar auto-hide mode, right of
+    /// the speed pill (swapped, build-new 11).
+    pub auto_hide: Rect,
     pub sidebar_toggle: Rect,
     pub settings_btn: Rect,
     pub fullscreen: Rect,
@@ -209,13 +212,16 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let fullscreen = btn(bar.right() - pad - 20.0 * s, 40.0 * s);
     let settings_btn = btn(fullscreen.x - 24.0 * s, 40.0 * s);
     let sidebar_toggle = btn(settings_btn.x - 24.0 * s, 40.0 * s);
-    let speed = Rect::new(sidebar_toggle.x - 66.0 * s, btn_cy - 16.0 * s, 58.0 * s, 32.0 * s);
-    // 40pt target (same as neighbours), 8pt gap to the pill:
-    // right edge = speed.x - 8, center = speed.x - 28.
-    let auto_hide = btn(speed.x - 28.0 * s, 40.0 * s);
+    // Right cluster (build-new 11): favorites star, speed
+    // pill, auto-hide eye, then list/gear/fullscreen. All
+    // 40pt targets (pill 58x32), uniform 8pt gaps, shared
+    // center line (HIG alignment/spacing/target size).
+    let auto_hide = btn(sidebar_toggle.x - 28.0 * s, 40.0 * s);
+    let speed = Rect::new(auto_hide.x - 66.0 * s, btn_cy - 16.0 * s, 58.0 * s, 32.0 * s);
+    let favorites = btn(speed.x - 28.0 * s, 40.0 * s);
     ControlLayout {
         title, time_left, time_right, play, prev, next, progress,
-        volume, auto_hide, speed, sidebar_toggle, settings_btn, fullscreen,
+        volume, favorites, speed, auto_hide, sidebar_toggle, settings_btn, fullscreen,
     }
 }
 
@@ -384,6 +390,7 @@ pub enum Hit {
     Volume,
     Speed,
     AutoHideToggle,
+    ControlFavorites,
     SidebarToggle,
     SidebarPin,
     SettingsButton,
@@ -1200,11 +1207,16 @@ mod tests {
         assert!(c.progress.w > 100.0);
         assert!(c.time_left.right() <= c.progress.x && c.progress.right() <= c.time_right.x);
         assert!(c.title.bottom() <= c.progress.y && c.progress.bottom() <= c.play.y);
-        // Auto-hide eye sits left of the speed pill, same row
-        // center, no overlap with pill or center cluster.
-        assert!(!overlaps(c.auto_hide, c.speed) && c.auto_hide.right() <= c.speed.x);
+        // Right cluster order: favorites, speed, eye, list;
+        // 40pt targets, no overlaps, shared row center.
+        assert!(c.favorites.right() <= c.speed.x && !overlaps(c.favorites, c.speed));
+        assert!(c.speed.right() <= c.auto_hide.x && !overlaps(c.speed, c.auto_hide));
+        assert!(c.auto_hide.right() <= c.sidebar_toggle.x);
+        assert_eq!(c.favorites.w, 40.0);
+        assert_eq!(c.auto_hide.w, 40.0);
+        assert_eq!(c.favorites.y + c.favorites.h / 2.0, c.play.y + c.play.h / 2.0);
         assert_eq!(c.auto_hide.y + c.auto_hide.h / 2.0, c.play.y + c.play.h / 2.0);
-        assert!(!overlaps(c.auto_hide, c.next));
+        assert!(!overlaps(c.favorites, c.next));
         let w = window_control_layout(l.window_bar, 1.0);
         assert!(w.min.x >= l.window_bar.x && w.close.right() <= l.window_bar.right());
         assert!(!overlaps(w.min, w.max) && !overlaps(w.max, w.close));

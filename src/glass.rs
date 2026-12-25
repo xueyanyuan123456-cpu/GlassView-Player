@@ -922,10 +922,16 @@ impl GlassRenderer {
                 self.fill_rounded(Rect::new(cx + 2.5 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
             }
         });
-        // Right cluster: auto-hide eye, speed pill, list, gear,
-        // fullscreen. Eye = same white line glyph family; the
-        // active state is a filled accent disc + slash through
-        // the eye (HIG: state visible at a glance, not by guess).
+        // Right cluster: favorites star, speed pill, auto-hide
+        // eye, list, gear, fullscreen (build-new 11). Star is
+        // yellow-filled when the current file is favorited or
+        // favorites mode is open (HIG: state visible); click
+        // reuses the sidebar favorites entry. Eye active state
+        // is a filled accent disc + slash.
+        self.button_bg(c.favorites, Hit::ControlFavorites, snap);
+        self.draw_star(
+            c.favorites.x + c.favorites.w / 2.0, btn_cy, 11.0 * s,
+            if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
         if snap.control_autohide {
             let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
             self.fill_circle(cx, cy, 19.0 * s, accent(0.90));

@@ -3436,7 +3436,7 @@ impl App {
             let c = ui::control_layout(self.layout.control_bar, self.scale);
             for (rect, hit) in [
                 (c.play, Hit::Play), (c.prev, Hit::Prev), (c.next, Hit::Next),
-                (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.auto_hide, Hit::AutoHideToggle), (c.speed, Hit::Speed),
+                (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.favorites, Hit::ControlFavorites), (c.speed, Hit::Speed), (c.auto_hide, Hit::AutoHideToggle),
                 (c.sidebar_toggle, Hit::SidebarToggle), (c.settings_btn, Hit::SettingsButton),
                 (c.fullscreen, Hit::Fullscreen),
             ] {
@@ -3996,7 +3996,7 @@ impl App {
                 Hit::SettingsButton => self.toggle_settings(),
                 Hit::Fullscreen => self.toggle_fullscreen(),
                 Hit::SidebarClose => self.toggle_sidebar(),
-                Hit::SidebarFavorites => self.toggle_favorites_mode(),
+                Hit::SidebarFavorites | Hit::ControlFavorites => self.toggle_favorites_mode(),
                 Hit::SidebarPin => self.toggle_pin(),
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
