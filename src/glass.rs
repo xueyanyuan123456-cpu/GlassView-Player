@@ -128,7 +128,10 @@ pub struct UiSnapshot<'a> {
     pub sidebar_pinned: bool,
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
-    pub settings_edit: Option<(u8, usize, &'a str)>,
+    /// (page,row,text,select-all: first keystroke replaces).
+    pub settings_edit: Option<(u8, usize, &'a str, bool)>,
+    /// Control-bar auto-hide mode on (eye button active state).
+    pub control_autohide: bool,
     /// Progress knob pressed/dragging (glass knob enlarges).
     pub seek_active: bool,
     pub has_file: bool,
@@ -892,7 +895,32 @@ impl GlassRenderer {
                 self.fill_rounded(Rect::new(cx + 2.5 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
             }
         });
-        // Right cluster: speed pill, list, gear, fullscreen
+        // Right cluster: auto-hide eye, speed pill, list, gear,
+        // fullscreen. Eye = same white line glyph family; the
+        // active state is a filled accent disc + slash through
+        // the eye (HIG: state visible at a glance, not by guess).
+        if snap.control_autohide {
+            let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
+            self.fill_circle(cx, cy, 19.0 * s, accent(0.90));
+        }
+        let cx = c.auto_hide.x + c.auto_hide.w / 2.0;
+        self.icon_button(c.auto_hide, Hit::AutoHideToggle, snap, &|fg| {
+            // Eye outline: two arcs approximated by line segments.
+            let (w2, h2) = (10.0 * s, 6.0 * s);
+            for i in 0..8 {
+                let a0 = i as f32 / 8.0 * std::f32::consts::PI;
+                let a1 = (i + 1) as f32 / 8.0 * std::f32::consts::PI;
+                self.line(cx - a0.cos() * w2, btn_cy - a0.sin() * h2,
+                          cx - a1.cos() * w2, btn_cy - a1.sin() * h2, fg, 2.2 * s);
+                self.line(cx - a0.cos() * w2, btn_cy + a0.sin() * h2,
+                          cx - a1.cos() * w2, btn_cy + a1.sin() * h2, fg, 2.2 * s);
+            }
+            self.fill_circle(cx, btn_cy, 3.2 * s, fg);
+            if snap.control_autohide {
+                self.line(cx - 9.0 * s, btn_cy + 9.0 * s,
+                          cx + 9.0 * s, btn_cy - 9.0 * s, fg, 2.4 * s);
+            }
+        });
         self.stroke_rounded(c.speed, 16.0 * s, white(0.25), 1.0 * s);
         self.icon_button(c.speed, Hit::Speed, snap, &|fg| {
             self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
@@ -1379,8 +1407,9 @@ impl GlassRenderer {
                 &fmt.small_ellipsis,
                 muted(0.92),
             );
-            let editing = snap.settings_edit.filter(|(pg,r,_)| *pg==snap.settings_page && *r==i);
-            let value = if let Some((_,_,txt))=editing { format!("{txt}|") } else { value.clone() };
+            let editing = snap.settings_edit.filter(|(pg,r,_,_)| *pg==snap.settings_page && *r==i);
+            let value = if let Some((_,_,txt,_))=editing { format!("{txt}|") } else { value.clone() };
+            let edit_selected = editing.map(|(_,_,_,sel)| sel).unwrap_or(false);
             if snap.settings_page == 1 && ui::is_slider_row(i) {
                 // Slider instead of value pill: track + fill + knob,
                 // geometry shared with drag via ui::glass_slider_track.
@@ -1402,7 +1431,9 @@ impl GlassRenderer {
             // Value pill on the right
             let pill_h = (32.0 * s).min((row_h - 8.0 * s).max(18.0 * s));
             let pill = Rect::new(rect.w - 116.0 * s, y + (row_h - pill_h) / 2.0, 92.0 * s, pill_h);
-            self.fill_rounded(pill, 16.0 * s, if editing.is_some() { white(0.28) } else { white(0.14) });
+            self.fill_rounded(pill, 16.0 * s,
+                if edit_selected { accent(0.55) }
+                else if editing.is_some() { white(0.28) } else { white(0.14) });
             self.stroke_rounded(pill, 16.0 * s, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
             self.text(&value, pill, &fmt.center, fg);
         }

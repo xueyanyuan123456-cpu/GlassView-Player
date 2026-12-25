@@ -164,6 +164,11 @@ pub struct Settings {
     pub glass_frost: f64,
     /// Sidebar stays on screen regardless of auto-hide.
     pub sidebar_pinned: bool,
+    /// Control-bar auto-hide mode (build-new 5): UI hides and
+    /// only reappears while the pointer is at the bottom of
+    /// the client area. Toggled by the eye button left of the
+    /// speed pill; persisted across restarts.
+    pub control_autohide: bool,
 }
 
 impl Default for Settings {
@@ -195,6 +200,7 @@ impl Default for Settings {
             glass_dispersion: 0.2,
             glass_frost: 0.6,
             sidebar_pinned: false,
+            control_autohide: false,
         }
     }
 }

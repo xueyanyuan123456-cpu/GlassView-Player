@@ -172,6 +172,9 @@ pub struct ControlLayout {
     pub next: Rect,
     pub progress: Rect,
     pub volume: Rect,
+    /// Eye toggle for control-bar auto-hide mode, immediately
+    /// left of the speed pill (user-marked spot, build-new 5).
+    pub auto_hide: Rect,
     pub speed: Rect,
     pub sidebar_toggle: Rect,
     pub settings_btn: Rect,
@@ -207,9 +210,12 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let settings_btn = btn(fullscreen.x - 24.0 * s, 40.0 * s);
     let sidebar_toggle = btn(settings_btn.x - 24.0 * s, 40.0 * s);
     let speed = Rect::new(sidebar_toggle.x - 66.0 * s, btn_cy - 16.0 * s, 58.0 * s, 32.0 * s);
+    // 40pt target (same as neighbours), 8pt gap to the pill:
+    // right edge = speed.x - 8, center = speed.x - 28.
+    let auto_hide = btn(speed.x - 28.0 * s, 40.0 * s);
     ControlLayout {
         title, time_left, time_right, play, prev, next, progress,
-        volume, speed, sidebar_toggle, settings_btn, fullscreen,
+        volume, auto_hide, speed, sidebar_toggle, settings_btn, fullscreen,
     }
 }
 
@@ -359,6 +365,7 @@ pub enum Hit {
     Progress,
     Volume,
     Speed,
+    AutoHideToggle,
     SidebarToggle,
     SidebarPin,
     SettingsButton,
@@ -1175,6 +1182,11 @@ mod tests {
         assert!(c.progress.w > 100.0);
         assert!(c.time_left.right() <= c.progress.x && c.progress.right() <= c.time_right.x);
         assert!(c.title.bottom() <= c.progress.y && c.progress.bottom() <= c.play.y);
+        // Auto-hide eye sits left of the speed pill, same row
+        // center, no overlap with pill or center cluster.
+        assert!(!overlaps(c.auto_hide, c.speed) && c.auto_hide.right() <= c.speed.x);
+        assert_eq!(c.auto_hide.y + c.auto_hide.h / 2.0, c.play.y + c.play.h / 2.0);
+        assert!(!overlaps(c.auto_hide, c.next));
         let w = window_control_layout(l.window_bar, 1.0);
         assert!(w.min.x >= l.window_bar.x && w.close.right() <= l.window_bar.right());
         assert!(!overlaps(w.min, w.max) && !overlaps(w.max, w.close));

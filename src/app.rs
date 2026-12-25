@@ -75,7 +75,7 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
     VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -257,8 +257,13 @@ struct App {
     /// Dragging the glass-opacity slider in settings popup.
     /// Settings slider row being dragged.
     slider_drag: Option<usize>,
-    /// Middle-click numeric edit in settings: (page,row,text).
-    settings_edit: Option<(u8, usize, String)>,
+    /// Middle-click numeric edit in settings:
+    /// (page,row,text,select-all). Select-all = the current
+    /// value is highlighted; first keystroke replaces it.
+    settings_edit: Option<(u8, usize, String, bool)>,
+    /// Last pointer position (client px), for auto-hide mode
+    /// bottom-zone decisions on toggle.
+    last_mouse: (i32, i32),
     /// When the current hover target was entered (fade-in).
     hover_since: Instant,
     /// Target being faded out, and its level when left.
@@ -756,6 +761,7 @@ impl App {
             sidebar_grace_until: None,
             slider_drag: None,
             settings_edit: None,
+            last_mouse: (0, 0),
             hover_since: Instant::now(),
             prev_hover: Hit::None,
             prev_level: 0.0,
@@ -2744,7 +2750,8 @@ impl App {
             glass_frost: self.settings.glass_frost,
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
-            settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt)| (*pg,*r,txt.as_str())),
+            settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt,sel)| (*pg,*r,txt.as_str(),*sel)),
+            control_autohide: self.settings.control_autohide,
             glass_refraction: self.settings.glass_refraction,
             glass_dispersion: self.settings.glass_dispersion,
             pressed: self.pressed_hit,
@@ -3059,6 +3066,44 @@ impl App {
         self.redraw_ui();
     }
 
+    /// Bottom trigger zone for control-bar auto-hide mode:
+    /// from just above the control bar to the client bottom.
+    /// Derived from the live layout, so windowed, maximized
+    /// (window-fullscreen) and true fullscreen all work.
+    fn in_bottom_zone(&self, y: i32) -> bool {
+        y as f32 >= self.layout.control_bar.y - 16.0 * self.scale
+    }
+    /// Pointer over a visible glass surface (auto-hide mode
+    /// must not yank the UI away mid-interaction).
+    fn over_visible_panel(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        self.layout.control_bar.contains(x, y)
+            || self.layout.capsule.contains(x, y)
+            || self.layout.window_bar.contains(x, y)
+            || (self.current_file.is_some() && self.layout.favorite_btn.contains(x, y))
+            || (self.sidebar_revealed && self.layout.sidebar.contains(x, y))
+    }
+    /// Eye button: toggle control-bar auto-hide mode.
+    /// On: UI hides, pointer to the bottom brings it back.
+    /// Off: back to normal inactivity auto-hide.
+    fn toggle_control_autohide(&mut self) {
+        self.settings.control_autohide = !self.settings.control_autohide;
+        self.save_settings();
+        self.log(&format!("control autohide -> {}", self.settings.control_autohide));
+        if self.settings.control_autohide {
+            if self.in_bottom_zone(self.last_mouse.1) {
+                // Pointer is on the bar (it just clicked the
+                // eye): stay up, hide once it leaves the bottom.
+                self.show_ui();
+            } else {
+                self.hide_ui();
+            }
+        } else {
+            self.show_ui();
+        }
+        self.redraw_ui();
+    }
+
     fn hide_ui(&mut self) {
         if !self.ui_visible {
             return;
@@ -3285,7 +3330,7 @@ impl App {
             let c = ui::control_layout(self.layout.control_bar, self.scale);
             for (rect, hit) in [
                 (c.play, Hit::Play), (c.prev, Hit::Prev), (c.next, Hit::Next),
-                (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.speed, Hit::Speed),
+                (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.auto_hide, Hit::AutoHideToggle), (c.speed, Hit::Speed),
                 (c.sidebar_toggle, Hit::SidebarToggle), (c.settings_btn, Hit::SettingsButton),
                 (c.fullscreen, Hit::Fullscreen),
             ] {
@@ -3423,13 +3468,62 @@ impl App {
     fn begin_settings_edit(&mut self, row: usize) {
         if let Some((_,_,cur))=self.numeric_setting(self.settings_page,row) {
             let txt=if (cur-cur.round()).abs()<0.005 {format!("{cur:.0}")} else {format!("{cur:.2}")};
-            self.settings_edit=Some((self.settings_page,row,txt));
+            // Select-all: typing replaces the current value
+            // instead of appending to it (build-new 5).
+            self.settings_edit=Some((self.settings_page,row,txt,true));
+            self.focus_settings_popup();
             self.log(&format!("settings edit begin page={} row={row}",self.settings_page));
             self.redraw_settings();
         }
     }
+    /// Force keyboard focus into the settings popup. The popup
+    /// is shown SWP_NOACTIVATE and its proc used to swallow
+    /// WM_MOUSEACTIVATE, so focus stayed on the main window
+    /// whose modal gate ate every digit (build-new 4 bug:
+    /// edit state entered, typing did nothing). Verify with
+    /// GetFocus and log the result; the main-window gate also
+    /// forwards edit keys as a second line of defence.
+    fn focus_settings_popup(&mut self) {
+        if let Some(popup) = self.popup_ref(PopupKind::Settings) {
+            let hwnd = popup.hwnd;
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetActiveWindow(hwnd);
+                SetCapture(hwnd);
+                let _ = SetFocus(Some(hwnd));
+                let focused = GetFocus() == hwnd;
+                self.log(&format!("settings popup focus forced ok={focused}"));
+            }
+        }
+    }
+    /// One typed character into the numeric edit (shared by
+    /// the popup proc and the main-window modal-gate forward).
+    fn settings_edit_char(&mut self, ch: char) {
+        if !(ch.is_ascii_digit() || ch == '.') { return; }
+        if let Some((_,_,txt,sel)) = &mut self.settings_edit {
+            if *sel { txt.clear(); *sel = false; }
+            if txt.len() < 8 && !(ch=='.' && txt.contains('.')) { txt.push(ch); }
+        }
+        self.redraw_settings();
+    }
+    /// Edit control keys; returns true when consumed.
+    fn settings_edit_key(&mut self, vk: u16) -> bool {
+        if self.settings_edit.is_none() { return false; }
+        match vk {
+            0x0D => self.commit_settings_edit(),       // Enter
+            v if v == VK_ESCAPE.0 => self.cancel_settings_edit(),
+            0x08 => {                                    // Backspace
+                if let Some((_,_,txt,sel)) = &mut self.settings_edit {
+                    if *sel { txt.clear(); *sel = false; } else { txt.pop(); }
+                }
+                self.redraw_settings();
+            }
+            _ => return false,
+        }
+        true
+    }
     fn commit_settings_edit(&mut self) {
-        let Some((page,row,txt))=self.settings_edit.take() else {return};
+        let Some((page,row,txt,_sel))=self.settings_edit.take() else {return};
         let Some((lo,hi,_))=self.numeric_setting(page,row) else {return};
         if let Ok(v)=txt.trim().parse::<f64>() {
             let v=v.clamp(lo,hi);
@@ -3762,6 +3856,7 @@ impl App {
                 Hit::Play => self.toggle_pause(),
                 Hit::Prev => self.play_relative(-1),
                 Hit::Next => self.play_relative(1),
+                Hit::AutoHideToggle => self.toggle_control_autohide(),
                 Hit::Speed => self.cycle_speed(),
                 Hit::SidebarToggle => self.toggle_sidebar(),
                 Hit::SettingsButton => self.toggle_settings(),
@@ -3873,6 +3968,7 @@ impl App {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.last_mouse = (x, y);
         // Modal popup: hover is the popup's. No UI wake, no
         // control highlight, no drag of any kind.
         if self.popup_open().is_some() {
@@ -3884,7 +3980,27 @@ impl App {
             self.show_ui();
             return;
         }
-        self.show_ui();
+        // Control-bar auto-hide mode: only the bottom zone
+        // wakes the UI. Elsewhere the pointer stays visible
+        // (so the user can aim) but the bar stays hidden;
+        // leaving the bottom while visible hides after a
+        // short grace instead of instantly (emil: exit must
+        // not feel like a trapdoor under the pointer).
+        let autohide_away = self.settings.control_autohide
+            && !self.in_bottom_zone(y)
+            && self.drag_mode == DragMode::None
+            && self.press.is_none();
+        if autohide_away {
+            self.restore_cursor();
+            if self.ui_visible && !self.over_visible_panel(x, y) {
+                unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 700, None); }
+            }
+            if !self.ui_visible {
+                return;
+            }
+        } else {
+            self.show_ui();
+        }
         // Arm WM_MOUSELEAVE (re-armed every move) so leaving
         // the window retracts the sidebar instead of leaving
         // it revealed with the pointer gone.
@@ -4546,6 +4662,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return LRESULT(0);
     }
     if let Some(kind) = app.popup_open() {
+        // Numeric-edit keys that land on the main window
+        // (focus did not move to the popup) are forwarded to
+        // the edit instead of being swallowed by the gate.
+        if kind == PopupKind::Settings && app.settings_edit.is_some() {
+            match msg {
+                WM_CHAR => {
+                    let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
+                    app.settings_edit_char(ch);
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN if app.settings_edit_key(wparam.0 as u16) => {
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
         match msg {
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
@@ -4593,7 +4725,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
-                app.close_popup(kind);
+                // Activating our own popup (settings edit focus
+                // force) deactivates the main window; that is
+                // not a dismissal. lparam = window being
+                // activated.
+                let activating = HWND(lparam.0 as *mut c_void);
+                if app.popup_ref(kind).map(|p| p.hwnd) != Some(activating) {
+                    app.close_popup(kind);
+                }
                 return LRESULT(0);
             }
             _ => return LRESULT(0),
@@ -4719,6 +4858,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
             };
             if ScreenToClient(hwnd, &mut pt).as_bool() {
+                app.last_mouse = (pt.x, pt.y);
+                // Bottom resize border counts as the bottom
+                // zone in auto-hide mode (windowed mode: the
+                // pointer slammed to the bottom edge lands in
+                // HTBOTTOM and no WM_MOUSEMOVE arrives).
+                if app.settings.control_autohide && app.in_bottom_zone(pt.y)
+                    && app.popup_open().is_none() {
+                    app.show_ui();
+                }
                 app.update_sidebar_edge(pt.x, pt.y);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4896,6 +5044,10 @@ unsafe extern "system" fn popup_wnd_proc(
     let rect = app.popup_rect(kind);
     let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
     match msg {
+        // Clicking the popup must activate it and take keyboard
+        // focus (was swallowed: focus stayed on the main
+        // window and its modal gate ate typed digits).
+        WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
         WM_MOUSEMOVE => {
             let (x, y) = mouse_pos(lparam);
             if let (PopupKind::Settings, Some(row)) = (kind, app.slider_drag) {
@@ -5003,12 +5155,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_CHAR if kind == PopupKind::Settings && app.settings_edit.is_some() => {
             let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
-            if ch.is_ascii_digit() || ch == '.' {
-                if let Some((_,_,txt)) = &mut app.settings_edit {
-                    if txt.len() < 8 && !(ch=='.' && txt.contains('.')) { txt.push(ch); }
-                }
-                app.redraw_settings();
-            }
+            app.settings_edit_char(ch);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -5026,13 +5173,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let repeat = (lparam.0 >> 30) & 1 == 1;
-            if kind == PopupKind::Settings && app.settings_edit.is_some() {
-                if vk == 0x0D { app.commit_settings_edit(); }        // Enter
-                else if vk == VK_ESCAPE.0 { app.cancel_settings_edit(); }
-                else if vk == 0x08 {                                  // Backspace
-                    if let Some((_,_,txt)) = &mut app.settings_edit { txt.pop(); }
-                    app.redraw_settings();
-                }
+            if kind == PopupKind::Settings && app.settings_edit_key(vk) {
                 return LRESULT(0);
             }
             if vk == VK_ESCAPE.0 {
