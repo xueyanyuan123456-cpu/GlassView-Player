@@ -228,11 +228,22 @@ pub const GLASS_ENTRY_ROW: usize = 11;
 pub const GLASS_BACK_ROW: usize = 0;
 pub const GLASS_SLIDER_ROW: usize = 1;
 pub const FROST_SLIDER_ROW: usize = 2;
-pub const GLASS_RESET_ROW: usize = 5;
+pub const GLASS_RESET_ROW: usize = 6;
 pub const REFRACTION_SLIDER_ROW: usize = 3;
 pub const DISPERSION_SLIDER_ROW: usize = 4;
+pub const RENDER_SCALE_SLIDER_ROW: usize = 5;
 pub fn is_slider_row(row: usize) -> bool {
-    (GLASS_SLIDER_ROW..=DISPERSION_SLIDER_ROW).contains(&row)
+    (GLASS_SLIDER_ROW..=RENDER_SCALE_SLIDER_ROW).contains(&row)
+}
+/// Backdrop texture rows for a render scale (build-new 10):
+/// sharp = window height * scale (native at 100%), blurred
+/// keeps build-new 9's 270:720 ratio to sharp. Returns
+/// (blurred_rows, sharp_rows), each within 2..=src_h.
+pub fn backdrop_rows(src_h: u32, render_scale: f64) -> (u32, u32) {
+    let scale = if render_scale.is_finite() { render_scale.clamp(0.5, 1.0) } else { 0.5 };
+    let sharp = ((src_h as f64 * scale).round() as u32).clamp(2, src_h.max(2));
+    let blurred = ((sharp as f64 * 270.0 / 720.0).round() as u32).clamp(2, sharp);
+    (blurred, sharp)
 }
 pub fn glass_slider_track(settings: Rect, scale: f32) -> Rect {
     slider_track(settings, GLASS_SLIDER_ROW, scale)
@@ -1723,6 +1734,16 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn backdrop_rows_render_scale() {
+        // 50% on 1440p = build-new 9 baseline; 100% sharp native.
+        assert_eq!(backdrop_rows(1440, 0.5), (270, 720));
+        assert_eq!(backdrop_rows(1440, 1.0), (540, 1440));
+        assert_eq!(backdrop_rows(1080, 0.75), (304, 810));
+        assert_eq!(backdrop_rows(1440, 0.1), (270, 720));
+        assert_eq!(backdrop_rows(1440, f64::NAN), (270, 720));
+    }
+
     fn glass_tint_alpha_default_and_bounds() {
         assert!((glass_tint_alpha(0.38) - 0.106).abs() < 0.01);
         assert_eq!(glass_tint_alpha(0.0), 0.0);

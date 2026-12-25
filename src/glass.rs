@@ -125,6 +125,7 @@ pub struct UiSnapshot<'a> {
     pub prev_hover: Hit,
     pub prev_t: f32,
     pub glass_frost: f64,
+    pub glass_render_scale: f64,
     pub sidebar_pinned: bool,
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
@@ -217,7 +218,7 @@ struct TextFormats {
 }
 
 struct Backdrop {
-    /// Blurred frame, BACKDROP_ROWS high (sampled by the shader).
+    /// Blurred frame (rows per ui::backdrop_rows; sampled by shader).
     blurred: SharedTexture,
     /// Unblurred frame for clear glass and the lens rim.
     sharp: SharedTexture,
@@ -225,12 +226,13 @@ struct Backdrop {
     scratch: ID2D1Bitmap1,
     src_w: u32,
     src_h: u32,
+    blurred_rows: u32,
+    sharp_rows: u32,
 }
 
-/// ModernGlass look: a fixed 270 rows with Gaussian sigma 3, so the
-/// frost is the same at any window size.
-const BACKDROP_ROWS: u32 = 270;
-const SHARP_ROWS: u32 = 720;
+/// ModernGlass look at 50% render scale on 1440p: 270 blurred /
+/// 720 sharp rows, Gaussian sigma 3 (scaled with blurred rows so
+/// frost strength stays constant as resolution changes).
 
 pub struct GlassRenderer {
     log_path: std::path::PathBuf,
@@ -455,11 +457,12 @@ impl GlassRenderer {
         back_buffer: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
         src_w: u32,
         src_h: u32,
+        render_scale: f64,
     ) -> bool {
         if src_w < 8 || src_h < 8 {
             return false;
         }
-        let qh = BACKDROP_ROWS.min(src_h);
+        let (qh, sh) = ui::backdrop_rows(src_h, render_scale);
         let qw = ((src_w as u64 * qh as u64 / src_h as u64) as u32).max(2);
         unsafe {
             // mpv may leave the back buffer bound as render target,
@@ -490,7 +493,10 @@ impl GlassRenderer {
             };
             // Reuse quarter-res bitmaps while the size is stable.
             let mut slot = self.backdrop.borrow_mut();
-            let reuse = slot.as_ref().map(|b| b.src_w == src_w && b.src_h == src_h).unwrap_or(false);
+            let reuse = slot.as_ref().map(|b| {
+                b.src_w == src_w && b.src_h == src_h
+                    && b.blurred_rows == qh && b.sharp_rows == sh
+            }).unwrap_or(false);
             if !reuse {
                 let tgt_props = D2D1_BITMAP_PROPERTIES1 {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
@@ -501,7 +507,6 @@ impl GlassRenderer {
                     ..src_props
                 };
                 let size = D2D_SIZE_U { width: qw, height: qh };
-                let sh = SHARP_ROWS.min(src_h);
                 let sw = ((src_w as u64 * sh as u64 / src_h as u64) as u32).max(2);
                 let (Ok(sharp), Ok(scratch), Ok(blurred)) = (
                     shared_texture(&self.device, &self.d2d, sw, sh, D2D1_BITMAP_OPTIONS_TARGET),
@@ -511,7 +516,7 @@ impl GlassRenderer {
                     self.log_once("backdrop: bitmap creation failed".into());
                     return false;
                 };
-                *slot = Some(Backdrop { blurred, sharp, scratch, src_w, src_h });
+                *slot = Some(Backdrop { blurred, sharp, scratch, src_w, src_h, blurred_rows: qh, sharp_rows: sh });
             }
             let bd = slot.as_ref().unwrap();
             // 0) Clear-glass source.
@@ -556,7 +561,9 @@ impl GlassRenderer {
                 }
             };
             effect.SetInput(0, &bd.scratch, true);
-            let stddev = 3.0f32;
+            // Sigma scales with blurred rows: same visual frost
+            // at any render scale (3.0 at the 270-row baseline).
+            let stddev = 3.0f32 * qh as f32 / 270.0;
             let _ = effect.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                 D2D1_PROPERTY_TYPE_FLOAT,
@@ -597,7 +604,7 @@ impl GlassRenderer {
             return;
         }
         // Source region in backdrop coordinates.
-        let down = bd.src_h as f32 / BACKDROP_ROWS.min(bd.src_h) as f32;
+        let down = bd.src_h as f32 / bd.blurred_rows.max(1) as f32;
         let src = Rect::new(client.x / down, client.y / down, client.w / down, client.h / down);
         unsafe {
             let geo: Option<ID2D1Geometry> = self
@@ -1402,12 +1409,13 @@ impl GlassRenderer {
             ("玻璃外观", "›".to_string(), "深色底·磨砂·折射·色散"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
-        let glass_rows: [(&str, String, &str); 6] = [
+        let glass_rows: [(&str, String, &str); 7] = [
             ("返回", "‹".to_string(), "回到设置"),
             ("深色底浓度", pct(snap.glass_opacity), "0% 最通透 · 中键输入"),
             ("磨砂强度", pct(snap.glass_frost), "0% 通透"),
             ("边缘折射强度", pct(snap.glass_refraction), "拖动滑块"),
             ("边缘色散", pct(snap.glass_dispersion), "拖动滑块"),
+            ("渲染分辨率", pct(snap.glass_render_scale), "50% 流畅 · 100% 原生 · 中键输入"),
             ("恢复默认", "重置".to_string(), "仅玻璃外观"),
         ];
         let rows: &[(&str, String, &str)] =
@@ -1443,6 +1451,7 @@ impl GlassRenderer {
                     ui::REFRACTION_SLIDER_ROW => snap.glass_refraction / 2.0,
                     ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion,
                     ui::FROST_SLIDER_ROW => snap.glass_frost,
+                    ui::RENDER_SCALE_SLIDER_ROW => (snap.glass_render_scale - 0.5) / 0.5,
                     _ => snap.glass_opacity / 0.95,
                 }.clamp(0.0, 1.0) as f32;
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s, white(0.22));

@@ -163,6 +163,12 @@ pub struct Settings {
     pub glass_dispersion: f64,
     /// 0 = clear glass, 0.6 = blurred, 1 = heavily frosted.
     pub glass_frost: f64,
+    /// Backdrop render scale 0.5..=1.0 of window height
+    /// (build-new 10): sharp texture rows = window_h * scale,
+    /// blurred rows keep the 270:720 ratio. 50% on a 1440p
+    /// window reproduces build-new 9's 270/720 rows exactly;
+    /// 100% samples sharp at native window height.
+    pub glass_render_scale: f64,
     /// Sidebar stays on screen regardless of auto-hide.
     pub sidebar_pinned: bool,
     /// Control-bar auto-hide mode (build-new 5): UI hides and
@@ -200,6 +206,7 @@ impl Default for Settings {
             glass_refraction: 1.0,
             glass_dispersion: 0.2,
             glass_frost: 0.6,
+            glass_render_scale: 0.5,
             sidebar_pinned: false,
             control_autohide: false,
         }
@@ -317,6 +324,9 @@ impl Settings {
         self.glass_dispersion = ranged(self.glass_dispersion, 1.0, 0.2);
         self.glass_frost = ranged(self.glass_frost, 1.0, 0.6);
         self.glass_opacity = ranged(self.glass_opacity, 0.95, 0.38);
+        self.glass_render_scale = if self.glass_render_scale.is_finite() {
+            self.glass_render_scale.clamp(0.5, 1.0)
+        } else { 0.5 };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -401,6 +411,10 @@ mod tests {
         assert_eq!(Settings::default().glass_opacity, 0.38);
         assert_eq!(Settings { glass_opacity: 9.0, ..Settings::default() }.sanitized().glass_opacity, 0.95);
         assert_eq!(Settings { glass_opacity: f64::NAN, ..Settings::default() }.sanitized().glass_opacity, 0.38);
+        assert_eq!(Settings::default().glass_render_scale, 0.5);
+        assert_eq!(Settings { glass_render_scale: 9.0, ..Settings::default() }.sanitized().glass_render_scale, 1.0);
+        assert_eq!(Settings { glass_render_scale: 0.1, ..Settings::default() }.sanitized().glass_render_scale, 0.5);
+        assert_eq!(Settings { glass_render_scale: f64::NAN, ..Settings::default() }.sanitized().glass_render_scale, 0.5);
     }
 
     #[test]

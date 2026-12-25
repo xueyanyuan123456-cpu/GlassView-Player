@@ -102,7 +102,7 @@ const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 const TIMER_HOVER: usize = 90;
-const TIMER_SPEED_RAMP: usize = 8; // 16ms hold-speed ramp steps
+const TIMER_SPEED_RAMP: usize = 8; // 8ms hold-speed ramp steps
 /// Hover fade durations in seconds.
 const HOVER_IN: f32 = 0.18;
 /// Backdrop capture follows rendered frames (12 ms cap, as in
@@ -116,7 +116,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 #[derive(Clone, Copy)]
 struct SpeedRamp { from: f64, to: f64, step: u32 }
 const SPEED_RAMP_STEPS: u32 = 12;
-const SPEED_RAMP_STEP_MS: u32 = 16;
+const SPEED_RAMP_STEP_MS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn }
@@ -330,7 +330,7 @@ struct App {
     /// the command when the mode actually changes (flipping it
     /// mid-GOP on every speed change stuttered).
     framedrop_mode: &'static str,
-    /// Active hold-speed ramp (build-new 9): 12 steps x 16 ms.
+    /// Active hold-speed ramp: 12 steps x 8 ms (build-new 10).
     speed_ramp: Option<SpeedRamp>,
     /// Actual-rate measurement sample (wall instant, time-pos,
     /// frame-drop-count) for the once-a-second rate log that
@@ -1540,8 +1540,9 @@ impl App {
         self.apply_speed(speed, true);
     }
 
-    /// Hold-speed ramp (build-new 9): ~200 ms in 12 steps of
-    /// 16 ms instead of a 1x<->3x step jump. First step applies
+    /// Hold-speed ramp: ~96 ms in 12 steps of 8 ms
+    /// (build-new 10; was 12x16ms) instead of a 1x<->3x jump.
+    /// First step applies
     /// immediately for responsiveness; releasing mid-ramp
     /// reverses from the current speed. Same logic at every
     /// resolution (no <=1080p framedrop special case).
@@ -1770,7 +1771,7 @@ impl App {
                 .unwrap_or(true)
         {
             if let Some(glass) = &self.glass {
-                backdrop_captured = glass.capture_backdrop(&back_buffer, self.width, self.height);
+                backdrop_captured = glass.capture_backdrop(&back_buffer, self.width, self.height, self.settings.glass_render_scale);
                 if backdrop_captured {
                     self.last_backdrop_capture = Some(Instant::now());
                 }
@@ -2790,6 +2791,7 @@ impl App {
             prev_hover: self.prev_hover,
             prev_t: self.fading_level(),
             glass_frost: self.settings.glass_frost,
+            glass_render_scale: self.settings.glass_render_scale,
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
             settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt,sel)| (*pg,*r,txt.as_str(),*sel)),
@@ -3566,6 +3568,7 @@ impl App {
             (1,2)=>Some((0.0,100.0,s.glass_frost*100.0)),
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
             (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
+            (1,5)=>Some((50.0,100.0,s.glass_render_scale*100.0)),
             _=>None,
         }
     }
@@ -3640,6 +3643,7 @@ impl App {
                 (1,2)=>self.settings.glass_frost=v/100.0,
                 (1,3)=>self.settings.glass_refraction=v/100.0,
                 (1,4)=>self.settings.glass_dispersion=v/100.0,
+                (1,5)=>{self.settings.glass_render_scale=v/100.0;self.refresh_backdrop_now();}
                 _=>{}
             }
             self.save_settings();
@@ -3668,6 +3672,8 @@ impl App {
                 self.settings.glass_frost = d.glass_frost;
                 self.settings.glass_refraction = d.glass_refraction;
                 self.settings.glass_dispersion = d.glass_dispersion;
+                self.settings.glass_render_scale = d.glass_render_scale;
+                self.refresh_backdrop_now();
                 self.save_settings();
             }
             _ => return,
@@ -3711,6 +3717,26 @@ impl App {
         }
     }
 
+    /// Render-scale changed: recapture backdrop at the new
+    /// resolution immediately (realtime slider). Playing: next
+    /// frame captures (throttle cleared). Paused/idle: force
+    /// one render so the change is visible without playback.
+    fn refresh_backdrop_now(&mut self) {
+        if self.current_file.is_none() || self.get_property_flag("pause") {
+            // Dragging fires many moves; cap forced recaptures
+            // at the usual 12 ms backdrop interval.
+            if self.last_backdrop_capture
+                .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
+                .unwrap_or(true)
+            {
+                self.last_backdrop_capture = None;
+                self.render_frame_forced();
+            }
+        } else {
+            self.last_backdrop_capture = None;
+        }
+    }
+
     fn set_slider(&mut self, row: usize, panel: ui::Rect, px: f32) {
         let track = ui::slider_track(panel, row, self.scale);
         let f = ui::track_fraction(track, px) as f64;
@@ -3721,6 +3747,10 @@ impl App {
             ui::REFRACTION_SLIDER_ROW => self.settings.glass_refraction = 2.0 * f,
             ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = f,
             ui::FROST_SLIDER_ROW => self.settings.glass_frost = f,
+            ui::RENDER_SCALE_SLIDER_ROW => {
+                self.settings.glass_render_scale = 0.5 + 0.5 * f;
+                self.refresh_backdrop_now();
+            }
             _ => {}
         }
     }
@@ -5333,11 +5363,12 @@ unsafe extern "system" fn popup_wnd_proc(
             if app.slider_drag.take().is_some() {
                 app.save_settings();
                 app.log(&format!(
-                    "glass opacity={:.2} frost={:.2} refraction={:.2} dispersion={:.2}",
+                    "glass opacity={:.2} frost={:.2} refraction={:.2} dispersion={:.2} render_scale={:.2}",
                     app.settings.glass_opacity,
                     app.settings.glass_frost,
                     app.settings.glass_refraction,
-                    app.settings.glass_dispersion));
+                    app.settings.glass_dispersion,
+                    app.settings.glass_render_scale));
             }
             LRESULT(0)
         }
