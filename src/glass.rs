@@ -928,10 +928,21 @@ impl GlassRenderer {
         // favorites mode is open (HIG: state visible); click
         // reuses the sidebar favorites entry. Eye active state
         // is a filled accent disc + slash.
-        self.button_bg(c.favorites, Hit::ControlFavorites, snap);
+        // Same capsule as the sidebar favorites entry
+        // (build-new 12): pill fill + outline + star + label,
+        // not a square icon button.
+        self.pill_button_bg(c.favorites, Hit::ControlFavorites, snap);
+        self.stroke_rounded(c.favorites, c.favorites.h / 2.0, white(0.18), 1.0 * s);
         self.draw_star(
-            c.favorites.x + c.favorites.w / 2.0, btn_cy, 11.0 * s,
+            c.favorites.x + 18.0 * s, btn_cy, 10.0 * s,
             if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
+        self.text(
+            "收藏夹",
+            Rect::new(c.favorites.x + 30.0 * s, c.favorites.y,
+                      c.favorites.w - 34.0 * s, c.favorites.h),
+            &fmt.center,
+            fg,
+        );
         if snap.control_autohide {
             let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
             self.fill_circle(cx, cy, 19.0 * s, accent(0.90));
@@ -2327,11 +2338,41 @@ fn animate_inner(
     }
 }
 
+/// Warn/error gate (build-new 12): routine info lines
+/// (state changes, geometry, speed ramps) are dropped;
+/// only messages that read as a warning or an error are
+/// kept. mpv's own log is already msg-level all=warn.
+fn is_warn_or_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    [
+        "fail", "error", "warn", "unavailable", "mismatch",
+        "unreadable", "watchdog", "ignored", "legacy",
+        "falling back", "trying", "square clip", "not saving",
+        "invalid", "denied", "timeout", "underrun", "missing",
+        "cannot", "could not", "no such", "stale", "retry",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
 /// Append one line to the portable app log (data/logs/app.log).
+/// Warn/error only; a single file past 1 MiB keeps only its
+/// newest half so runtime growth stays bounded too.
 pub fn append_log(path: &std::path::Path, msg: &str) {
     use std::io::Write;
+    if !is_warn_or_error(msg) {
+        return;
+    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    const CAP: u64 = 1024 * 1024;
+    if std::fs::metadata(path).map(|m| m.len() > CAP).unwrap_or(false) {
+        if let Ok(bytes) = std::fs::read(path) {
+            let keep = &bytes[bytes.len() / 2..];
+            let start = keep.iter().position(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+            let _ = std::fs::write(path, &keep[start..]);
+        }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();

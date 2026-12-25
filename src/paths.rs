@@ -60,26 +60,38 @@ impl PortablePaths {
         self.config.join("settings.json")
     }
 
-    /// Keep the newest few per-process mpv logs and rotate app.log
-    /// past 2 MiB. Best effort: a file in use is simply left alone.
+    /// Total log budget 1 MiB (build-new 12): delete oldest
+    /// log files first until the logs folder fits. A lone
+    /// oversized file is truncated to its newest half.
+    /// Best effort: a file in use is simply left alone.
     pub fn prune_logs(&self) {
-        const KEEP_MPV_LOGS: usize = 5;
-        let app_log = self.logs.join("app.log");
-        if std::fs::metadata(&app_log).map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
-            let _ = std::fs::rename(&app_log, self.logs.join("app.log.1"));
-        }
+        const CAP: u64 = 1024 * 1024;
         let Ok(entries) = std::fs::read_dir(&self.logs) else { return };
         let mut logs: Vec<_> = entries
             .flatten()
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.starts_with("mpv-") && name.ends_with(".log")
+            .filter_map(|e| {
+                let md = e.metadata().ok()?;
+                if !md.is_file() { return None; }
+                Some((md.modified().ok()?, md.len(), e.path()))
             })
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
             .collect();
-        logs.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, path) in logs.into_iter().skip(KEEP_MPV_LOGS) {
-            let _ = std::fs::remove_file(path);
+        logs.sort_by(|a, b| a.0.cmp(&b.0)); // oldest first
+        let mut total: u64 = logs.iter().map(|l| l.1).sum();
+        // Oldest first, always keep the newest file.
+        for (_, len, path) in logs.iter().take(logs.len().saturating_sub(1)) {
+            if total <= CAP { break; }
+            if std::fs::remove_file(path).is_ok() {
+                total -= len;
+            }
+        }
+        if total > CAP {
+            if let Some((_, _, path)) = logs.last() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let keep = &bytes[bytes.len() / 2..];
+                    let start = keep.iter().position(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+                    let _ = std::fs::write(path, &keep[start..]);
+                }
+            }
         }
     }
 

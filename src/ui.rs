@@ -212,13 +212,14 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let fullscreen = btn(bar.right() - pad - 20.0 * s, 40.0 * s);
     let settings_btn = btn(fullscreen.x - 24.0 * s, 40.0 * s);
     let sidebar_toggle = btn(settings_btn.x - 24.0 * s, 40.0 * s);
-    // Right cluster (build-new 11): favorites star, speed
-    // pill, auto-hide eye, then list/gear/fullscreen. All
-    // 40pt targets (pill 58x32), uniform 8pt gaps, shared
-    // center line (HIG alignment/spacing/target size).
+    // Right cluster: favorites pill (star+label, same 76x36
+    // capsule as the sidebar entry, build-new 12), speed
+    // pill, auto-hide eye, then list/gear/fullscreen.
+    // Uniform 8pt gaps, shared center line (HIG alignment/
+    // spacing/target size; same style for same action).
     let auto_hide = btn(sidebar_toggle.x - 28.0 * s, 40.0 * s);
     let speed = Rect::new(auto_hide.x - 66.0 * s, btn_cy - 16.0 * s, 58.0 * s, 32.0 * s);
-    let favorites = btn(speed.x - 28.0 * s, 40.0 * s);
+    let favorites = Rect::new(speed.x - 84.0 * s, btn_cy - 18.0 * s, 76.0 * s, 36.0 * s);
     ControlLayout {
         title, time_left, time_right, play, prev, next, progress,
         volume, favorites, speed, auto_hide, sidebar_toggle, settings_btn, fullscreen,
@@ -1212,7 +1213,7 @@ mod tests {
         assert!(c.favorites.right() <= c.speed.x && !overlaps(c.favorites, c.speed));
         assert!(c.speed.right() <= c.auto_hide.x && !overlaps(c.speed, c.auto_hide));
         assert!(c.auto_hide.right() <= c.sidebar_toggle.x);
-        assert_eq!(c.favorites.w, 40.0);
+        assert_eq!((c.favorites.w, c.favorites.h), (76.0, 36.0));
         assert_eq!(c.auto_hide.w, 40.0);
         assert_eq!(c.favorites.y + c.favorites.h / 2.0, c.play.y + c.play.h / 2.0);
         assert_eq!(c.auto_hide.y + c.auto_hide.h / 2.0, c.play.y + c.play.h / 2.0);
