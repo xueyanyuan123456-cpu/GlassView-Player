@@ -28,9 +28,10 @@ jobs:
             mingw-w64-x86_64-libarchive  
       - name: Clone mpv v0.42.0 and apply speed patches
         run: |
+          git config --global core.autocrlf false
           git clone --depth 1 --branch v0.42.0 https://github.com/mpv-player/mpv.git mpv-src
           cd mpv-src
-          git apply ../mpv-patches/0001-speed-rework.patch
+          git apply -v --ignore-whitespace ../mpv-patches/0001-speed-rework.patch
           git diff --stat
       - name: Build libmpv-2.dll
         run: |
