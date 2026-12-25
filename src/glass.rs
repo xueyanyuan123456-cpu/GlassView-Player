@@ -1441,9 +1441,9 @@ impl GlassRenderer {
                 let cy = track.y + track.h / 2.0;
                 let frac = match i {
                     ui::REFRACTION_SLIDER_ROW => snap.glass_refraction / 2.0,
-                    ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion / 2.0,
-                    ui::FROST_SLIDER_ROW => snap.glass_frost / 2.0,
-                    _ => snap.glass_opacity / 2.0,
+                    ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion,
+                    ui::FROST_SLIDER_ROW => snap.glass_frost,
+                    _ => snap.glass_opacity / 0.95,
                 }.clamp(0.0, 1.0) as f32;
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s, white(0.22));
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s, accent(0.90));

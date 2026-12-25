@@ -85,8 +85,8 @@ float4 PSMain(VSOut i) : SV_Target {
 
     // Legibility dimming scales with dark-base concentration:
     // 0% = zero dimming, pure blurred backdrop + refraction
-    // (build-new 8; dimming used to be unconditional, so 0%
-    // still looked black-based). Full dimming at >=100%.
+    // (build-new 9; dimming used to be unconditional, so 0%
+    // still looked black-based). Full dimming at 95% cap is 95% strength.
     float dim = saturate(look.x);
     if (dim > 0.0) {
         float2 o = 10.0 * texel;

@@ -102,17 +102,21 @@ const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 const TIMER_HOVER: usize = 90;
-const TIMER_SPEED_SETTLE: usize = 7; // deferred framedrop flip + thumb resume after hold release
+const TIMER_SPEED_RAMP: usize = 8; // 16ms hold-speed ramp steps
 /// Hover fade durations in seconds.
 const HOVER_IN: f32 = 0.18;
-/// Backdrop capture cap ~25 Hz at all times (build-new 8):
-/// 83 Hz capture + panel shader passes competed with playback
-/// pacing on the UI thread/GPU queue and showed up as a hitch
-/// on hold-speed release. Glass does not need 83 Hz backdrop.
-const BACKDROP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+/// Backdrop capture follows rendered frames (12 ms cap, as in
+/// build-new 7): uniform per-frame cost paces smoothly, while
+/// a 40 ms cap made periodic frame-time spikes (build-new 8).
+const BACKDROP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(12);
 const HOVER_OUT: f32 = 0.25;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+#[derive(Clone, Copy)]
+struct SpeedRamp { from: f64, to: f64, step: u32 }
+const SPEED_RAMP_STEPS: u32 = 12;
+const SPEED_RAMP_STEP_MS: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn }
@@ -326,16 +330,8 @@ struct App {
     /// the command when the mode actually changes (flipping it
     /// mid-GOP on every speed change stuttered).
     framedrop_mode: &'static str,
-    /// Framedrop mode waiting for the post-release settle
-    /// timer (build-new 8): flipping decoder+vo -> vo in the
-    /// same instant as the speed restore hitched >1080p
-    /// playback mid-GOP, so the flip waits ~1.5 s.
-    pending_framedrop: Option<&'static str>,
-    /// Thumbnail workers stay paused/throttled until this
-    /// instant after a speed restore (build-new 8): instant
-    /// resume sent 3 workers seek-thrashing the HDD in the
-    /// same instant playback returned to 1x.
-    thumb_hold_until: Option<Instant>,
+    /// Active hold-speed ramp (build-new 9): 12 steps x 16 ms.
+    speed_ramp: Option<SpeedRamp>,
     /// Actual-rate measurement sample (wall instant, time-pos,
     /// frame-drop-count) for the once-a-second rate log that
     /// proves whether real playback rate matches the speed
@@ -815,8 +811,7 @@ impl App {
             speed: 1.0,
             base_speed: 1.0,
             framedrop_mode: ui::framedrop_mode(1.0),
-            pending_framedrop: None,
-            thumb_hold_until: None,
+            speed_ramp: None,
             rate_sample: None,
             last_speed_change: None,
             seek_preview: None,
@@ -1539,90 +1534,69 @@ impl App {
         self.redraw_control();
     }
 
-    fn thumb_hold_active(&self) -> bool {
-        self.thumb_hold_until.map(|at| Instant::now() < at).unwrap_or(false)
+    fn set_speed(&mut self, speed: f64) {
+        self.speed_ramp = None;
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_SPEED_RAMP); }
+        self.apply_speed(speed, true);
     }
 
-    fn set_speed(&mut self, speed: f64) {
-        // Hard cap 3x at the single entry point, whatever the
-        // caller (menu cycle, hold-speed, restore) asks for.
+    /// Hold-speed ramp (build-new 9): ~200 ms in 12 steps of
+    /// 16 ms instead of a 1x<->3x step jump. First step applies
+    /// immediately for responsiveness; releasing mid-ramp
+    /// reverses from the current speed. Same logic at every
+    /// resolution (no <=1080p framedrop special case).
+    fn ramp_speed(&mut self, target: f64) {
+        let target = ui::clamp_speed(target);
+        if (target - self.speed).abs() < 0.001 {
+            self.set_speed(target);
+            return;
+        }
+        self.speed_ramp = Some(SpeedRamp { from: self.speed, to: target, step: 0 });
+        self.log(&format!("speed ramp {:.2} -> {:.2}", self.speed, target));
+        self.speed_ramp_tick();
+    }
+
+    fn speed_ramp_tick(&mut self) {
+        let Some(mut ramp) = self.speed_ramp else { return };
+        ramp.step += 1;
+        let done = ramp.step >= SPEED_RAMP_STEPS;
+        let speed = if done { ramp.to } else {
+            ramp.from + (ramp.to - ramp.from) * ramp.step as f64 / SPEED_RAMP_STEPS as f64
+        };
+        self.speed_ramp = if done { None } else { Some(ramp) };
+        self.apply_speed(speed, done);
+        if !done {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_SPEED_RAMP, SPEED_RAMP_STEP_MS, None); }
+        }
+    }
+
+    fn apply_speed(&mut self, speed: f64, verbose: bool) {
         let speed = ui::clamp_speed(speed);
-        // Escalate framedrop with speed: above 1.5x the decoder
-        // is the bottleneck, so drop there too instead of
-        // stalling audio/pacing (ui::framedrop_mode). Only send
-        // when the mode actually changes, and send it BEFORE
-        // the speed change so the decoder is already dropping
-        // when the faster stream arrives; flipping framedrop
-        // mid-GOP on every call stuttered hold-speed transitions.
-        // A held key on 1080p or smaller has decode headroom, so
-        // skip the framedrop switch and its hitch there.
-        let holding = self.right_key.as_ref().is_some_and(|k| k.engaged);
-        let pixels = self.get_property_int("video-params/w").unwrap_or(0) as i64
-            * self.get_property_int("video-params/h").unwrap_or(0) as i64;
-        let small = pixels > 0 && pixels <= 1920 * 1088;
-        let mode = if holding && small { "vo" } else { ui::framedrop_mode(speed) };
-        // De-escalation (release / cycle down) defers the flip
-        // to the settle timer: flipping framedrop in the same
-        // instant as the speed restore is the release hitch on
-        // >1080p. Escalation stays immediate (decoder needs it
-        // before the faster stream arrives). Keeping
-        // decoder+vo for ~1.5 s at normal speed is harmless.
-        let deescalating = speed < self.speed - 0.01;
-        if mode != self.framedrop_mode {
-            if deescalating {
-                self.pending_framedrop = Some(mode);
-                unsafe { SetTimer(Some(self.hwnd), TIMER_SPEED_SETTLE, 1500, None); }
-            } else {
-                self.pending_framedrop = None;
-                if self.command(&format!("set framedrop {mode}")) {
-                    self.framedrop_mode = mode;
-                }
-            }
-        } else {
-            self.pending_framedrop = None;
+        // Unified framedrop at all resolutions; only send on
+        // actual mode change (crossing 1.5x once during ramp).
+        let mode = ui::framedrop_mode(speed);
+        if mode != self.framedrop_mode && self.command(&format!("set framedrop {mode}")) {
+            self.framedrop_mode = mode;
         }
         self.speed = speed;
         self.last_speed_change = Some(Instant::now());
         self.rate_sample = None;
         self.set_property_double("speed", speed);
-        // Verify mpv actually took it (build #16 log showed
-        // restore executed yet playback stayed fast): read
-        // back, and if it disagrees retry via command path.
-        let readback = self.get_property_double("speed");
-        self.log(&format!(
-            "set_speed {speed:.2} mpv_readback={} framedrop={} video-sync={}",
-            readback.map(|v| format!("{v:.2}"))
-                .unwrap_or_else(|| "<unavailable>".into()),
-            self.get_property_string("framedrop").unwrap_or_else(|| "?".into()),
-            self.get_property_string("video-sync").unwrap_or_else(|| "?".into())));
-        if readback.map(|v| (v - speed).abs() > 0.01).unwrap_or(true) {
-            self.log("set_speed readback mismatch, retrying via command");
-            self.command(&format!("set speed {speed}"));
+        if verbose {
+            let readback = self.get_property_double("speed");
             self.log(&format!(
-                "set_speed after command mpv_readback={}",
-                self.get_property_double("speed")
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_else(|| "<unavailable>".into())));
-        }
-        // Thumbnail extraction is soft-decode on a background
-        // thread; at high speed it competes for CPU with the
-        // decoder, so pause it until speed returns to normal
-        // (and never resume it mid progress-drag).
-        // Resume is deferred on the way down (same settle
-        // window as framedrop): workers stay paused/throttled
-        // ~1.5 s after release instead of HDD-seeking in the
-        // release instant. Going up pauses immediately.
-        if deescalating && speed <= 1.5 {
-            self.thumb_hold_until =
-                Some(Instant::now() + std::time::Duration::from_millis(1500));
-            unsafe { SetTimer(Some(self.hwnd), TIMER_SPEED_SETTLE, 1500, None); }
-        } else if speed > 1.5 {
-            self.thumb_hold_until = None;
+                "set_speed {speed:.2} mpv_readback={} framedrop={} video-sync={}",
+                readback.map(|v| format!("{v:.2}")).unwrap_or_else(|| "<unavailable>".into()),
+                self.get_property_string("framedrop").unwrap_or_else(|| "?".into()),
+                self.get_property_string("video-sync").unwrap_or_else(|| "?".into())));
+            if readback.map(|v| (v - speed).abs() > 0.01).unwrap_or(true) {
+                self.log("set_speed readback mismatch, retrying via command");
+                self.command(&format!("set speed {speed}"));
+            }
         }
         if let Some(worker) = &self.thumb_worker {
-            worker.set_paused(speed > 1.5 || self.seek_preview.is_some()
-                || self.thumb_hold_active());
-            worker.set_throttled(speed > 1.0 || self.thumb_hold_active());
+            worker.set_paused(speed > 1.5 || self.seek_preview.is_some());
+            worker.set_throttled(speed > 1.0);
         }
         self.redraw_control();
     }
@@ -2537,30 +2511,12 @@ impl App {
                             let prev = state.prev_speed;
                             self.log(&format!(
                                 "hold-speed start speed={speed:.2} prev={prev:.2}"));
-                            self.set_speed(speed);
+                            self.ramp_speed(speed);
                         }
                     }
                 }
             }
-            TIMER_SPEED_SETTLE => {
-                unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_SPEED_SETTLE); }
-                // Speed has been stable ~1.5 s: now flip
-                // framedrop (if still the desired mode) and let
-                // thumbnail workers resume.
-                if let Some(mode) = self.pending_framedrop.take() {
-                    if mode != self.framedrop_mode
-                        && ui::framedrop_mode(self.speed) == mode
-                        && self.command(&format!("set framedrop {mode}")) {
-                        self.framedrop_mode = mode;
-                        self.log(&format!("framedrop settle flip -> {mode}"));
-                    }
-                }
-                self.thumb_hold_until = None;
-                if let Some(worker) = &self.thumb_worker {
-                    worker.set_paused(self.speed > 1.5 || self.seek_preview.is_some());
-                    worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
-                }
-            }
+            TIMER_SPEED_RAMP => self.speed_ramp_tick(),
             TIMER_TITLE => self.update_title(),
             TIMER_ANIM => self.on_anim_timer(),
             TIMER_HOVER => {
@@ -2766,7 +2722,7 @@ impl App {
                 Some(state) if state.engaged => {
                     self.log(&format!(
                         "hold-speed end restore={:.2}", state.prev_speed));
-                    self.set_speed(state.prev_speed);
+                    self.ramp_speed(state.prev_speed);
                 }
                 Some(_state) => {
                     self.seek_relative(self.settings.click_seek_seconds);
@@ -2786,7 +2742,7 @@ impl App {
             if state.engaged {
                 self.log(&format!(
                     "hold-speed end ({why}) restore={:.2}", state.prev_speed));
-                self.set_speed(state.prev_speed);
+                self.ramp_speed(state.prev_speed);
             }
         }
     }
@@ -3029,7 +2985,7 @@ impl App {
         self.redraw_sidebar_content();
         self.redraw_sidebar_frame();
         if let Some(worker) = &self.thumb_worker {
-            worker.set_throttled(self.speed > 1.0 || self.thumb_hold_active());
+            worker.set_throttled(self.speed > 1.0);
         }
         self.request_thumbs();
     }
@@ -3602,14 +3558,14 @@ impl App {
     fn numeric_setting(&self, page: u8, row: usize) -> Option<(f64,f64,f64)> {
         let s=&self.settings;
         match (page,row) {
-            (0,0)=>Some((0.1,5.0,s.hold_speed)),
-            (0,1)=>Some((1.0,600.0,s.click_seek_seconds)),
-            (0,8)=>Some((0.1,20.0,s.wheel_scroll_multiplier)),
-            (0,10)=>Some((0.5,60.0,s.ui_hide_seconds)),
-            (1,1)=>Some((0.0,200.0,s.glass_opacity*100.0)),
-            (1,2)=>Some((0.0,200.0,s.glass_frost*100.0)),
+            (0,0)=>Some((0.25,3.0,s.hold_speed)),
+            (0,1)=>Some((1.0,120.0,s.click_seek_seconds)),
+            (0,8)=>Some((0.1,10.0,s.wheel_scroll_multiplier)),
+            (0,10)=>Some((0.5,30.0,s.ui_hide_seconds)),
+            (1,1)=>Some((0.0,95.0,s.glass_opacity*100.0)),
+            (1,2)=>Some((0.0,100.0,s.glass_frost*100.0)),
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
-            (1,4)=>Some((0.0,200.0,s.glass_dispersion*100.0)),
+            (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
             _=>None,
         }
     }
@@ -3763,8 +3719,8 @@ impl App {
                 self.settings.glass_opacity = ui::glass_opacity_at(panel, px, self.scale);
             }
             ui::REFRACTION_SLIDER_ROW => self.settings.glass_refraction = 2.0 * f,
-            ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = 2.0 * f,
-            ui::FROST_SLIDER_ROW => self.settings.glass_frost = 2.0 * f,
+            ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = f,
+            ui::FROST_SLIDER_ROW => self.settings.glass_frost = f,
             _ => {}
         }
     }
@@ -3986,8 +3942,8 @@ impl App {
                     }
                 }
                 if let Some(worker) = &self.thumb_worker {
-                    worker.set_paused(self.speed > 1.5 || self.thumb_hold_active());
-                    worker.set_throttled(self.speed > 1.0 || self.thumb_hold_active());
+                    worker.set_paused(self.speed > 1.5);
+                    worker.set_throttled(self.speed > 1.0);
                 }
             }
             if pressed == Hit::SidebarScrollbar {
@@ -4062,8 +4018,8 @@ impl App {
         if let Some(target) = self.seek_preview.take() {
             self.log(&format!("progress preview cancelled target={target:.3}s"));
             if let Some(worker) = &self.thumb_worker {
-                worker.set_paused(self.speed > 1.5 || self.thumb_hold_active());
-                worker.set_throttled(self.speed > 1.0 || self.thumb_hold_active());
+                worker.set_paused(self.speed > 1.5);
+                worker.set_throttled(self.speed > 1.0);
             }
             self.redraw_control();
         }
@@ -4348,8 +4304,8 @@ impl App {
                 self.hwnd.0 as isize,
                 WM_THUMB_READY,
             );
-            worker.set_paused(self.speed > 1.5 || self.seek_preview.is_some() || self.thumb_hold_active());
-            worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling() || self.thumb_hold_active());
+            worker.set_paused(self.speed > 1.5 || self.seek_preview.is_some());
+            worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
             self.thumb_worker = Some(worker);
         }
         // Visible rows first, then directional prefetch: most of
@@ -4384,7 +4340,7 @@ impl App {
             if i < self.playlist.len() { order.push(i); }
         }
         if let Some(worker) = &self.thumb_worker {
-            worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling() || self.thumb_hold_active());
+            worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
         }
         let paths: Vec<PathBuf> = order
             .into_iter()

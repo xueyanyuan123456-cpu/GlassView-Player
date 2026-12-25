@@ -279,12 +279,12 @@ impl Settings {
         // Speed cap is 3x (user decision build #13: 4x could not be
         // made smooth on this hardware); old configs with 4.0
         // migrate down here on load.
-        self.hold_speed = if self.hold_speed.is_finite() { self.hold_speed.clamp(0.1, 5.0) } else { 2.0 };
-        self.click_seek_seconds = if self.click_seek_seconds.is_finite() { self.click_seek_seconds.clamp(1.0, 600.0) } else { 5.0 };
+        self.hold_speed = if self.hold_speed.is_finite() { self.hold_speed.clamp(0.25, 3.0) } else { 2.0 };
+        self.click_seek_seconds = if self.click_seek_seconds.is_finite() { self.click_seek_seconds.clamp(1.0, 120.0) } else { 5.0 };
         self.sidebar_width_px = self.sidebar_width_px.clamp(200, 640);
         self.volume = self.volume.clamp(0.0, 130.0);
         self.wheel_scroll_multiplier = if self.wheel_scroll_multiplier.is_finite() {
-            self.wheel_scroll_multiplier.clamp(0.1, 20.0)
+            self.wheel_scroll_multiplier.clamp(0.1, 10.0)
         } else {
             1.0
         };
@@ -306,7 +306,7 @@ impl Settings {
             }
         }
         self.ui_hide_seconds = if self.ui_hide_seconds.is_finite() {
-            self.ui_hide_seconds.clamp(0.5, 60.0)
+            self.ui_hide_seconds.clamp(0.5, 30.0)
         } else {
             2.6
         };
@@ -314,9 +314,9 @@ impl Settings {
             if v.is_finite() { v.clamp(0.0, max) } else { default }
         };
         self.glass_refraction = ranged(self.glass_refraction, 2.0, 1.0);
-        self.glass_dispersion = ranged(self.glass_dispersion, 2.0, 0.2);
-        self.glass_frost = ranged(self.glass_frost, 2.0, 0.6);
-        self.glass_opacity = ranged(self.glass_opacity, 2.0, 0.38);
+        self.glass_dispersion = ranged(self.glass_dispersion, 1.0, 0.2);
+        self.glass_frost = ranged(self.glass_frost, 1.0, 0.6);
+        self.glass_opacity = ranged(self.glass_opacity, 0.95, 0.38);
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -352,7 +352,7 @@ mod tests {
             ..Settings::default()
         }
         .sanitized();
-        assert_eq!(s.hold_speed, 5.0);
+        assert_eq!(s.hold_speed, 3.0);
         assert_eq!(s.click_seek_seconds, 1.0);
         assert_eq!(s.sidebar_width_px, 200);
         assert_eq!(s.volume, 130.0);
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(next_wheel_scroll(5.0), 1.0);
         assert_eq!(next_wheel_scroll(99.0), 1.5);
         let s = Settings { wheel_scroll_multiplier: 99.0, ..Settings::default() }.sanitized();
-        assert_eq!(s.wheel_scroll_multiplier, 20.0);
+        assert_eq!(s.wheel_scroll_multiplier, 10.0);
         let s = Settings { wheel_scroll_multiplier: f64::NAN, ..Settings::default() }.sanitized();
         assert_eq!(s.wheel_scroll_multiplier, 1.0);
     }
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn glass_opacity_default_and_clamp() {
         assert_eq!(Settings::default().glass_opacity, 0.38);
-        assert_eq!(Settings { glass_opacity: 9.0, ..Settings::default() }.sanitized().glass_opacity, 2.0);
+        assert_eq!(Settings { glass_opacity: 9.0, ..Settings::default() }.sanitized().glass_opacity, 0.95);
         assert_eq!(Settings { glass_opacity: f64::NAN, ..Settings::default() }.sanitized().glass_opacity, 0.38);
     }
 
