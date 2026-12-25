@@ -25,8 +25,7 @@ jobs:
             mingw-w64-x86_64-libplacebo mingw-w64-x86_64-spirv-cross
             mingw-w64-x86_64-shaderc mingw-w64-x86_64-vulkan-headers
             mingw-w64-x86_64-lcms2 mingw-w64-x86_64-libjpeg-turbo
-            mingw-w64-x86_64-rubberband mingw-w64-x86_64-libarchive
-            mingw-w64-x86_64-uchardet mingw-w64-x86_64-angleproject
+            mingw-w64-x86_64-libarchive  
       - name: Clone mpv v0.42.0 and apply speed patches
         run: |
           git clone --depth 1 --branch v0.42.0 https://github.com/mpv-player/mpv.git mpv-src
@@ -36,7 +35,7 @@ jobs:
       - name: Build libmpv-2.dll
         run: |
           cd mpv-src
-          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled
+          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled
           meson compile -C build
           ls -la build/libmpv-2.dll
       - uses: actions/upload-artifact@v4
