@@ -284,6 +284,15 @@ struct App {
     /// Scroll offset the content buffer was drawn for.
     sidebar_scroll_base: f32,
     sidebar_scroll_anim: Option<AnimState>,
+    /// Build-new 7 scroll freeze: thumbnail aspects arriving
+    /// while scrolling are cached but row-height relayout is
+    /// deferred until settle, so drain never clears the DComp
+    /// scroll animation or shifts the layout mid-flight.
+    sidebar_layout_pending: bool,
+    sidebar_scroll_settle_at: Option<Instant>,
+    /// Last scroll direction (+1 down / -1 up) for directional
+    /// thumbnail prefetch.
+    sidebar_scroll_dir: f32,
     /// Pointer offset inside the scrollbar thumb while dragging it
     /// (grab point respected: thumb never snaps to pointer center
     /// unless the track itself was pressed).
@@ -775,6 +784,9 @@ impl App {
             sidebar_scroll_display: 0.0,
             sidebar_scroll_base: 0.0,
             sidebar_scroll_anim: None,
+            sidebar_layout_pending: false,
+            sidebar_scroll_settle_at: None,
+            sidebar_scroll_dir: 1.0,
             sidebar_scroll_grab_offset: 0.0,
             hover: Hit::None,
             pressed_hit: Hit::None,
@@ -1734,7 +1746,11 @@ impl App {
                 || self.sidebar_on_screen()
                 || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
-                .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
+                .map(|at| at.elapsed() >= if self.sidebar_scrolling() {
+                    // Scrolling: backdrop drops to ~25Hz so capture
+                    // + panel redraws stop competing with scroll.
+                    std::time::Duration::from_millis(40)
+                } else { BACKDROP_MIN_INTERVAL })
                 .unwrap_or(true)
         {
             if let Some(glass) = &self.glass {
@@ -2908,6 +2924,55 @@ impl App {
         self.redraw_sidebar_frame();
     }
 
+    /// True while any sidebar scroll motion is in flight
+    /// (wheel animation, middle-click autoscroll, scrollbar
+    /// drag). Layout/backdrop/thumbnail work keys off this.
+    fn sidebar_scrolling(&self) -> bool {
+        self.autoscroll.is_some()
+            || self.drag_mode == DragMode::SidebarScroll
+            || self.sidebar_scroll_anim
+                .map(|a| a.started.elapsed()
+                    < std::time::Duration::from_millis(a.duration_ms as u64))
+                .unwrap_or(false)
+    }
+
+    /// Mark scroll activity: remember direction, push the
+    /// layout-settle deadline out, keep the anim timer alive
+    /// and throttle thumbnail workers to one while scrolling
+    /// (HDD seeks must not fight playback + scroll).
+    fn note_sidebar_scroll(&mut self, dir: f32) {
+        if dir.abs() > 0.01 { self.sidebar_scroll_dir = dir.signum(); }
+        self.sidebar_scroll_settle_at =
+            Some(Instant::now() + std::time::Duration::from_millis(180));
+        if let Some(worker) = &self.thumb_worker {
+            worker.set_throttled(true);
+        }
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+    }
+
+    /// Apply deferred thumbnail-aspect row heights once the
+    /// scroll has settled. Final rows still use the true
+    /// aspect ratio; only the timing changed.
+    fn settle_sidebar_layout(&mut self) {
+        if !self.sidebar_layout_pending || self.sidebar_scrolling() {
+            return;
+        }
+        if self.sidebar_scroll_settle_at
+            .map(|at| Instant::now() < at).unwrap_or(false) {
+            return;
+        }
+        self.sidebar_layout_pending = false;
+        self.sidebar_scroll_settle_at = None;
+        self.refresh_sidebar_row_heights();
+        self.sync_sidebar_scroll(false);
+        self.redraw_sidebar_content();
+        self.redraw_sidebar_frame();
+        if let Some(worker) = &self.thumb_worker {
+            worker.set_throttled(self.speed > 1.0);
+        }
+        self.request_thumbs();
+    }
+
     /// Native scroll: wheel retargets a DComp offset animation
     /// (compositor interpolates at refresh rate, zero D2D per
     /// frame); autoscroll/drag set the offset directly (1:1
@@ -2919,7 +2984,9 @@ impl App {
         if (target - self.sidebar_scroll).abs() < 0.01 && self.sidebar_scroll_anim.is_none() {
             return;
         }
+        let dir = target - self.sidebar_scroll;
         self.sidebar_scroll = target;
+        self.note_sidebar_scroll(dir);
         self.request_thumbs();
         let over = sidebar_overscan(self.scale);
         if !animate {
@@ -3004,7 +3071,7 @@ impl App {
     }
 
     fn hide_ui_delay_ms(&self) -> u32 {
-        (self.settings.ui_hide_seconds.clamp(0.5, 30.0) * 1000.0).round() as u32
+        (self.settings.ui_hide_seconds.clamp(0.5, 60.0) * 1000.0).round() as u32
     }
 
     /// Restore the cursor if auto-hide hid it. Called on every
@@ -3474,14 +3541,14 @@ impl App {
     fn numeric_setting(&self, page: u8, row: usize) -> Option<(f64,f64,f64)> {
         let s=&self.settings;
         match (page,row) {
-            (0,0)=>Some((0.25,3.0,s.hold_speed)),
-            (0,1)=>Some((1.0,120.0,s.click_seek_seconds)),
-            (0,8)=>Some((0.1,10.0,s.wheel_scroll_multiplier)),
-            (0,10)=>Some((0.5,30.0,s.ui_hide_seconds)),
-            (1,1)=>Some((5.0,95.0,s.glass_opacity*100.0)),
-            (1,2)=>Some((0.0,100.0,s.glass_frost*100.0)),
+            (0,0)=>Some((0.1,5.0,s.hold_speed)),
+            (0,1)=>Some((1.0,600.0,s.click_seek_seconds)),
+            (0,8)=>Some((0.1,20.0,s.wheel_scroll_multiplier)),
+            (0,10)=>Some((0.5,60.0,s.ui_hide_seconds)),
+            (1,1)=>Some((0.0,200.0,s.glass_opacity*100.0)),
+            (1,2)=>Some((0.0,200.0,s.glass_frost*100.0)),
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
-            (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
+            (1,4)=>Some((0.0,200.0,s.glass_dispersion*100.0)),
             _=>None,
         }
     }
@@ -3635,8 +3702,8 @@ impl App {
                 self.settings.glass_opacity = ui::glass_opacity_at(panel, px, self.scale);
             }
             ui::REFRACTION_SLIDER_ROW => self.settings.glass_refraction = 2.0 * f,
-            ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = f,
-            ui::FROST_SLIDER_ROW => self.settings.glass_frost = f,
+            ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = 2.0 * f,
+            ui::FROST_SLIDER_ROW => self.settings.glass_frost = 2.0 * f,
             _ => {}
         }
     }
@@ -4221,22 +4288,42 @@ impl App {
                 WM_THUMB_READY,
             );
             worker.set_paused(self.speed > 1.5 || self.seek_preview.is_some());
-            worker.set_throttled(self.speed > 1.0);
+            worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
             self.thumb_worker = Some(worker);
         }
-        // Visible rows first (top to bottom), then prefetch below
-        // and above interleaved by distance, so whichever way the
-        // user scrolls next the nearest rows are already warm.
+        // Visible rows first, then directional prefetch: most of
+        // the margin goes the way the user is scrolling (build-
+        // new 7; symmetric prefetch wasted half the HDD seeks
+        // behind the scroll). While scrolling the margin also
+        // shrinks and workers throttle to one.
         let visible_len = visible.end - visible.start;
-        let prefetch = (visible_len * 2).clamp(12, 32);
+        let prefetch = if self.sidebar_scrolling() {
+            visible_len.clamp(6, 16)
+        } else {
+            (visible_len * 2).clamp(12, 32)
+        };
+        let ahead = prefetch * 3 / 4;
+        let behind = prefetch - ahead;
+        let down = self.sidebar_scroll_dir >= 0.0;
         let mut order: Vec<usize> = visible.clone().collect();
-        for d in 1..=prefetch {
-            if visible.end + d - 1 < self.playlist.len() {
-                order.push(visible.end + d - 1);
-            }
-            if visible.start >= d {
-                order.push(visible.start - d);
-            }
+        for d in 1..=ahead {
+            let i = if down {
+                visible.end + d - 1
+            } else if visible.start >= d {
+                visible.start - d
+            } else { continue };
+            if i < self.playlist.len() { order.push(i); }
+        }
+        for d in 1..=behind {
+            let i = if down {
+                if visible.start >= d { visible.start - d } else { continue }
+            } else {
+                visible.end + d - 1
+            };
+            if i < self.playlist.len() { order.push(i); }
+        }
+        if let Some(worker) = &self.thumb_worker {
+            worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
         }
         let paths: Vec<PathBuf> = order
             .into_iter()
@@ -4309,12 +4396,24 @@ impl App {
                 self.thumb_bytes = self.thumb_bytes.saturating_sub(px.bgra.len());
             }
         }
-        // Row heights follow the newly learned aspects; the
-        // anchor inside refresh keeps the viewport still.
+        // Build-new 7 freeze: while scrolling, aspects/pixels
+        // are cached above but row heights, content redraw and
+        // set_content_offset are deferred to settle. The old
+        // path refreshed heights mid-animation and
+        // set_content_offset cleared the DComp scroll animation
+        // (micro rollback + stutter). Final aspect layout is
+        // unchanged, just applied after the scroll stops.
+        if self.sidebar_scrolling() {
+            self.sidebar_layout_pending = true;
+            if self.sidebar_scroll_settle_at.is_none() {
+                self.sidebar_scroll_settle_at =
+                    Some(Instant::now() + std::time::Duration::from_millis(180));
+            }
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+            return;
+        }
         self.refresh_sidebar_row_heights();
         self.request_thumbs();
-        // Thumbnail arrival redraws the content buffer only;
-        // the offset animation keeps running on the compositor.
         if self.sidebar_scroll_anim.is_none() {
             self.sidebar_scroll_display = self.sidebar_scroll;
         }
@@ -4421,15 +4520,20 @@ impl App {
     }
 
     fn stop_autoscroll(&mut self) {
-        if let Some(auto) = self.autoscroll.take() {
+        if let Some(_auto) = self.autoscroll.take() {
             unsafe { let _ = ReleaseCapture(); }
-            // Pin at the presented position (no jump), refresh
-            // thumbs/frame once now that scrolling stopped.
+            // Pin at the PRESENTED position (the 32ms-ahead
+            // prediction actually on screen), not auto.pos
+            // which lags it and caused a backward jump on stop.
+            let presented = self.sidebar_display_scroll();
             self.sidebar_scroll = ui::clamp_scroll(
-                self.layout.sidebar, auto.pos, &self.sidebar_row_heights, self.scale);
+                self.layout.sidebar, presented, &self.sidebar_row_heights, self.scale);
+            self.sidebar_scroll_settle_at =
+                Some(Instant::now() + std::time::Duration::from_millis(150));
             self.sync_sidebar_scroll(false);
             self.request_thumbs();
             self.redraw_sidebar();
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         }
     }
 
@@ -4461,6 +4565,9 @@ impl App {
             (auto.pos, auto.vel)
         };
         self.sidebar_scroll = pos;
+        if vel.abs() > 1.0 { self.sidebar_scroll_dir = vel.signum(); }
+        self.sidebar_scroll_settle_at =
+            Some(Instant::now() + std::time::Duration::from_millis(180));
         // Rebase only when the presented window leaves overscan.
         let over = sidebar_overscan(self.scale);
         if (pos - self.sidebar_scroll_base).abs() > over - 60.0 * self.scale {
@@ -4497,6 +4604,8 @@ impl App {
     /// 16ms tick: autoscroll integration + star transition.
     fn on_anim_timer(&mut self) {
         let mut active = false;
+        self.settle_sidebar_layout();
+        if self.sidebar_layout_pending { active = true; }
         if self.autoscroll.is_none() {
             if let Some(anim) = self.sidebar_scroll_anim {
             if anim.started.elapsed() >= std::time::Duration::from_millis(anim.duration_ms as u64) {

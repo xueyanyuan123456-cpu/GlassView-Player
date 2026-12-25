@@ -242,17 +242,23 @@ pub fn slider_track(settings: Rect, row: usize, scale: f32) -> Rect {
     let row = settings_row_rect(settings, row, s);
     Rect::new(settings.right() - 176.0 * s, row.y + row.h / 2.0 - 14.0 * s, 152.0 * s, 28.0 * s)
 }
-/// Tint alpha from the glass-opacity slider (0.05..=0.95,
-/// default 0.38 = plugin glass_opacity). With the blurred
-/// backdrop carrying legibility, default lands ~0.45 (the
-/// screenshot read); floor keeps white text readable over
-/// bright video, ceiling approaches solid.
+/// Fallback tint alpha from dark-base concentration
+/// (0..=2, displayed 0..=200%). Build-new 7 keeps the base
+/// nearly transparent: default 38% -> ~0.14 alpha, 100% ->
+/// 0.31, 200% -> 0.59. Brightness dimming in the shader
+/// path (and the blurred backdrop here) carries legibility.
 pub fn glass_tint_alpha(opacity: f64) -> f32 {
-    (0.20 + 0.65 * opacity.clamp(0.05, 0.95) as f32).clamp(0.20, 0.85)
+    (0.03 + 0.28 * opacity.clamp(0.0, 2.0) as f32).clamp(0.03, 0.65)
+}
+/// Shader tint mix for the same concentration: even lower
+/// than the fallback alpha because the shader already dims
+/// bright surroundings before mixing the near-black base.
+pub fn glass_shader_tint(opacity: f64) -> f32 {
+    (opacity.clamp(0.0, 2.0) as f32 * 0.22).clamp(0.0, 0.65)
 }
 pub fn glass_opacity_at(settings: Rect, px: f32, scale: f32) -> f64 {
     let track = glass_slider_track(settings, scale);
-    0.05 + track_fraction(track, px) * 0.90
+    track_fraction(track, px) * 2.0
 }
 
 /// Seek knob radius by interaction state (glass knob, user
@@ -1717,9 +1723,10 @@ mod tests {
 
     #[test]
     fn glass_tint_alpha_default_and_bounds() {
-        assert!((glass_tint_alpha(0.38) - 0.447).abs() < 0.01);
-        assert!(glass_tint_alpha(0.05) >= 0.20);
-        assert!(glass_tint_alpha(0.95) <= 0.85);
-        assert!(glass_tint_alpha(0.05) < glass_tint_alpha(0.95));
+        assert!((glass_tint_alpha(0.38) - 0.136).abs() < 0.01);
+        assert!(glass_tint_alpha(0.0) <= 0.03);
+        assert!(glass_tint_alpha(2.0) <= 0.65);
+        assert!(glass_tint_alpha(0.0) < glass_tint_alpha(2.0));
+        assert!(glass_shader_tint(0.38) < 0.10);
     }
 }

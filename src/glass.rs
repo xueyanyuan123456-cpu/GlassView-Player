@@ -642,7 +642,7 @@ impl GlassRenderer {
             shape: [r.x, r.y, r.w, r.h],
             frame_radius_unit: [bd.src_w as f32, bd.src_h as f32, radius, scale],
             look: [
-                opacity.clamp(0.05, 0.95) as f32,
+                ui::glass_shader_tint(opacity),
                 self.lens.get().2,
                 self.lens.get().0,
                 self.lens.get().1,
@@ -1396,12 +1396,12 @@ impl GlassRenderer {
                 let v = snap.ui_hide_seconds;
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }
             }, "点击切换 · 中键输入"),
-            ("玻璃外观", "›".to_string(), "透明度·磨砂·折射·色散"),
+            ("玻璃外观", "›".to_string(), "深色底·磨砂·折射·色散"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
         let glass_rows: [(&str, String, &str); 6] = [
             ("返回", "‹".to_string(), "回到设置"),
-            ("玻璃透明度", pct(snap.glass_opacity), "深色底浓度"),
+            ("深色底浓度", pct(snap.glass_opacity), "0% 最通透 · 中键输入"),
             ("磨砂强度", pct(snap.glass_frost), "0% 通透"),
             ("边缘折射强度", pct(snap.glass_refraction), "拖动滑块"),
             ("边缘色散", pct(snap.glass_dispersion), "拖动滑块"),
@@ -1438,9 +1438,9 @@ impl GlassRenderer {
                 let cy = track.y + track.h / 2.0;
                 let frac = match i {
                     ui::REFRACTION_SLIDER_ROW => snap.glass_refraction / 2.0,
-                    ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion,
-                    ui::FROST_SLIDER_ROW => snap.glass_frost,
-                    _ => (snap.glass_opacity - 0.05) / 0.90,
+                    ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion / 2.0,
+                    ui::FROST_SLIDER_ROW => snap.glass_frost / 2.0,
+                    _ => snap.glass_opacity / 2.0,
                 }.clamp(0.0, 1.0) as f32;
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s, white(0.22));
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s, accent(0.90));
