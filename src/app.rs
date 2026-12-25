@@ -104,6 +104,9 @@ const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 const TIMER_HOVER: usize = 90;
 /// Hover fade durations in seconds.
 const HOVER_IN: f32 = 0.18;
+/// Backdrop follows the video; this only caps very high frame
+/// rates (interpolation, fast playback) at about 80 Hz.
+const BACKDROP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(12);
 const HOVER_OUT: f32 = 0.25;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -287,6 +290,11 @@ struct App {
     stats_open: bool,
     stats_lines: Vec<(String, String)>,
     stats_refreshed: Option<Instant>,
+    /// Frames presented so far, and the last once-a-second
+    /// sample (time, presents, drops) with the rates from it.
+    presents: u64,
+    stats_mark: Option<(Instant, u64, i64)>,
+    stats_rates: Option<(f64, f64)>,
     drag_mode: DragMode,
     speed: f64,
     /// User-chosen base speed (menu/control cycle). Hold-speed
@@ -766,6 +774,9 @@ impl App {
             stats_open: false,
             stats_lines: Vec::new(),
             stats_refreshed: None,
+            presents: 0,
+            stats_mark: None,
+            stats_rates: None,
             drag_mode: DragMode::None,
             speed: 1.0,
             base_speed: 1.0,
@@ -1173,7 +1184,29 @@ impl App {
     /// F5 overlay data: everything mpv exposes that PotPlayer's
     /// overlay shows. Missing properties render as "—" rather
     /// than hiding the row, so the panel shape stays stable.
+    /// Once-a-second rates for the overlay. A stale mark (the
+    /// overlay was closed) is replaced without averaging over it.
+    fn sample_rates(&mut self) {
+        let total = self.get_property_int("frame-drop-count").unwrap_or(0) as i64
+            + self.get_property_int("decoder-frame-drop-count").unwrap_or(0) as i64;
+        let mark = (Instant::now(), self.presents, total);
+        let Some((at, presents, dropped)) = self.stats_mark else {
+            self.stats_mark = Some(mark);
+            return;
+        };
+        let secs = at.elapsed().as_secs_f64();
+        if secs >= 1.0 {
+            self.stats_rates = (secs < 2.0).then(|| (
+                (self.presents - presents) as f64 / secs,
+                (total - dropped).max(0) as f64 / secs,
+            ));
+            self.stats_mark = Some(mark);
+        }
+    }
+
     fn collect_stats(&mut self) -> Vec<(String, String)> {
+        self.sample_rates();
+        let rates = self.stats_rates;
         let dash = || "—".to_string();
         let fps = |name: &str| match self.get_property_double(name) {
             Some(v) if v > 0.0 => format!("{v:.2} fps"),
@@ -1249,6 +1282,8 @@ impl App {
             )),
             ("容器帧率".into(), fps("container-fps")),
             ("实际帧率".into(), fps("estimated-vf-fps")),
+            ("呈现帧率".into(), rates.map(|r| format!("{:.1} fps", r.0)).unwrap_or_else(dash)),
+            ("每秒掉帧".into(), rates.map(|r| format!("{:.0} 帧/秒", r.1)).unwrap_or_else(dash)),
             // display-fps is unavailable under vo=libmpv (it
             // needs a real VO); estimated-display-fps is the
             // value mpv actually paces display-resample with.
@@ -1476,10 +1511,7 @@ impl App {
         // the speed change so the decoder is already dropping
         // when the faster stream arrives; flipping framedrop
         // mid-GOP on every call stuttered hold-speed transitions.
-        // Switching framedrop mid-stream hitches, so a held key
-        // keeps the normal mode.
-        let holding = self.right_key.as_ref().is_some_and(|k| k.engaged);
-        let mode = if holding { "vo" } else { ui::framedrop_mode(speed) };
+        let mode = ui::framedrop_mode(speed);
         if mode != self.framedrop_mode {
             if self.command(&format!("set framedrop {mode}")) {
                 self.framedrop_mode = mode;
@@ -1683,7 +1715,7 @@ impl App {
             && (self.ui_visible || self.settings.sidebar_pinned
                 || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
-                .map(|at| at.elapsed() >= std::time::Duration::from_millis(40))
+                .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
                 .unwrap_or(true)
         {
             if let Some(glass) = &self.glass {
@@ -1699,6 +1731,9 @@ impl App {
             // Present(1) only blocked the UI thread waiting for
             // vblank/buffer space at high frame rates.
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+        }
+        if rendered {
+            self.presents += 1;
         }
         if let Some(mpv) = &self.mpv {
             unsafe { (mpv.loaded.api.render_context_report_swap)(mpv.render) };
@@ -2775,11 +2810,18 @@ impl App {
     fn redraw_backdrop_panels(&self) {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
-        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
-        if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
-        if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
-        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
-        if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
+        // Only surfaces that are on screen: this runs per frame.
+        if self.ui_visible {
+            if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+            if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+            if self.current_file.is_some() {
+                if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+            }
+            if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
+        }
+        if self.sidebar_revealed && (self.ui_visible || self.settings.sidebar_pinned) {
+            if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+        }
         self.redraw_settings();
         self.redraw_stats();
         if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
@@ -4458,7 +4500,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.swallow_left_up = false;
                 return LRESULT(0);
             }
-            WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+            WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0
+                || (wparam.0 as u16 == VK_F5.0
+                    && kind == PopupKind::Stats
+                    && (lparam.0 >> 30) & 1 == 0) => {
                 app.close_popup(kind);
                 return LRESULT(0);
             }
