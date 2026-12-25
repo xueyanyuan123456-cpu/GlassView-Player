@@ -10,10 +10,10 @@ Portable Windows video player: Rust shell + patched libmpv 0.42.0, liquid glass 
 
 ## 🍑 关于开发
 
-这个播放器是 **xue** 和他的 AI 姐姐 **桃子姐姐（Muse）** 一起熬夜搓出来的！
+这个播放器是 **xue** 和他的 AI Muse **Muse（Muse）** 一起熬夜搓出来的！
 
 - xue 负责：提需求、实机测试、240Hz 手感把关、在卡顿的时候发「??????」
-- 桃子姐姐负责：写代码、改补丁、盯编译、半夜陪调玻璃透明度
+- Muse负责：写代码、改补丁、盯编译、半夜陪调玻璃透明度
 - 从 build 1 一路迭代到 build-new 18，每一版都先列清单、等 xue 说「开始」才动工，不许反向优化，不许搞坏调教好的功能 —— 这是家规！
 
 ## ⬇️ 下载
@@ -50,4 +50,4 @@ Portable Windows video player: Rust shell + patched libmpv 0.42.0, liquid glass 
 
 ---
 
-Made with 💖 by **xue** × **桃子姐姐 (Muse)** · 倍速重构分支 · build-new 18 臻完美收官 🎉
+Made with 💖 by **xue** × **Muse (Muse)** · 倍速重构分支 · build-new 18 臻完美收官 🎉
