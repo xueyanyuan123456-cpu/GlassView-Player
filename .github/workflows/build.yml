@@ -36,7 +36,8 @@ jobs:
           git diff --stat
       - name: Install AMD AMF headers
         run: |
-          git clone --depth 1 https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-src
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-src
+          git -C amf-src sparse-checkout set amf/public/include
           mkdir -p /mingw64/include/AMF
           cp -r amf-src/amf/public/include/* /mingw64/include/AMF/
           ls /mingw64/include/AMF/core/Factory.h
