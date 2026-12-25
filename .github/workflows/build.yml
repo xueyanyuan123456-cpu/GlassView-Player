@@ -5,138 +5,17 @@ on:
     branches: [倍速重构]
   workflow_dispatch:
 
+# build-new 5: exe-only. The patched libmpv + dependency DLLs
+# from build-new 4 are reused as-is (user keeps them next to
+# the exe); CI no longer rebuilds libmpv. Artifact = exe +
+# empty data/ structure only, overlay onto the existing
+# portable folder. Full-DLL builds return by restoring the
+# libmpv job from build-new 4's workflow.
 jobs:
-
-  libmpv:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: >-
-            git mingw-w64-x86_64-gcc mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-libass
-            mingw-w64-x86_64-libplacebo mingw-w64-x86_64-spirv-cross
-            mingw-w64-x86_64-shaderc mingw-w64-x86_64-vulkan-headers
-            mingw-w64-x86_64-lcms2 mingw-w64-x86_64-libjpeg-turbo
-            mingw-w64-x86_64-libarchive
-           
-      - name: Clone mpv v0.42.0 and apply speed patches
-        run: |
-          git config --global core.autocrlf false
-          git clone --depth 1 --branch v0.42.0 https://github.com/mpv-player/mpv.git mpv-src
-          cd mpv-src
-          git apply -v --ignore-whitespace ../mpv-patches/0001-speed-rework.patch
-          git diff --stat
-      - name: Install AMD AMF headers
-        run: |
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-src
-          git -C amf-src sparse-checkout set amf/public/include
-          mkdir -p /mingw64/include/AMF
-          cp -r amf-src/amf/public/include/* /mingw64/include/AMF/
-          ls /mingw64/include/AMF/core/Factory.h
-      - name: Build libmpv-2.dll
-        run: |
-          cd mpv-src
-          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled -Damf=enabled
-          meson compile -C build
-          ls -la build/libmpv-2.dll
-          grep -a -q amf_frc build/libmpv-2.dll && echo "amf_frc compiled in" || (echo "amf_frc MISSING from libmpv" >&2; exit 1)
-      # MSYS2 builds link ffmpeg/libass/libplacebo etc. dynamically, so
-      # libmpv-2.dll alone (~1.5MB) cannot start on a clean machine.
-      # Collect every /mingw64 dependency (transitively) next to it;
-      # the portable package ships them all in the exe's directory,
-      # which Windows searches first. Static linking was rejected:
-      # MSYS2 ffmpeg/libplacebo/shaderc static archives are incomplete
-      # and meson prefer_static routinely fails to link this stack.
-      - name: Collect libmpv runtime dependencies
-        run: |
-          # Robustness: this step must not die on incidental non-zero
-          # exits. Under `set -e` a `grep` with no match in the
-          # ldd|awk|grep pipeline, `cp -n` on an already-collected
-          # file, or a failing test in the pass loop would kill the
-          # whole step even though collection was fine. So run with
-          # errexit/pipefail off and tolerate every intermediate
-          # failure; the ONLY hard failure is the final check that
-          # libmpv-2.dll still has a dependency that is neither
-          # resolvable nor already collected into libmpv-dist/.
-          set +e
-          set +o pipefail
-          mkdir -p libmpv-dist
-          cp mpv-src/build/libmpv-2.dll libmpv-dist/libmpv-2.dll
-          if [ ! -f libmpv-dist/libmpv-2.dll ]; then
-            echo "libmpv-2.dll was not produced by the build" >&2
-            exit 1
-          fi
-          # Transitive closure, one dependency level per pass (the
-          # glob is expanded when each pass starts). 10 passes is
-          # well past the real depth; the loop breaks once a pass
-          # adds nothing. No while-read subshell: deps are captured
-          # in a variable first (mingw64 paths contain no spaces,
-          # so word splitting them is safe), and existence is
-          # checked before copying instead of relying on `cp -n`.
-          for pass in 1 2 3 4 5 6 7 8 9 10; do
-            before=$(find libmpv-dist -maxdepth 1 -name '*.dll' | wc -l)
-            before=${before//[[:space:]]/}
-            for f in libmpv-dist/*.dll; do
-              [ -f "$f" ] || continue
-              deps=$(ldd "$f" 2>/dev/null | awk '{print $3}' | grep '^/mingw64/' || true)
-              for dep in $deps; do
-                base=$(basename "$dep")
-                if [ ! -f "libmpv-dist/$base" ] && [ -f "$dep" ]; then
-                  cp "$dep" "libmpv-dist/$base" || echo "warning: could not copy $dep" >&2
-                fi
-              done
-            done
-            after=$(find libmpv-dist -maxdepth 1 -name '*.dll' | wc -l)
-            after=${after//[[:space:]]/}
-            echo "pass $pass: $before -> $after dlls"
-            if [ "$before" = "$after" ]; then
-              break
-            fi
-          done
-          strip libmpv-dist/*.dll || true
-          ls -la libmpv-dist || true
-          du -sh libmpv-dist || true
-          # Final gate: fail only if libmpv-2.dll has a dependency
-          # ldd cannot resolve AND that dll was not collected next
-          # to it (Windows searches the exe's directory first, so a
-          # collected sibling counts as satisfied even if ldd's own
-          # search path does not include libmpv-dist/).
-          notfound=$(ldd libmpv-dist/libmpv-2.dll 2>/dev/null | grep -i 'not found' | awk '{print $1}' || true)
-          missing=""
-          for name in $notfound; do
-            if [ ! -f "libmpv-dist/$name" ]; then
-              missing="$missing $name"
-            fi
-          done
-          if [ -n "$missing" ]; then
-            echo "libmpv-2.dll missing dependencies:$missing" >&2
-            exit 1
-          fi
-          echo "all libmpv-2.dll dependencies collected"
-          exit 0
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libmpv-custom
-          path: libmpv-dist/
-
   windows:
-    needs: libmpv
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: libmpv-custom
-          path: libmpv
 
       - name: Install Rust (stable, MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -149,21 +28,19 @@ jobs:
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-new-4
+          GV_BUILD_ID: build-new-5
 
-      - name: Assemble portable package
+      - name: Assemble exe-only package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist\GlassView-Player\data\config, dist\GlassView-Player\data\cache, dist\GlassView-Player\data\logs, dist\GlassView-Player\data\watch-later | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe dist\GlassView-Player\GlassView-Player.exe
-          if (-not (Test-Path libmpv\libmpv-2.dll)) { throw "libmpv-2.dll missing from artifact" }
-          Copy-Item libmpv\*.dll dist\GlassView-Player\
-          Get-ChildItem dist\GlassView-Player -Filter *.dll | Format-Table Name, Length
-          Compress-Archive -Path dist\GlassView-Player -DestinationPath dist\GlassView-Player-portable.zip
-          Get-Item dist\GlassView-Player-portable.zip | Format-Table Name, Length
+          Get-ChildItem dist\GlassView-Player -Recurse | Format-Table FullName, Length
+          Compress-Archive -Path dist\GlassView-Player -DestinationPath dist\GlassView-Player-exe.zip
+          Get-Item dist\GlassView-Player-exe.zip | Format-Table Name, Length
 
-      - name: Upload portable zip
+      - name: Upload exe-only zip
         uses: actions/upload-artifact@v4
         with:
-          name: GlassView-Player-portable
-          path: dist/GlassView-Player-portable.zip
+          name: GlassView-Player-exe
+          path: dist/GlassView-Player-exe.zip
