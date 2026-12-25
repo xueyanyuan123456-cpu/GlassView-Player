@@ -2,15 +2,58 @@ name: build
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [倍速重构]
   workflow_dispatch:
 
 jobs:
+
+  libmpv:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git mingw-w64-x86_64-gcc mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-libass
+            mingw-w64-x86_64-libplacebo mingw-w64-x86_64-spirv-cross
+            mingw-w64-x86_64-shaderc mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-lcms2 mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-x86_64-rubberband mingw-w64-x86_64-libarchive
+            mingw-w64-x86_64-uchardet mingw-w64-x86_64-angleproject
+      - name: Clone mpv v0.42.0 and apply speed patches
+        run: |
+          git clone --depth 1 --branch v0.42.0 https://github.com/mpv-player/mpv.git mpv-src
+          cd mpv-src
+          git apply ../mpv-patches/0001-speed-rework.patch
+          git diff --stat
+      - name: Build libmpv-2.dll
+        run: |
+          cd mpv-src
+          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled
+          meson compile -C build
+          ls -la build/libmpv-2.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-custom
+          path: mpv-src/build/libmpv-2.dll
+
   windows:
+    needs: libmpv
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: libmpv-custom
+          path: libmpv
 
       - name: Install Rust (stable, MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -23,13 +66,14 @@ jobs:
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-${{ github.run_number }}
+          GV_BUILD_ID: build-new-1
 
       - name: Assemble portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist\GlassView-Player\data\config, dist\GlassView-Player\data\cache, dist\GlassView-Player\data\logs, dist\GlassView-Player\data\watch-later | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe dist\GlassView-Player\GlassView-Player.exe
+          Copy-Item libmpv\libmpv-2.dll dist\GlassView-Player\libmpv-2.dll
           Compress-Archive -Path dist\GlassView-Player -DestinationPath dist\GlassView-Player-portable.zip
 
       - name: Upload portable zip
