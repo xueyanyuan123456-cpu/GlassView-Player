@@ -104,6 +104,7 @@ const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 const TIMER_HOVER: usize = 90;
 const TIMER_SPEED_RAMP: usize = 8; // 8ms hold-speed ramp steps
+const TIMER_POPUP_EXIT: usize = 9; // build-new 18: finish popup exit animation
 /// Hover fade durations in seconds.
 const HOVER_IN: f32 = 0.18;
 /// Backdrop capture follows rendered frames (12 ms cap, as in
@@ -167,8 +168,9 @@ struct PressState {
 /// The three modal popups. All share one implementation
 /// (ensure_popup/show_popup/close_popup + popup_wnd_proc):
 /// a top-level layered WS_POPUP with its own DComp target,
-/// SetCapture+SetFocus while open, synchronous ShowWindow
-/// hide on close. Settings/F5 used to be panels in the main
+/// SetCapture+SetFocus while open; menu/settings animate
+/// out click-through (build-new 18), stats hides at once.
+/// Settings/F5 used to be panels in the main
 /// window's visual tree and ghosted exactly like the old
 /// menu did; as popup HWNDs visual and logical state are
 /// the same thing.
@@ -176,12 +178,49 @@ struct PressState {
 enum PopupKind { Menu, Settings, Stats }
 
 impl PopupKind {
+    fn index(self) -> usize {
+        match self {
+            PopupKind::Menu => 0,
+            PopupKind::Settings => 1,
+            PopupKind::Stats => 2,
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             PopupKind::Menu => "menu",
             PopupKind::Settings => "settings",
             PopupKind::Stats => "stats",
         }
+    }
+}
+
+/// build-new 18: in-flight popup enter/exit animation, tracked
+/// per kind so an exit can be interrupted by reopening the same
+/// popup (resume from the current presentation value instead of
+/// snapping) and so the watchdog can tell a legitimately fading
+/// popup from a ghost. Menu/settings only; stats stays instant.
+#[derive(Clone, Copy)]
+struct PopupAnim {
+    exiting: bool,
+    started: Instant,
+    duration_ms: u32,
+    from_offset_y: f32,
+    from_opacity: f32,
+    to_offset_y: f32,
+    to_opacity: f32,
+}
+
+impl PopupAnim {
+    fn current(&self) -> (f32, f32) {
+        let e = self.started.elapsed().as_secs_f32();
+        let d = self.duration_ms as f32 / 1000.0;
+        (
+            glass::ease_out_value(self.from_offset_y, self.to_offset_y, e, d),
+            glass::ease_out_value(self.from_opacity, self.to_opacity, e, d),
+        )
+    }
+    fn deadline(&self) -> Instant {
+        self.started + std::time::Duration::from_millis(self.duration_ms as u64)
     }
 }
 
@@ -241,8 +280,8 @@ struct App {
     /// the main window's visual tree. Created lazily on first
     /// open, reused after. `menu_rect` (client coords, for
     /// positioning only) is Some exactly while the popup is
-    /// shown: close hides the HWND synchronously, so visual and
-    /// logical state cannot diverge (no ghost menu possible).
+    /// open: close clears it first, then the HWND fades out
+    /// click-through under timer+watchdog (no ghost menu).
     menu_popup: Option<PopupWindow>,
     menu_rect: Option<ui::Rect>,
     /// Settings popup (same infrastructure as the menu);
@@ -253,6 +292,8 @@ struct App {
     /// Reentrancy guard: hiding a popup fires capture/focus
     /// messages that would otherwise re-enter its close path.
     closing_popup: Option<PopupKind>,
+    /// build-new 18: per-kind enter/exit animation state.
+    popup_anims: [Option<PopupAnim>; 3],
     /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
     /// Effective UI scale (DPI x window-size factor, ui::ui_scale).
     scale: f32,
@@ -822,6 +863,7 @@ impl App {
             settings_popup: None,
             stats_popup: None,
             closing_popup: None,
+            popup_anims: [None, None, None],
             scale,
             dpi_scale,
             sidebar_revealed: false,
@@ -2359,20 +2401,29 @@ impl App {
         };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let scale = self.scale;
+        // build-new 18: menu + settings rise/fade in (same
+        // ease-out family as control bar/sidebar, POPOVER_MS,
+        // transform+opacity only). Reopening mid-exit resumes
+        // from the current presentation value. Stats (F5,
+        // keyboard-initiated) stays instant.
+        let animated = kind != PopupKind::Stats;
+        let resume = if animated {
+            self.popup_anims[kind.index()].map(|a| a.current())
+        } else {
+            None
+        };
+        self.popup_anims[kind.index()] = None;
+        self.set_popup_click_through(kind, false);
+        let (start_offset, start_opacity) = if animated {
+            resume.unwrap_or((14.0 * scale, 0.0))
+        } else {
+            (0.0, 1.0)
+        };
         if let Some(popup) = self.popup_slot(kind).as_mut() {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
             let _ = popup.panel.resize(local);
-            if kind == PopupKind::Settings {
-                // build-new 17: settings rises+fades on the
-                // compositor, same ease-out family as control
-                // bar/sidebar (POPOVER_MS, transform+opacity
-                // only). Close stays synchronous (no ghost).
-                popup.panel.set_offset(0.0, 14.0 * scale);
-                popup.panel.set_opacity(0.0);
-            } else {
-                popup.panel.set_offset(0.0, 0.0);
-                popup.panel.set_opacity(1.0);
-            }
+            popup.panel.set_offset(0.0, start_offset);
+            popup.panel.set_opacity(start_opacity);
             popup.panel.set_visible(true);
             unsafe {
                 let _ = SetWindowPos(
@@ -2383,17 +2434,31 @@ impl App {
                 );
             }
         }
-        if kind == PopupKind::Settings {
+        if animated {
+            // Proportional duration when resuming mid-exit so
+            // the remaining travel keeps the same pace.
+            let duration_ms = ((motion::POPOVER_MS as f32 * (1.0 - start_opacity))
+                .round() as u32)
+                .clamp(90, motion::POPOVER_MS);
             if let Some(popup) = self.popup_ref(kind) {
                 let log = self.paths.logs.join("app.log");
                 glass::animate(&self.dcomp_device, &popup.panel.visual,
-                    AnimProp::OffsetY, 14.0 * self.scale, 0.0,
-                    motion::POPOVER_MS, &log);
+                    AnimProp::OffsetY, start_offset, 0.0, duration_ms, &log);
                 glass::animate(&self.dcomp_device, &popup.panel.visual,
-                    AnimProp::Opacity, 0.0, 1.0, motion::POPOVER_MS, &log);
+                    AnimProp::Opacity, start_opacity, 1.0, duration_ms, &log);
             }
+            self.popup_anims[kind.index()] = Some(PopupAnim {
+                exiting: false,
+                started: Instant::now(),
+                duration_ms,
+                from_offset_y: start_offset,
+                from_opacity: start_opacity,
+                to_offset_y: 0.0,
+                to_opacity: 1.0,
+            });
         }
         self.commit_dcomp("popup open");
+        self.arm_popup_exit_timer();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 SetCapture(popup.hwnd);
@@ -2405,11 +2470,80 @@ impl App {
             kind.name(), rect.x, rect.y, rect.w, rect.h));
     }
 
-    /// Synchronous close: clear the logical state FIRST (so
-    /// capture/focus messages fired by hiding see "closed" and
-    /// cannot re-enter), release capture, hide the HWND, hand
-    /// focus back — all in this call. No fade-out, no settle
-    /// timer: pixels cannot outlive logic.
+    /// build-new 18: a fading-out popup must not eat clicks
+    /// meant for the video underneath; WS_EX_TRANSPARENT makes
+    /// it click-through for the exit, removed again on show.
+    fn set_popup_click_through(&self, kind: PopupKind, through: bool) {
+        if let Some(popup) = self.popup_ref(kind) {
+            unsafe {
+                let style = GetWindowLongPtrW(popup.hwnd, GWL_EXSTYLE);
+                let next = if through {
+                    style | WS_EX_TRANSPARENT.0 as isize
+                } else {
+                    style & !(WS_EX_TRANSPARENT.0 as isize)
+                };
+                if next != style {
+                    SetWindowLongPtrW(popup.hwnd, GWL_EXSTYLE, next);
+                    // Apply the exstyle change to hit-testing now.
+                    let _ = SetWindowPos(
+                        popup.hwnd, None, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                            | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Arm TIMER_POPUP_EXIT for the earliest in-flight exit;
+    /// kill it when none remain. The 120 ms watchdog is the
+    /// backstop if this timer is ever lost.
+    fn arm_popup_exit_timer(&self) {
+        let earliest = self.popup_anims.iter().flatten()
+            .filter(|a| a.exiting)
+            .map(|a| a.deadline())
+            .min();
+        unsafe {
+            match earliest {
+                Some(at) => {
+                    let ms = at.saturating_duration_since(Instant::now())
+                        .as_millis().max(1) as u32;
+                    SetTimer(Some(self.hwnd), TIMER_POPUP_EXIT, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_POPUP_EXIT);
+                }
+            }
+        }
+    }
+
+    /// End an exit now: hide the HWND and pin the panel at the
+    /// exit end state so no later show can flash stale pixels.
+    fn finish_popup_exit(&mut self, kind: PopupKind) {
+        let was_exiting = matches!(
+            self.popup_anims[kind.index()], Some(a) if a.exiting);
+        if !was_exiting {
+            return;
+        }
+        self.popup_anims[kind.index()] = None;
+        if let Some(popup) = self.popup_ref(kind) {
+            popup.panel.set_offset(0.0, 14.0 * self.scale);
+            popup.panel.set_opacity(0.0);
+            unsafe { let _ = ShowWindow(popup.hwnd, SW_HIDE); }
+        }
+        self.commit_dcomp("popup exit done");
+        self.arm_popup_exit_timer();
+    }
+
+    /// build-new 18: menu/settings close with the reverse of
+    /// their entrance (sink + fade, POPOVER_MS). Logical state
+    /// clears FIRST and capture/focus hand back immediately, so
+    /// input is never modal during the exit; the HWND stays
+    /// visible only as a click-through fading shell, finished
+    /// by TIMER_POPUP_EXIT (watchdog backstop in check_popups:
+    /// past-deadline or foreground-lost exits hide at once, so
+    /// pixels still cannot outlive logic beyond the animation).
+    /// Stats stays a synchronous hide (keyboard surface).
     fn close_popup(&mut self, kind: PopupKind) {
         let was_open = match kind {
             PopupKind::Menu => self.menu_rect.take().is_some(),
@@ -2423,14 +2557,49 @@ impl App {
         if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
         }
+        let animated = kind != PopupKind::Stats && self.popup_ref(kind).is_some();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 if GetCapture() == popup.hwnd {
                     let _ = ReleaseCapture();
                 }
-                let _ = ShowWindow(popup.hwnd, SW_HIDE);
+                if !animated {
+                    let _ = ShowWindow(popup.hwnd, SW_HIDE);
+                }
                 let _ = SetFocus(Some(self.hwnd));
             }
+        }
+        if animated {
+            // Interrupt an entrance mid-flight from its current
+            // value; proportional duration keeps the pace.
+            let (cur_offset, cur_opacity) = self.popup_anims[kind.index()]
+                .map(|a| a.current())
+                .unwrap_or((0.0, 1.0));
+            let duration_ms = ((motion::POPOVER_MS as f32 * cur_opacity)
+                .round() as u32)
+                .clamp(90, motion::POPOVER_MS);
+            self.set_popup_click_through(kind, true);
+            if let Some(popup) = self.popup_ref(kind) {
+                let log = self.paths.logs.join("app.log");
+                glass::animate(&self.dcomp_device, &popup.panel.visual,
+                    AnimProp::OffsetY, cur_offset, 14.0 * self.scale,
+                    duration_ms, &log);
+                glass::animate(&self.dcomp_device, &popup.panel.visual,
+                    AnimProp::Opacity, cur_opacity, 0.0, duration_ms, &log);
+            }
+            self.popup_anims[kind.index()] = Some(PopupAnim {
+                exiting: true,
+                started: Instant::now(),
+                duration_ms,
+                from_offset_y: cur_offset,
+                from_opacity: cur_opacity,
+                to_offset_y: 14.0 * self.scale,
+                to_opacity: 0.0,
+            });
+            self.commit_dcomp("popup close");
+            self.arm_popup_exit_timer();
+        } else {
+            self.popup_anims[kind.index()] = None;
         }
         self.closing_popup = None;
         self.log(&format!("{} popup close", kind.name()));
@@ -2634,6 +2803,16 @@ impl App {
                 }
             }
             TIMER_SPEED_RAMP => self.speed_ramp_tick(),
+            TIMER_POPUP_EXIT => {
+                for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+                    if matches!(self.popup_anims[kind.index()],
+                        Some(a) if a.exiting && Instant::now() >= a.deadline())
+                    {
+                        self.finish_popup_exit(kind);
+                    }
+                }
+                self.arm_popup_exit_timer();
+            }
             TIMER_TITLE => self.update_title(),
             TIMER_ANIM => self.on_anim_timer(),
             TIMER_HOVER => {
@@ -3695,13 +3874,13 @@ impl App {
 
     /// Single entry for settings visibility. Settings is an
     /// independent popup window (like the menu): open shows it
-    /// with capture+focus, close is a synchronous
-    /// ShowWindow(SW_HIDE) — no fade, no settle timer. As an
+    /// with capture+focus. As an
     /// in-window panel it ghosted (stuck on screen, rows and
     /// the x button dead) even with synchronous panel hiding;
     /// the popup HWND removes that whole failure class.
-    /// Instant both ways (emil-design-eng: high-frequency
-    /// surface, exit/enter must not lag the click).
+    /// build-new 17/18: enter and exit animate on the
+    /// compositor (rise/sink + fade, POPOVER_MS); input state
+    /// still flips synchronously, so clicks never lag.
     /// Every transition logs.
     fn set_settings_open(&mut self, open: bool, reason: &str) {
         let before = self.settings_open;
@@ -4116,20 +4295,42 @@ impl App {
             GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
         };
         let open = self.popup_open();
-        if let Some(kind) = open {
+        let mut foreground_lost = false;
+        if open.is_some() || self.popup_anims.iter().flatten().any(|a| a.exiting) {
             let mut pid = 0u32;
             let front = unsafe { GetForegroundWindow() };
             unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
-            if !front.is_invalid() && pid != std::process::id() {
+            foreground_lost = !front.is_invalid() && pid != std::process::id();
+        }
+        if foreground_lost {
+            if let Some(kind) = open {
                 self.log("popup watchdog: app not in foreground, closing");
                 self.close_popup(kind);
+            }
+            // A fading shell must never hang over another app.
+            for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+                self.finish_popup_exit(kind);
             }
         }
         for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
             let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { continue };
-            if self.popup_open() != Some(kind) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                self.log("popup watchdog: hiding stale popup window");
-                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            if self.popup_open() == Some(kind)
+                || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            {
+                continue;
+            }
+            match self.popup_anims[kind.index()] {
+                // Legitimate exit still inside its animation.
+                Some(a) if a.exiting && Instant::now() < a.deadline() => {}
+                // Exit overran (timer lost): finish it here.
+                Some(a) if a.exiting => {
+                    self.log("popup watchdog: finishing overrun popup exit");
+                    self.finish_popup_exit(kind);
+                }
+                _ => {
+                    self.log("popup watchdog: hiding stale popup window");
+                    unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                }
             }
         }
     }

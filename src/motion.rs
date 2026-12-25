@@ -21,7 +21,7 @@ pub const EASE_DRAWER: [f32; 4] = [0.32, 0.72, 0.0, 1.0];
 
 pub const PRESS_MS: u32 = 140;
 pub const HOVER_MS: u32 = 160;
-pub const POPOVER_MS: u32 = 200;
+pub const POPOVER_MS: u32 = 280; // build-new 18: slightly slower per user
 pub const CONTROL_BAR_MS: u32 = 220;
 pub const SIDEBAR_MS: u32 = 320;
 
