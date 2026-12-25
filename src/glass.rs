@@ -128,6 +128,7 @@ pub struct UiSnapshot<'a> {
     pub sidebar_pinned: bool,
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
+    pub settings_edit: Option<(u8, usize, &'a str)>,
     /// Progress knob pressed/dragging (glass knob enlarges).
     pub seek_active: bool,
     pub has_file: bool,
@@ -1329,8 +1330,8 @@ impl GlassRenderer {
         self.line(cx - g, cy - g, cx + g, cy + g, fg, 1.8 * s);
         self.line(cx + g, cy - g, cx - g, cy + g, fg, 1.8 * s);
         let main_rows: [(&str, String, &str); ui::SETTINGS_ROWS] = [
-            ("长按→键倍速", format!("{:.2}x", snap.hold_speed), "点击切换"),
-            ("方向键快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换"),
+            ("长按→键倍速", format!("{:.2}x", snap.hold_speed), "点击切换 · 中键输入"),
+            ("方向键快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换 · 中键输入"),
             ("AMD 插帧 amf_frc", if snap.amf_frc_enabled { "开".into() } else { "关".into() }, "即时生效"),
             ("侧边栏排序", snap.sort_label.to_string(), "点击切换"),
             ("缩略图大小", snap.thumb_size.label().to_string(), "点击切换"),
@@ -1340,12 +1341,12 @@ impl GlassRenderer {
             ("侧边栏滚轮距离", {
                 let v = snap.wheel_scroll_multiplier;
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0}x") } else { format!("{v:.1}x") }
-            }, "点击切换"),
+            }, "点击切换 · 中键输入"),
             ("启动时窗口全屏", if snap.start_fullscreen { "开".into() } else { "关".into() }, "铺满工作区·保留任务栏"),
             ("界面自动隐藏", {
                 let v = snap.ui_hide_seconds;
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }
-            }, "点击切换"),
+            }, "点击切换 · 中键输入"),
             ("玻璃外观", "›".to_string(), "透明度·磨砂·折射·色散"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
@@ -1378,6 +1379,8 @@ impl GlassRenderer {
                 &fmt.small_ellipsis,
                 muted(0.92),
             );
+            let editing = snap.settings_edit.filter(|(pg,r,_)| *pg==snap.settings_page && *r==i);
+            let value = if let Some((_,_,txt))=editing { format!("{txt}|") } else { value.clone() };
             if snap.settings_page == 1 && ui::is_slider_row(i) {
                 // Slider instead of value pill: track + fill + knob,
                 // geometry shared with drag via ui::glass_slider_track.
@@ -1393,15 +1396,15 @@ impl GlassRenderer {
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s, accent(0.90));
                 self.fill_circle(track.x + track.w * frac, cy, 9.0 * s, white(0.95));
                 self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.45), 1.0 * s);
-                self.text(value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
+                self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
                 continue;
             }
             // Value pill on the right
             let pill_h = (32.0 * s).min((row_h - 8.0 * s).max(18.0 * s));
             let pill = Rect::new(rect.w - 116.0 * s, y + (row_h - pill_h) / 2.0, 92.0 * s, pill_h);
-            self.fill_rounded(pill, 16.0 * s, white(0.14));
-            self.stroke_rounded(pill, 16.0 * s, white(0.20), 1.0 * s);
-            self.text(value, pill, &fmt.center, fg);
+            self.fill_rounded(pill, 16.0 * s, if editing.is_some() { white(0.28) } else { white(0.14) });
+            self.stroke_rounded(pill, 16.0 * s, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
+            self.text(&value, pill, &fmt.center, fg);
         }
         self.text(
             if self.shader_active.get() {

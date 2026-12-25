@@ -257,6 +257,8 @@ struct App {
     /// Dragging the glass-opacity slider in settings popup.
     /// Settings slider row being dragged.
     slider_drag: Option<usize>,
+    /// Middle-click numeric edit in settings: (page,row,text).
+    settings_edit: Option<(u8, usize, String)>,
     /// When the current hover target was entered (fade-in).
     hover_since: Instant,
     /// Target being faded out, and its level when left.
@@ -753,6 +755,7 @@ impl App {
             sidebar_revealed: false,
             sidebar_grace_until: None,
             slider_drag: None,
+            settings_edit: None,
             hover_since: Instant::now(),
             prev_hover: Hit::None,
             prev_level: 0.0,
@@ -919,7 +922,7 @@ impl App {
             // beyond the app folder's own logs/config).
             // Less audio queued at the old speed when a held key
             // changes speed (less stutter and frame skipping).
-            ("audio-buffer", "0.05".to_string()),
+            ("audio-buffer", "0.03".to_string()), // build-new 4: was 0.05 overriding patch 0.03 = residual 50ms
             ("cache", "yes".to_string()),
             ("cache-on-disk", "no".to_string()),
             ("demuxer-readahead-secs", "25".to_string()),
@@ -2741,6 +2744,7 @@ impl App {
             glass_frost: self.settings.glass_frost,
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
+            settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt)| (*pg,*r,txt.as_str())),
             glass_refraction: self.settings.glass_refraction,
             glass_dispersion: self.settings.glass_dispersion,
             pressed: self.pressed_hit,
@@ -3193,6 +3197,7 @@ impl App {
             }
             self.settings_open = true;
             self.settings_page = 0;
+            self.settings_edit = None;
             self.hover = Hit::None;
             self.show_ui();
             self.show_popup(PopupKind::Settings, self.layout.settings);
@@ -3397,6 +3402,54 @@ impl App {
         let x = (self.hover_since.elapsed().as_secs_f32() / HOVER_OUT).min(1.0);
         self.prev_level * (1.0 - x) * (1.0 - x)
     }
+
+
+    /// Numeric settings rows editable by middle-click manual input:
+    /// (min, max, current display value). Glass page values are %.
+    fn numeric_setting(&self, page: u8, row: usize) -> Option<(f64,f64,f64)> {
+        let s=&self.settings;
+        match (page,row) {
+            (0,0)=>Some((0.25,3.0,s.hold_speed)),
+            (0,1)=>Some((1.0,120.0,s.click_seek_seconds)),
+            (0,8)=>Some((0.1,10.0,s.wheel_scroll_multiplier)),
+            (0,10)=>Some((0.5,30.0,s.ui_hide_seconds)),
+            (1,1)=>Some((5.0,95.0,s.glass_opacity*100.0)),
+            (1,2)=>Some((0.0,100.0,s.glass_frost*100.0)),
+            (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
+            (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
+            _=>None,
+        }
+    }
+    fn begin_settings_edit(&mut self, row: usize) {
+        if let Some((_,_,cur))=self.numeric_setting(self.settings_page,row) {
+            let txt=if (cur-cur.round()).abs()<0.005 {format!("{cur:.0}")} else {format!("{cur:.2}")};
+            self.settings_edit=Some((self.settings_page,row,txt));
+            self.log(&format!("settings edit begin page={} row={row}",self.settings_page));
+            self.redraw_settings();
+        }
+    }
+    fn commit_settings_edit(&mut self) {
+        let Some((page,row,txt))=self.settings_edit.take() else {return};
+        let Some((lo,hi,_))=self.numeric_setting(page,row) else {return};
+        if let Ok(v)=txt.trim().parse::<f64>() {
+            let v=v.clamp(lo,hi);
+            match (page,row) {
+                (0,0)=>self.settings.hold_speed=v,
+                (0,1)=>self.settings.click_seek_seconds=v,
+                (0,8)=>self.settings.wheel_scroll_multiplier=v,
+                (0,10)=>{self.settings.ui_hide_seconds=v;self.show_ui();}
+                (1,1)=>self.settings.glass_opacity=v/100.0,
+                (1,2)=>self.settings.glass_frost=v/100.0,
+                (1,3)=>self.settings.glass_refraction=v/100.0,
+                (1,4)=>self.settings.glass_dispersion=v/100.0,
+                _=>{}
+            }
+            self.save_settings();
+            self.log(&format!("settings edit commit page={page} row={row} value={v}"));
+        }
+        self.redraw_settings(); self.redraw_ui();
+    }
+    fn cancel_settings_edit(&mut self){ self.settings_edit=None; self.redraw_settings(); }
 
     /// A click on a settings row, on whichever page is showing.
     fn settings_click(&mut self, row: usize) {
@@ -4897,6 +4950,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     // Padding: swallow, stay open.
                 }
                 PopupKind::Settings => {
+                    if app.settings_edit.is_some() { app.commit_settings_edit(); }
                     match ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
                         ui::ClickRoute::SettingsClose => {
                             app.log("settings click close via=popup");
@@ -4938,6 +4992,25 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             LRESULT(0)
         }
+
+        WM_MBUTTONDOWN if kind == PopupKind::Settings => {
+            let (x, y) = mouse_pos(lparam);
+            if let ui::ClickRoute::Settings(Some(row)) =
+                ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                app.begin_settings_edit(row);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR if kind == PopupKind::Settings && app.settings_edit.is_some() => {
+            let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
+            if ch.is_ascii_digit() || ch == '.' {
+                if let Some((_,_,txt)) = &mut app.settings_edit {
+                    if txt.len() < 8 && !(ch=='.' && txt.contains('.')) { txt.push(ch); }
+                }
+                app.redraw_settings();
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             if app.slider_drag.take().is_some() {
                 app.save_settings();
@@ -4953,6 +5026,15 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let repeat = (lparam.0 >> 30) & 1 == 1;
+            if kind == PopupKind::Settings && app.settings_edit.is_some() {
+                if vk == 0x0D { app.commit_settings_edit(); }        // Enter
+                else if vk == VK_ESCAPE.0 { app.cancel_settings_edit(); }
+                else if vk == 0x08 {                                  // Backspace
+                    if let Some((_,_,txt)) = &mut app.settings_edit { txt.pop(); }
+                    app.redraw_settings();
+                }
+                return LRESULT(0);
+            }
             if vk == VK_ESCAPE.0 {
                 match kind {
                     PopupKind::Settings => app.set_settings_open(false, "esc"),

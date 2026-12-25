@@ -18,7 +18,7 @@ index 4e5e9e3..98e48bd 100644
          .audio_client_name = "mpv",
      },
 diff --git a/player/audio.c b/player/audio.c
-index 553873b..5d1fd74 100644
+index 553873b..dd17a85 100644
 --- a/player/audio.c
 +++ b/player/audio.c
 @@ -21,6 +21,7 @@
@@ -29,7 +29,7 @@ index 553873b..5d1fd74 100644
  
  #include "mpv_talloc.h"
  
-@@ -193,10 +194,79 @@ void audio_update_volume(struct MPContext *mpctx)
+@@ -193,10 +194,82 @@ void audio_update_volume(struct MPContext *mpctx)
      ao_set_gain(ao_c->ao, gain);
  }
  
@@ -43,6 +43,9 @@ index 553873b..5d1fd74 100644
 +    if (!ao_c->seg_time_ns)
 +        return 0;
 +    double elapsed = (mp_time_ns() - ao_c->seg_time_ns) / 1e9;
++    // build-new 4: stale layers (pause/underrun froze the AO while
++    // wall time ran on) must not poison timing after resume.
++    if (elapsed > 0.5) { ao_c->seg_count = 0; ao_c->seg_time_ns = mp_time_ns(); return 0; }
 +    ao_c->seg_time_ns = mp_time_ns();
 +    while (ao_c->seg_count > 0 && elapsed > 0) {
 +        if (ao_c->seg_left[0] > elapsed) {
@@ -110,7 +113,7 @@ index 553873b..5d1fd74 100644
      mpctx->video_speed = mpctx->opts->playback_speed * mpctx->speed_factor_v;
  
      update_speed_filters(mpctx);
-@@ -662,7 +732,20 @@ double playing_audio_pts(struct MPContext *mpctx)
+@@ -662,7 +735,20 @@ double playing_audio_pts(struct MPContext *mpctx)
      double pts = written_audio_pts(mpctx);
      if (pts == MP_NOPTS_VALUE || !mpctx->ao)
          return pts;
