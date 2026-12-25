@@ -3,7 +3,7 @@ cbuffer Glass : register(b0) {
     float4 client;            // panel x, y, w, h in window pixels
     float4 shape;             // glass x, y, w, h inside the panel
     float4 frame_radius_unit; // frame w, frame h, radius, UI scale
-    float4 look;              // tint opacity, frost slider, refraction, dispersion
+    float4 look;              // dark-base concentration 0..2, frost, refraction, dispersion
 };
 Texture2D backdrop : register(t0); // blurred, 270 rows
 Texture2D sharp : register(t1);    // unblurred, up to 720 rows
@@ -83,15 +83,22 @@ float4 PSMain(VSOut i) : SV_Target {
     // Vibrancy.
     g = saturate(lerp(dot(g, luma).xxx, g, 1.35));
 
-    // Legibility: brighter surroundings give deeper glass.
-    float2 o = 10.0 * texel;
-    float under = dot(sample_blur(q) + sample_blur(q + float2(o.x, 0)) +
-                      sample_blur(q - float2(o.x, 0)) + sample_blur(q + float2(0, o.y)) +
-                      sample_blur(q - float2(0, o.y)), luma) / 5.0;
-    g = g * (1.0 - 0.52 * smoothstep(0.30, 1.0, under)) + 0.035 * (1.0 - under);
+    // Legibility dimming scales with dark-base concentration:
+    // 0% = zero dimming, pure blurred backdrop + refraction
+    // (build-new 8; dimming used to be unconditional, so 0%
+    // still looked black-based). Full dimming at >=100%.
+    float dim = saturate(look.x);
+    if (dim > 0.0) {
+        float2 o = 10.0 * texel;
+        float under = dot(sample_blur(q) + sample_blur(q + float2(o.x, 0)) +
+                          sample_blur(q - float2(o.x, 0)) + sample_blur(q + float2(0, o.y)) +
+                          sample_blur(q - float2(0, o.y)), luma) / 5.0;
+        g = g * (1.0 - dim * 0.52 * smoothstep(0.30, 1.0, under))
+            + dim * 0.035 * (1.0 - under);
+    }
 
-    // Settings slider: #17181C tint over the glass.
-    g = lerp(g, float3(0.0902, 0.0941, 0.1098), look.x);
+    // Settings slider: #17181C tint over the glass, zero at 0%.
+    g = lerp(g, float3(0.0902, 0.0941, 0.1098), saturate(look.x * 0.22));
 
     // Rounded edge darkens, then the light: brightest upper left,
     // weaker where it leaves at the lower right.

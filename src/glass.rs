@@ -642,7 +642,7 @@ impl GlassRenderer {
             shape: [r.x, r.y, r.w, r.h],
             frame_radius_unit: [bd.src_w as f32, bd.src_h as f32, radius, scale],
             look: [
-                ui::glass_shader_tint(opacity),
+                ui::glass_concentration(opacity),
                 self.lens.get().2,
                 self.lens.get().0,
                 self.lens.get().1,
@@ -690,8 +690,11 @@ impl GlassRenderer {
         let a = ui::glass_tint_alpha(opacity);
         // Top stop lightened (sheen), bottom stop deeper tint.
         let top = color(0.16, 0.17, 0.20, a);
+        // Bottom stop deeper, but proportional: at 0%
+        // concentration both stops are fully transparent
+        // (build-new 8 zero base; was a+0.05, never zero).
         let bottom = color(0x17 as f32 / 255.0, 0x18 as f32 / 255.0, 0x1C as f32 / 255.0,
-            (a + 0.05).min(0.92));
+            (a * 1.2).min(0.92));
         self.fill_rounded_gradient(r, radius, &[
             D2D1_GRADIENT_STOP { position: 0.0, color: top },
             D2D1_GRADIENT_STOP { position: 1.0, color: bottom },
