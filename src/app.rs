@@ -917,6 +917,9 @@ impl App {
             // high-speed playback ride RAM, not head seeks.
             // cache-on-disk stays OFF (portable, no disk writes
             // beyond the app folder's own logs/config).
+            // Less audio queued at the old speed when a held key
+            // changes speed (less stutter and frame skipping).
+            ("audio-buffer", "0.05".to_string()),
             ("cache", "yes".to_string()),
             ("cache-on-disk", "no".to_string()),
             ("demuxer-readahead-secs", "25".to_string()),
@@ -1511,7 +1514,13 @@ impl App {
         // the speed change so the decoder is already dropping
         // when the faster stream arrives; flipping framedrop
         // mid-GOP on every call stuttered hold-speed transitions.
-        let mode = ui::framedrop_mode(speed);
+        // A held key on 1080p or smaller has decode headroom, so
+        // skip the framedrop switch and its hitch there.
+        let holding = self.right_key.as_ref().is_some_and(|k| k.engaged);
+        let pixels = self.get_property_int("video-params/w").unwrap_or(0) as i64
+            * self.get_property_int("video-params/h").unwrap_or(0) as i64;
+        let small = pixels > 0 && pixels <= 1920 * 1088;
+        let mode = if holding && small { "vo" } else { ui::framedrop_mode(speed) };
         if mode != self.framedrop_mode {
             if self.command(&format!("set framedrop {mode}")) {
                 self.framedrop_mode = mode;
