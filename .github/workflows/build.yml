@@ -34,12 +34,19 @@ jobs:
           cd mpv-src
           git apply -v --ignore-whitespace ../mpv-patches/0001-speed-rework.patch
           git diff --stat
+      - name: Install AMD AMF headers
+        run: |
+          git clone --depth 1 https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-src
+          mkdir -p /mingw64/include/AMF
+          cp -r amf-src/amf/public/include/* /mingw64/include/AMF/
+          ls /mingw64/include/AMF/core/Factory.h
       - name: Build libmpv-2.dll
         run: |
           cd mpv-src
-          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled
+          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=disabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled -Damf=enabled
           meson compile -C build
           ls -la build/libmpv-2.dll
+          grep -a -q amf_frc build/libmpv-2.dll && echo "amf_frc compiled in" || (echo "amf_frc MISSING from libmpv" >&2; exit 1)
       # MSYS2 builds link ffmpeg/libass/libplacebo etc. dynamically, so
       # libmpv-2.dll alone (~1.5MB) cannot start on a clean machine.
       # Collect every /mingw64 dependency (transitively) next to it;
@@ -141,7 +148,7 @@ jobs:
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-new-2
+          GV_BUILD_ID: build-new-3
 
       - name: Assemble portable package
         shell: pwsh
