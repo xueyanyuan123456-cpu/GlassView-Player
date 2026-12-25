@@ -160,6 +160,10 @@ pub struct Settings {
     pub glass_refraction: f64,
     /// Rim colour fringing 0..=1.
     pub glass_dispersion: f64,
+    /// 0 = clear glass, 0.6 = blurred, 1 = heavily frosted.
+    pub glass_frost: f64,
+    /// Sidebar stays on screen regardless of auto-hide.
+    pub sidebar_pinned: bool,
 }
 
 impl Default for Settings {
@@ -189,6 +193,8 @@ impl Default for Settings {
             glass_opacity: 0.38,
             glass_refraction: 1.0,
             glass_dispersion: 0.2,
+            glass_frost: 0.6,
+            sidebar_pinned: false,
         }
     }
 }
@@ -302,6 +308,7 @@ impl Settings {
         };
         self.glass_refraction = ranged(self.glass_refraction, 2.0, 1.0);
         self.glass_dispersion = ranged(self.glass_dispersion, 1.0, 0.2);
+        self.glass_frost = ranged(self.glass_frost, 1.0, 0.6);
         self.glass_opacity = if self.glass_opacity.is_finite() {
             self.glass_opacity.clamp(0.05, 0.95)
         } else { 0.38 };

@@ -63,7 +63,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 816.0; // header 48 + 14 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 712.0; // header 48 + 12 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -213,9 +213,15 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
 /// Glass-opacity slider track inside settings row 11 (panel-local
 /// or client, matching `settings`). Draw + drag share geometry.
 /// Value 0.05..=0.95 maps linearly along the track.
-pub const GLASS_SLIDER_ROW: usize = 11;
-pub const REFRACTION_SLIDER_ROW: usize = 12;
-pub const DISPERSION_SLIDER_ROW: usize = 13;
+/// Main-page row that opens the glass sub-page.
+pub const GLASS_ENTRY_ROW: usize = 11;
+/// Rows of the glass sub-page.
+pub const GLASS_BACK_ROW: usize = 0;
+pub const GLASS_SLIDER_ROW: usize = 1;
+pub const FROST_SLIDER_ROW: usize = 2;
+pub const GLASS_RESET_ROW: usize = 5;
+pub const REFRACTION_SLIDER_ROW: usize = 3;
+pub const DISPERSION_SLIDER_ROW: usize = 4;
 pub fn is_slider_row(row: usize) -> bool {
     (GLASS_SLIDER_ROW..=DISPERSION_SLIDER_ROW).contains(&row)
 }
@@ -282,7 +288,7 @@ pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
     // Wide pill with star + label: a bare 36px star in the
     // header was not discoverable as the favorites entry
     // (build #22: user reported favorites mode missing).
-    Rect::new(sidebar.right() - 180.0 * s, sidebar.y + 14.0 * s, 82.0 * s, 36.0 * s)
+    Rect::new(sidebar.right() - 216.0 * s, sidebar.y + 14.0 * s, 76.0 * s, 36.0 * s)
 }
 
 /// Settings row rect (panel-local or client, matching `settings`),
@@ -320,6 +326,11 @@ pub fn settings_row_at(settings: Rect, px: f32, py: f32, scale: f32) -> Option<u
     })
 }
 
+pub fn sidebar_pin_button(sidebar: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    Rect::new(sidebar.right() - 134.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s)
+}
+
 pub fn sidebar_header_buttons(sidebar: Rect, scale: f32) -> (Rect, Rect) {
     let s = sane_scale(scale);
     let sort = Rect::new(sidebar.right() - 92.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s);
@@ -346,6 +357,7 @@ pub enum Hit {
     Volume,
     Speed,
     SidebarToggle,
+    SidebarPin,
     SettingsButton,
     Fullscreen,
     SidebarItem(usize),
@@ -371,7 +383,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 14; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass opacity slider
+pub const SETTINGS_ROWS: usize = 12; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass opacity slider
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)

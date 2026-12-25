@@ -102,6 +102,9 @@ const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 const TIMER_HOVER: usize = 90;
+/// Hover fade durations in seconds.
+const HOVER_IN: f32 = 0.18;
+const HOVER_OUT: f32 = 0.25;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -253,6 +256,12 @@ struct App {
     slider_drag: Option<usize>,
     /// When the current hover target was entered (fade-in).
     hover_since: Instant,
+    /// Target being faded out, and its level when left.
+    prev_hover: Hit,
+    prev_level: f32,
+    /// Level the current target started from.
+    hover_from: f32,
+    settings_page: u8,
     /// Cursor currently hidden with the auto-hidden UI.
     cursor_hidden: bool,
     layout: Layout,
@@ -737,6 +746,10 @@ impl App {
             sidebar_grace_until: None,
             slider_drag: None,
             hover_since: Instant::now(),
+            prev_hover: Hit::None,
+            prev_level: 0.0,
+            hover_from: 0.0,
+            settings_page: 0,
             cursor_hidden: false,
             layout,
             playlist: Vec::new(),
@@ -1463,7 +1476,10 @@ impl App {
         // the speed change so the decoder is already dropping
         // when the faster stream arrives; flipping framedrop
         // mid-GOP on every call stuttered hold-speed transitions.
-        let mode = ui::framedrop_mode(speed);
+        // Switching framedrop mid-stream hitches, so a held key
+        // keeps the normal mode.
+        let holding = self.right_key.as_ref().is_some_and(|k| k.engaged);
+        let mode = if holding { "vo" } else { ui::framedrop_mode(speed) };
         if mode != self.framedrop_mode {
             if self.command(&format!("set framedrop {mode}")) {
                 self.framedrop_mode = mode;
@@ -1664,7 +1680,8 @@ impl App {
         // and playback never waits on it beyond the throttle.
         let mut backdrop_captured = false;
         if (rendered || force)
-            && (self.ui_visible || self.popup_open().is_some() || self.stats_open)
+            && (self.ui_visible || self.settings.sidebar_pinned
+                || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
                 .map(|at| at.elapsed() >= std::time::Duration::from_millis(40))
                 .unwrap_or(true)
@@ -2416,7 +2433,7 @@ impl App {
             TIMER_TITLE => self.update_title(),
             TIMER_ANIM => self.on_anim_timer(),
             TIMER_HOVER => {
-                if self.hover_since.elapsed().as_secs_f32() >= 0.12 {
+                if self.hover_since.elapsed().as_secs_f32() >= HOVER_OUT {
                     unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HOVER); }
                 }
                 self.redraw_ui();
@@ -2430,6 +2447,11 @@ impl App {
                 // the normal key-up path (restore prev speed,
                 // or short-press seek if never engaged).
                 self.poll_hold_key("timer");
+                self.check_popups();
+                if self.settings.sidebar_pinned && !self.sidebar_revealed {
+                    self.set_sidebar_revealed(true, "pinned");
+                    self.redraw_sidebar();
+                }
                 self.check_eof();
                 self.measure_actual_rate();
                 // Safety net: once a show/hide/slide animation should be
@@ -2669,7 +2691,12 @@ impl App {
             sort_label: ui::sort_label(self.settings.sidebar_sort),
             scroll_px: self.sidebar_display_scroll(),
             hover: self.hover,
-            hover_t: (self.hover_since.elapsed().as_secs_f32() / 0.12).min(1.0),
+            hover_t: self.hover_level(),
+            prev_hover: self.prev_hover,
+            prev_t: self.fading_level(),
+            glass_frost: self.settings.glass_frost,
+            sidebar_pinned: self.settings.sidebar_pinned,
+            settings_page: self.settings_page,
             glass_refraction: self.settings.glass_refraction,
             glass_dispersion: self.settings.glass_dispersion,
             pressed: self.pressed_hit,
@@ -2875,7 +2902,7 @@ impl App {
             };
             glass::set_visual_offset(root, x, self.layout.sidebar.y, &self.paths.logs.join("app.log"));
             glass::set_visual_opacity(
-                root, if self.sidebar_revealed && self.ui_visible { 1.0 } else { 0.0 });
+                root, if self.sidebar_revealed && (self.ui_visible || self.settings.sidebar_pinned) { 1.0 } else { 0.0 });
         }
         if let Some(root) = &self.window_root {
             glass::set_visual_offset(
@@ -2970,7 +2997,7 @@ impl App {
         // only drives autoscroll/star/settle bookkeeping.
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         // Paused video produces no frames: resample the backdrop now.
-        if self.current_file.is_some() {
+        if self.current_file.is_some() && self.get_property_flag("pause") {
             self.last_backdrop_capture = None;
             self.render_frame_forced();
         }
@@ -3001,7 +3028,7 @@ impl App {
         if let Some(root) = &self.window_root {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        if let Some(root) = &self.sidebar_root {
+        if let Some(root) = self.sidebar_root.as_ref().filter(|_| !self.settings.sidebar_pinned) {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
@@ -3017,6 +3044,8 @@ impl App {
     /// retracts when the pointer leaves; disabling retracts
     /// at once and it never appears until re-enabled.
     fn toggle_sidebar(&mut self) {
+        // Closing a pinned sidebar unpins it.
+        self.settings.sidebar_pinned = false;
         self.settings.sidebar_visible = !self.settings.sidebar_visible;
         self.save_settings();
         self.show_ui();
@@ -3037,7 +3066,7 @@ impl App {
     /// current presentation value; state changes instantly,
     /// animation only shows it - interrupt-ui).
     fn set_sidebar_revealed(&mut self, revealed: bool, why: &str) {
-        if self.sidebar_revealed == revealed {
+        if self.sidebar_revealed == revealed || (!revealed && self.settings.sidebar_pinned) {
             return;
         }
         self.sidebar_revealed = revealed;
@@ -3112,6 +3141,7 @@ impl App {
                 return;
             }
             self.settings_open = true;
+            self.settings_page = 0;
             self.hover = Hit::None;
             self.show_ui();
             self.show_popup(PopupKind::Settings, self.layout.settings);
@@ -3132,7 +3162,10 @@ impl App {
         if self.popup_open().is_some() {
             return Hit::None;
         }
-        if !self.ui_visible {
+        let pinned_area = self.settings.sidebar_pinned
+            && self.sidebar_revealed
+            && self.layout.sidebar.contains(x, y);
+        if !self.ui_visible && !pinned_area {
             return Hit::Video;
         }
         // Sidebar left-edge drag handle (before sidebar items).
@@ -3169,6 +3202,9 @@ impl App {
             let sb = self.layout.sidebar;
             if ui::sidebar_favorites_button(sb, self.scale).contains(x, y) {
                 return Hit::SidebarFavorites;
+            }
+            if ui::sidebar_pin_button(sb, self.scale).contains(x, y) {
+                return Hit::SidebarPin;
             }
             let (sort_btn, close_btn) = ui::sidebar_header_buttons(sb, self.scale);
             if sort_btn.contains(x, y) {
@@ -3300,6 +3336,79 @@ impl App {
         self.save_settings();
     }
 
+    fn hover_level(&self) -> f32 {
+        let x = (self.hover_since.elapsed().as_secs_f32() / HOVER_IN).min(1.0);
+        let eased = 1.0 - (1.0 - x).powi(3);
+        self.hover_from + (1.0 - self.hover_from) * eased
+    }
+
+    fn fading_level(&self) -> f32 {
+        let x = (self.hover_since.elapsed().as_secs_f32() / HOVER_OUT).min(1.0);
+        self.prev_level * (1.0 - x) * (1.0 - x)
+    }
+
+    /// A click on a settings row, on whichever page is showing.
+    fn settings_click(&mut self, row: usize) {
+        if self.settings_page == 0 {
+            if row == ui::GLASS_ENTRY_ROW {
+                self.settings_page = 1;
+                self.redraw_settings();
+            } else {
+                self.settings_row_activate(row);
+            }
+            return;
+        }
+        match row {
+            ui::GLASS_BACK_ROW => self.settings_page = 0,
+            ui::GLASS_RESET_ROW => {
+                let d = Settings::default();
+                self.settings.glass_opacity = d.glass_opacity;
+                self.settings.glass_frost = d.glass_frost;
+                self.settings.glass_refraction = d.glass_refraction;
+                self.settings.glass_dispersion = d.glass_dispersion;
+                self.save_settings();
+            }
+            _ => return,
+        }
+        self.redraw_settings();
+        self.redraw_ui();
+    }
+
+    fn toggle_pin(&mut self) {
+        self.settings.sidebar_pinned = !self.settings.sidebar_pinned;
+        if self.settings.sidebar_pinned {
+            self.set_sidebar_revealed(true, "pinned");
+        }
+        self.save_settings();
+        self.log(&format!("sidebar pinned={}", self.settings.sidebar_pinned));
+        self.redraw_ui();
+    }
+
+    /// Popups must never outlive our foreground status, and a
+    /// visible popup must be a logically open one.
+    fn check_popups(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+        };
+        let open = self.popup_open();
+        if let Some(kind) = open {
+            let mut pid = 0u32;
+            let front = unsafe { GetForegroundWindow() };
+            unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
+            if !front.is_invalid() && pid != std::process::id() {
+                self.log("popup watchdog: app not in foreground, closing");
+                self.close_popup(kind);
+            }
+        }
+        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+            let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { continue };
+            if self.popup_open() != Some(kind) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                self.log("popup watchdog: hiding stale popup window");
+                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            }
+        }
+    }
+
     fn set_slider(&mut self, row: usize, panel: ui::Rect, px: f32) {
         let track = ui::slider_track(panel, row, self.scale);
         let f = ui::track_fraction(track, px) as f64;
@@ -3309,6 +3418,7 @@ impl App {
             }
             ui::REFRACTION_SLIDER_ROW => self.settings.glass_refraction = 2.0 * f,
             ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = f,
+            ui::FROST_SLIDER_ROW => self.settings.glass_frost = f,
             _ => {}
         }
     }
@@ -3369,19 +3479,6 @@ impl App {
                     crate::settings::next_ui_hide(self.settings.ui_hide_seconds);
                 // Re-arm with the new delay right away.
                 self.show_ui();
-            }
-            11 => {
-                // Click fallback; primary path is slider drag in popup.
-                let v = self.settings.glass_opacity + 0.10;
-                self.settings.glass_opacity = if v > 0.95 { 0.05 } else { v };
-            }
-            ui::REFRACTION_SLIDER_ROW => {
-                let v = self.settings.glass_refraction + 0.25;
-                self.settings.glass_refraction = if v > 2.0 { 0.0 } else { v };
-            }
-            ui::DISPERSION_SLIDER_ROW => {
-                let v = self.settings.glass_dispersion + 0.20;
-                self.settings.glass_dispersion = if v > 1.0 { 0.0 } else { v };
             }
             _ => {}
         }
@@ -3530,7 +3627,7 @@ impl App {
                 match seek_target {
                     Some(target) => {
                         self.eof_seen = false;
-                        let cmd = format!("seek {target:.3} absolute exact");
+                        let cmd = format!("seek {target:.3} absolute+keyframes");
                         let ok = self.command(&cmd);
                         self.log(&format!(
                             "progress release x={x} seek '{cmd}' ok={ok}                              time-pos={:.3} (async, settles after seek)",
@@ -3567,6 +3664,7 @@ impl App {
                 Hit::Fullscreen => self.toggle_fullscreen(),
                 Hit::SidebarClose => self.toggle_sidebar(),
                 Hit::SidebarFavorites => self.toggle_favorites_mode(),
+                Hit::SidebarPin => self.toggle_pin(),
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
                     self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
@@ -3581,7 +3679,7 @@ impl App {
                     self.request_thumbs();
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
-                Hit::SettingsRow(row) => self.settings_row_activate(row),
+                Hit::SettingsRow(row) => self.settings_click(row),
                 Hit::SettingsClose => self.set_settings_open(false, "close button"),
                 Hit::MenuItem(i) => self.menu_activate(i),
                 Hit::WinMin => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
@@ -3741,6 +3839,10 @@ impl App {
         }
         let hit = self.hit_test(x as f32, y as f32);
         if hit != self.hover {
+            let from = if hit == self.prev_hover { self.fading_level() } else { 0.0 };
+            self.prev_level = self.hover_level();
+            self.prev_hover = self.hover;
+            self.hover_from = from;
             self.hover = hit;
             self.hover_since = Instant::now();
             unsafe { SetTimer(Some(self.hwnd), TIMER_HOVER, 16, None); }
@@ -4463,6 +4565,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_ACTIVATEAPP => {
+            app.log(&format!("app active={}", wparam.0 != 0));
             if wparam.0 == 0 {
                 if let Some(kind) = app.popup_open() {
                     app.close_popup(kind);
@@ -4583,7 +4686,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let (x, y) = mouse_pos(lparam);
                 if app.autoscroll.is_some() {
                     app.stop_autoscroll();
-                } else if app.sidebar_revealed && app.ui_visible
+                } else if app.sidebar_revealed && (app.ui_visible || app.settings.sidebar_pinned)
                     && app.layout.sidebar.contains(x as f32, y as f32) {
                     app.start_autoscroll(x, y);
                 } else {
@@ -4745,7 +4848,8 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.log("settings click close via=popup");
                             app.set_settings_open(false, "close button");
                         }
-                        ui::ClickRoute::Settings(Some(row)) if ui::is_slider_row(row) => {
+                        ui::ClickRoute::Settings(Some(row))
+                            if app.settings_page == 1 && ui::is_slider_row(row) => {
                             app.slider_drag = Some(row);
                             app.set_slider(row, local, x as f32);
                             app.redraw_settings();
@@ -4757,7 +4861,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.log(&format!(
                                 "settings click x={x} y={y} row={row} rect=({:.0},{:.0},{:.0}x{:.0}) scale={:.2}",
                                 rect.x, rect.y, rect.w, rect.h, app.scale));
-                            app.settings_row_activate(row);
+                            app.settings_click(row);
                             app.log(&format!(
                                 "settings action row={row} via=popup                                  hold_speed={:.2} seek={:.0}s amf_frc={} sort={}                                  thumb={:?} filename={} size={} mode={}",
                                 app.settings.hold_speed,
@@ -4784,8 +4888,9 @@ unsafe extern "system" fn popup_wnd_proc(
             if app.slider_drag.take().is_some() {
                 app.save_settings();
                 app.log(&format!(
-                    "glass opacity={:.2} refraction={:.2} dispersion={:.2}",
+                    "glass opacity={:.2} frost={:.2} refraction={:.2} dispersion={:.2}",
                     app.settings.glass_opacity,
+                    app.settings.glass_frost,
                     app.settings.glass_refraction,
                     app.settings.glass_dispersion));
             }

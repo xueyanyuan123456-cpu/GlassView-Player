@@ -189,6 +189,7 @@ impl GlassFx {
         &mut self,
         d2d: &ID2D1DeviceContext,
         backdrop: &ID3D11ShaderResourceView,
+        sharp: &ID3D11ShaderResourceView,
         params: &GlassParams,
     ) -> Option<ID2D1Bitmap1> {
         let w = params.client[2].ceil().max(1.0) as u32;
@@ -222,7 +223,7 @@ impl GlassFx {
             c.VSSetShader(&self.vs, None);
             c.PSSetShader(&self.ps, None);
             c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            c.PSSetShaderResources(0, Some(&[Some(backdrop.clone())]));
+            c.PSSetShaderResources(0, Some(&[Some(backdrop.clone()), Some(sharp.clone())]));
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             c.Draw(3, 0);
             // Unbind so D2D can sample the output.
