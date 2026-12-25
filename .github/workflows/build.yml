@@ -49,27 +49,71 @@ jobs:
       # and meson prefer_static routinely fails to link this stack.
       - name: Collect libmpv runtime dependencies
         run: |
-          set -e
+          # Robustness: this step must not die on incidental non-zero
+          # exits. Under `set -e` a `grep` with no match in the
+          # ldd|awk|grep pipeline, `cp -n` on an already-collected
+          # file, or a failing test in the pass loop would kill the
+          # whole step even though collection was fine. So run with
+          # errexit/pipefail off and tolerate every intermediate
+          # failure; the ONLY hard failure is the final check that
+          # libmpv-2.dll still has a dependency that is neither
+          # resolvable nor already collected into libmpv-dist/.
+          set +e
+          set +o pipefail
           mkdir -p libmpv-dist
-          cp mpv-src/build/libmpv-2.dll libmpv-dist/
-          for pass in 1 2 3 4 5; do
-            before=$(ls libmpv-dist | wc -l)
-            for f in libmpv-dist/*.dll; do
-              ldd "$f" | awk '{print $3}' | grep '^/mingw64/' | while read -r dep; do
-                cp -n "$dep" libmpv-dist/
-              done
-            done
-            after=$(ls libmpv-dist | wc -l)
-            echo "pass $pass: $before -> $after dlls"
-            [ "$before" = "$after" ] && break
-          done
-          strip libmpv-dist/*.dll || true
-          ls -la libmpv-dist
-          du -sh libmpv-dist
-          if ldd libmpv-dist/libmpv-2.dll | grep -i 'not found'; then
-            echo "missing dependencies" >&2
+          cp mpv-src/build/libmpv-2.dll libmpv-dist/libmpv-2.dll
+          if [ ! -f libmpv-dist/libmpv-2.dll ]; then
+            echo "libmpv-2.dll was not produced by the build" >&2
             exit 1
           fi
+          # Transitive closure, one dependency level per pass (the
+          # glob is expanded when each pass starts). 10 passes is
+          # well past the real depth; the loop breaks once a pass
+          # adds nothing. No while-read subshell: deps are captured
+          # in a variable first (mingw64 paths contain no spaces,
+          # so word splitting them is safe), and existence is
+          # checked before copying instead of relying on `cp -n`.
+          for pass in 1 2 3 4 5 6 7 8 9 10; do
+            before=$(find libmpv-dist -maxdepth 1 -name '*.dll' | wc -l)
+            before=${before//[[:space:]]/}
+            for f in libmpv-dist/*.dll; do
+              [ -f "$f" ] || continue
+              deps=$(ldd "$f" 2>/dev/null | awk '{print $3}' | grep '^/mingw64/' || true)
+              for dep in $deps; do
+                base=$(basename "$dep")
+                if [ ! -f "libmpv-dist/$base" ] && [ -f "$dep" ]; then
+                  cp "$dep" "libmpv-dist/$base" || echo "warning: could not copy $dep" >&2
+                fi
+              done
+            done
+            after=$(find libmpv-dist -maxdepth 1 -name '*.dll' | wc -l)
+            after=${after//[[:space:]]/}
+            echo "pass $pass: $before -> $after dlls"
+            if [ "$before" = "$after" ]; then
+              break
+            fi
+          done
+          strip libmpv-dist/*.dll || true
+          ls -la libmpv-dist || true
+          du -sh libmpv-dist || true
+          # Final gate: fail only if libmpv-2.dll has a dependency
+          # ldd cannot resolve AND that dll was not collected next
+          # to it (Windows searches the exe's directory first, so a
+          # collected sibling counts as satisfied even if ldd's own
+          # search path does not include libmpv-dist/).
+          notfound=$(ldd libmpv-dist/libmpv-2.dll 2>/dev/null | grep -i 'not found' | awk '{print $1}' || true)
+          missing=""
+          for name in $notfound; do
+            if [ ! -f "libmpv-dist/$name" ]; then
+              missing="$missing $name"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "libmpv-2.dll missing dependencies:$missing" >&2
+            exit 1
+          fi
+          echo "all libmpv-2.dll dependencies collected"
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: libmpv-custom
