@@ -1,0 +1,84 @@
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+index 4e5e9e3..1d6d317 100644
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -155,7 +155,11 @@ const struct m_sub_options ao_conf = {
+     },
+     .size = sizeof(OPT_BASE_STRUCT),
+     .defaults = &(const OPT_BASE_STRUCT){
+-        .audio_buffer = 0.2,
++        // GlassView speed rework: keep the AO queue short so tempo changes
++        // take effect almost immediately (like browser media engines,
++        // where stretching happens at the output stage) instead of
++        // draining ~0.2s of audio processed at the old speed.
++        .audio_buffer = 0.05,
+         .audio_device = "auto",
+         .audio_client_name = "mpv",
+     },
+diff --git a/player/audio.c b/player/audio.c
+index 553873b..b40cf6a 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -196,7 +196,19 @@ void audio_update_volume(struct MPContext *mpctx)
+ // Call this if opts->playback_speed or mpctx->speed_factor_* change.
+ void update_playback_speed(struct MPContext *mpctx)
+ {
+-    mpctx->audio_speed = mpctx->opts->playback_speed * mpctx->speed_factor_a;
++    double new_audio_speed =
++        mpctx->opts->playback_speed * mpctx->speed_factor_a;
++    // Record the speed segment boundary before switching: everything
++    // already queued in the AO was processed at the old speed and must
++    // keep being timed at that speed until it has drained.
++    if (mpctx->ao_chain && mpctx->ao &&
++        new_audio_speed != mpctx->audio_speed && mpctx->audio_speed > 0) {
++        struct ao_chain *ao_c = mpctx->ao_chain;
++        ao_c->speed_seg_old_speed = mpctx->audio_speed;
++        ao_c->speed_seg_queued = ao_get_delay(mpctx->ao);
++        ao_c->speed_seg_time_ns = mp_time_ns();
++    }
++    mpctx->audio_speed = new_audio_speed;
+     mpctx->video_speed = mpctx->opts->playback_speed * mpctx->speed_factor_v;
+ 
+     update_speed_filters(mpctx);
+@@ -662,7 +674,21 @@ double playing_audio_pts(struct MPContext *mpctx)
+     double pts = written_audio_pts(mpctx);
+     if (pts == MP_NOPTS_VALUE || !mpctx->ao)
+         return pts;
+-    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
++    double delay = ao_get_delay(mpctx->ao);
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (ao_c && ao_c->speed_seg_time_ns && ao_c->speed_seg_old_speed > 0 &&
++        ao_c->speed_seg_old_speed != mpctx->audio_speed) {
++        double elapsed = (mp_time_ns() - ao_c->speed_seg_time_ns) / 1e9;
++        double old_left = ao_c->speed_seg_queued - elapsed;
++        if (old_left > 0) {
++            old_left = MPMIN(old_left, delay);
++            double new_part = delay - old_left;
++            return pts - (old_left * ao_c->speed_seg_old_speed +
++                          new_part * mpctx->audio_speed);
++        }
++        ao_c->speed_seg_time_ns = 0; // old segment fully drained
++    }
++    return pts - mpctx->audio_speed * delay;
+ }
+ 
+ // This garbage is needed for untimed AOs. These consume audio infinitely fast,
+diff --git a/player/core.h b/player/core.h
+index f0124c7..1b053c3 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -216,6 +216,14 @@ struct ao_chain {
+     bool untimed_throttle;
+ 
+     bool ao_underrun;   // last known AO state
++    // Speed-change clock segment (GlassView speed rework): audio already
++    // queued in the AO was tempo-processed at speed_seg_old_speed; only
++    // audio queued after the change uses the new speed. playing_audio_pts()
++    // accounts the queued remainder at the old speed so the video timeline
++    // stays continuous instead of dropping frames to catch up.
++    double speed_seg_old_speed;
++    double speed_seg_queued; // AO delay (output seconds) at change time
++    int64_t speed_seg_time_ns;
+     bool underrun;      // for cache pause logic
+ };
+ 
