@@ -156,6 +156,10 @@ pub struct Settings {
     /// default 38%). Drives control-bar dark glass alpha and
     /// white panel alpha; settings slider, instant effect.
     pub glass_opacity: f64,
+    /// Rim lens strength 0..=2 (1 = ModernGlass-like).
+    pub glass_refraction: f64,
+    /// Rim colour fringing 0..=1.
+    pub glass_dispersion: f64,
 }
 
 impl Default for Settings {
@@ -183,6 +187,8 @@ impl Default for Settings {
             start_fullscreen: false,
             ui_hide_seconds: 2.6,
             glass_opacity: 0.38,
+            glass_refraction: 1.0,
+            glass_dispersion: 0.2,
         }
     }
 }
@@ -291,6 +297,11 @@ impl Settings {
         } else {
             2.6
         };
+        let ranged = |v: f64, max: f64, default: f64| {
+            if v.is_finite() { v.clamp(0.0, max) } else { default }
+        };
+        self.glass_refraction = ranged(self.glass_refraction, 2.0, 1.0);
+        self.glass_dispersion = ranged(self.glass_dispersion, 1.0, 0.2);
         self.glass_opacity = if self.glass_opacity.is_finite() {
             self.glass_opacity.clamp(0.05, 0.95)
         } else { 0.38 };

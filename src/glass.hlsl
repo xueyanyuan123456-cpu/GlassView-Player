@@ -3,7 +3,7 @@ cbuffer Glass : register(b0) {
     float4 client;            // panel x, y, w, h in window pixels
     float4 shape;             // glass x, y, w, h inside the panel
     float4 frame_radius_unit; // frame w, frame h, radius, UI scale
-    float4 look;              // tint opacity, frost, -, -
+    float4 look;              // tint opacity, frost, refraction, dispersion
 };
 Texture2D backdrop : register(t0);
 SamplerState samp : register(s0);
@@ -47,7 +47,8 @@ float4 PSMain(VSOut i) : SV_Target {
     float band = min(20.0 * u, 0.45 * min(shape.z, shape.w));
     float e = saturate(1.0 + min(d, 0.0) / band);
     float slope = e / sqrt(max(1.0 - e * e, 0.05));
-    float2 q = client.xy + p - n * (0.16 * band * slope);
+    float2 bend = n * (0.16 * band * slope * look.z);
+    float2 q = client.xy + p - bend;
 
     // One blurred texel in window pixels.
     float tw, th;
@@ -63,6 +64,11 @@ float4 PSMain(VSOut i) : SV_Target {
         }
         g = lerp(g, (g + ring) / 9.0, look.y);
     }
+
+    // Dispersion: red bends a little less than green, blue more.
+    float2 spread = bend * (0.35 * look.w);
+    g.r = saturate(g.r + sample_video(q + spread).r - sample_video(q).r);
+    g.b = saturate(g.b + sample_video(q - spread).b - sample_video(q).b);
 
     // Vibrancy.
     g = saturate(lerp(dot(g, luma).xxx, g, 1.35));

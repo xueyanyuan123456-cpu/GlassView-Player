@@ -56,7 +56,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_USAGE, DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT,
 };
 use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
@@ -101,6 +101,7 @@ const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
 const TIMER_HIDE_UI: usize = 5;
 const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
+const TIMER_HOVER: usize = 90;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -248,7 +249,10 @@ struct App {
     /// once the pointer enters the sidebar.
     sidebar_grace_until: Option<Instant>,
     /// Dragging the glass-opacity slider in settings popup.
-    glass_slider_drag: bool,
+    /// Settings slider row being dragged.
+    slider_drag: Option<usize>,
+    /// When the current hover target was entered (fade-in).
+    hover_since: Instant,
     /// Cursor currently hidden with the auto-hidden UI.
     cursor_hidden: bool,
     layout: Layout,
@@ -536,7 +540,9 @@ impl App {
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            // SHADER_INPUT: the glass backdrop reads the back buffer.
+                BufferUsage: DXGI_USAGE(
+                    DXGI_USAGE_RENDER_TARGET_OUTPUT.0 | DXGI_USAGE_SHADER_INPUT.0),
             // 3 buffers: at high playback speed the render/Present
             // path must never stall waiting for a free buffer;
             // DWM still composites at vsync (no tearing).
@@ -729,7 +735,8 @@ impl App {
             dpi_scale,
             sidebar_revealed: false,
             sidebar_grace_until: None,
-            glass_slider_drag: false,
+            slider_drag: None,
+            hover_since: Instant::now(),
             cursor_hidden: false,
             layout,
             playlist: Vec::new(),
@@ -2408,6 +2415,12 @@ impl App {
             }
             TIMER_TITLE => self.update_title(),
             TIMER_ANIM => self.on_anim_timer(),
+            TIMER_HOVER => {
+                if self.hover_since.elapsed().as_secs_f32() >= 0.12 {
+                    unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HOVER); }
+                }
+                self.redraw_ui();
+            }
             TIMER_UI => {
                 // Hold-speed watchdog: WM_KEYUP can be lost
                 // (modal popup gate/focus steal/UAC) leaving
@@ -2656,6 +2669,9 @@ impl App {
             sort_label: ui::sort_label(self.settings.sidebar_sort),
             scroll_px: self.sidebar_display_scroll(),
             hover: self.hover,
+            hover_t: (self.hover_since.elapsed().as_secs_f32() / 0.12).min(1.0),
+            glass_refraction: self.settings.glass_refraction,
+            glass_dispersion: self.settings.glass_dispersion,
             pressed: self.pressed_hit,
             hold_speed: self.settings.hold_speed,
             thumb_size: self.settings.thumb_size,
@@ -3284,6 +3300,19 @@ impl App {
         self.save_settings();
     }
 
+    fn set_slider(&mut self, row: usize, panel: ui::Rect, px: f32) {
+        let track = ui::slider_track(panel, row, self.scale);
+        let f = ui::track_fraction(track, px) as f64;
+        match row {
+            ui::GLASS_SLIDER_ROW => {
+                self.settings.glass_opacity = ui::glass_opacity_at(panel, px, self.scale);
+            }
+            ui::REFRACTION_SLIDER_ROW => self.settings.glass_refraction = 2.0 * f,
+            ui::DISPERSION_SLIDER_ROW => self.settings.glass_dispersion = f,
+            _ => {}
+        }
+    }
+
     fn settings_row_activate(&mut self, row: usize) {
         match row {
             0 => {
@@ -3345,6 +3374,14 @@ impl App {
                 // Click fallback; primary path is slider drag in popup.
                 let v = self.settings.glass_opacity + 0.10;
                 self.settings.glass_opacity = if v > 0.95 { 0.05 } else { v };
+            }
+            ui::REFRACTION_SLIDER_ROW => {
+                let v = self.settings.glass_refraction + 0.25;
+                self.settings.glass_refraction = if v > 2.0 { 0.0 } else { v };
+            }
+            ui::DISPERSION_SLIDER_ROW => {
+                let v = self.settings.glass_dispersion + 0.20;
+                self.settings.glass_dispersion = if v > 1.0 { 0.0 } else { v };
             }
             _ => {}
         }
@@ -3705,6 +3742,8 @@ impl App {
         let hit = self.hit_test(x as f32, y as f32);
         if hit != self.hover {
             self.hover = hit;
+            self.hover_since = Instant::now();
+            unsafe { SetTimer(Some(self.hwnd), TIMER_HOVER, 16, None); }
             self.redraw_ui();
         }
     }
@@ -4649,9 +4688,9 @@ unsafe extern "system" fn popup_wnd_proc(
     match msg {
         WM_MOUSEMOVE => {
             let (x, y) = mouse_pos(lparam);
-            if kind == PopupKind::Settings && app.glass_slider_drag {
+            if let (PopupKind::Settings, Some(row)) = (kind, app.slider_drag) {
                 // 1:1 slider tracking, instant effect on all glass.
-                app.settings.glass_opacity = ui::glass_opacity_at(local, x as f32, app.scale);
+                app.set_slider(row, local, x as f32);
                 app.redraw_settings();
                 app.redraw_ui();
                 return LRESULT(0);
@@ -4706,10 +4745,9 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.log("settings click close via=popup");
                             app.set_settings_open(false, "close button");
                         }
-                        ui::ClickRoute::Settings(Some(row)) if row == ui::GLASS_SLIDER_ROW => {
-                            app.glass_slider_drag = true;
-                            app.settings.glass_opacity =
-                                ui::glass_opacity_at(local, x as f32, app.scale);
+                        ui::ClickRoute::Settings(Some(row)) if ui::is_slider_row(row) => {
+                            app.slider_drag = Some(row);
+                            app.set_slider(row, local, x as f32);
                             app.redraw_settings();
                             app.redraw_ui();
                         }
@@ -4743,10 +4781,13 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if app.glass_slider_drag {
-                app.glass_slider_drag = false;
+            if app.slider_drag.take().is_some() {
                 app.save_settings();
-                app.log(&format!("glass_opacity={:.2} via=slider", app.settings.glass_opacity));
+                app.log(&format!(
+                    "glass opacity={:.2} refraction={:.2} dispersion={:.2}",
+                    app.settings.glass_opacity,
+                    app.settings.glass_refraction,
+                    app.settings.glass_dispersion));
             }
             LRESULT(0)
         }

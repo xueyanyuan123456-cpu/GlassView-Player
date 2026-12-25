@@ -32,7 +32,7 @@ pub struct GlassParams {
     pub shape: [f32; 4],
     /// Video frame width/height, corner radius, UI scale.
     pub frame_radius_unit: [f32; 4],
-    /// Tint opacity (settings slider), frost 0/1, unused, unused.
+    /// Tint opacity, frost 0/1, refraction, dispersion.
     pub look: [f32; 4],
 }
 

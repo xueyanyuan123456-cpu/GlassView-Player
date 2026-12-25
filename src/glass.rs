@@ -118,6 +118,10 @@ pub struct UiSnapshot<'a> {
     pub start_fullscreen: bool,
     pub ui_hide_seconds: f64,
     pub glass_opacity: f64,
+    pub glass_refraction: f64,
+    pub glass_dispersion: f64,
+    /// Hover fade-in 0..1.
+    pub hover_t: f32,
     /// Progress knob pressed/dragging (glass knob enlarges).
     pub seek_active: bool,
     pub has_file: bool,
@@ -220,6 +224,10 @@ pub struct GlassRenderer {
     backdrop: std::cell::RefCell<Option<Backdrop>>,
     device: ID3D11Device,
     fx: std::cell::RefCell<Option<GlassFx>>,
+    /// Refraction, dispersion (from the latest snapshot).
+    lens: std::cell::Cell<(f32, f32)>,
+    /// Whether the last panel used the shader or the fallback.
+    shader_active: std::cell::Cell<bool>,
     thumb_bitmaps: std::cell::RefCell<(
         std::collections::HashMap<std::path::PathBuf, windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
         std::collections::VecDeque<std::path::PathBuf>,
@@ -252,6 +260,8 @@ impl GlassRenderer {
                 backdrop: std::cell::RefCell::new(None),
                 device,
                 fx: std::cell::RefCell::new(fx),
+                lens: std::cell::Cell::new((1.0, 0.2)),
+                shader_active: std::cell::Cell::new(false),
                 thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
             };
             // Fail fast at startup if text formats cannot be created.
@@ -425,6 +435,11 @@ impl GlassRenderer {
         let qh = BACKDROP_ROWS.min(src_h);
         let qw = ((src_w as u64 * qh as u64 / src_h as u64) as u32).max(2);
         unsafe {
+            // mpv may leave the back buffer bound as render target,
+            // which would make it read back as empty.
+            if let Ok(context) = self.device.GetImmediateContext() {
+                context.OMSetRenderTargets(None, None);
+            }
             let surface: IDXGISurface = match back_buffer.cast() {
                 Ok(s) => s,
                 Err(_) => return false,
@@ -432,7 +447,7 @@ impl GlassRenderer {
             let src_props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
@@ -452,6 +467,10 @@ impl GlassRenderer {
             if !reuse {
                 let tgt_props = D2D1_BITMAP_PROPERTIES1 {
                     bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
                     ..src_props
                 };
                 let size = D2D_SIZE_U { width: qw, height: qh };
@@ -577,7 +596,12 @@ impl GlassRenderer {
             client: [client.x, client.y, client.w, client.h],
             shape: [r.x, r.y, r.w, r.h],
             frame_radius_unit: [bd.src_w as f32, bd.src_h as f32, radius, scale],
-            look: [opacity.clamp(0.05, 0.95) as f32, frost, 0.0, 0.0],
+            look: [
+                opacity.clamp(0.05, 0.95) as f32,
+                frost,
+                self.lens.get().0,
+                self.lens.get().1,
+            ],
         };
         let Some(bitmap) = fx.render(&self.d2d, &bd.blurred.srv, &params) else {
             self.log_once("glass: shader pass failed".into());
@@ -612,7 +636,9 @@ impl GlassRenderer {
     /// below uses exactly `r` / `radius`.
     fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) {
         let s = ui::sane_scale(scale);
-        if self.draw_liquid_glass(client, r, radius, s, opacity) {
+        let shader = self.draw_liquid_glass(client, r, radius, s, opacity);
+        self.shader_active.set(shader);
+        if shader {
             return;
         }
         self.draw_backdrop(client, r, radius);
@@ -638,9 +664,45 @@ impl GlassRenderer {
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let base = r.w.min(r.h) / 2.0 - 1.0 * s;
         if snap.pressed == hit {
-            self.fill_circle(cx, cy, base * 0.97, white(0.22));
+            self.fill_circle(cx, cy, base * 0.97, white(0.28));
         } else if snap.hover == hit {
-            self.fill_circle(cx, cy, base, white(0.13));
+            self.fill_circle(cx, cy, base, white(0.18 * snap.hover_t));
+        }
+    }
+
+    /// Button with hover feedback: highlight disc, 10% larger
+    /// icon and a soft glow, faded in over 120 ms.
+    fn icon_button(&self, r: Rect, hit: Hit, snap: &UiSnapshot, draw: &dyn Fn(D2D1_COLOR_F)) {
+        let s = ui::sane_scale(snap.scale);
+        self.button_bg_dark(r, hit, snap);
+        let t = if snap.pressed == hit {
+            1.0
+        } else if snap.hover == hit {
+            snap.hover_t
+        } else {
+            0.0
+        };
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let k = 1.0 + 0.10 * t;
+        let place = |dx: f32, dy: f32| unsafe {
+            self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: k, M12: 0.0, M21: 0.0, M22: k,
+                M31: cx * (1.0 - k) + dx, M32: cy * (1.0 - k) + dy,
+            });
+        };
+        if t > 0.0 {
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                place(a.cos() * 1.6 * s, a.sin() * 1.6 * s);
+                draw(white(0.08 * t));
+            }
+        }
+        place(0.0, 0.0);
+        draw(white(0.96 + 0.04 * t));
+        unsafe {
+            self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0,
+            });
         }
     }
 
@@ -708,6 +770,7 @@ impl GlassRenderer {
     /// wide spacing. Icon glyphs unchanged, only style/color/
     /// layout. Colors from script-opts/modernz.conf.
     pub fn draw_control_bar(&self, panel: &Panel, bar: Rect, snap: &UiSnapshot) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32));
         let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
@@ -770,54 +833,61 @@ impl GlassRenderer {
         self.fill_circle(vtrack.x + vtrack.w * vfrac, btn_cy, 4.5 * s, fg);
         // Prev / play / next center (glyphs unchanged)
         for (rect, hit, dir) in [(c.prev, Hit::Prev, -1.0f32), (c.next, Hit::Next, 1.0f32)] {
-            self.button_bg_dark(rect, hit, snap);
             let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-            self.line(cx - dir * 6.0 * s, cy - 7.0 * s, cx - dir * 6.0 * s, cy + 7.0 * s, fg, 2.6 * s);
-            self.line(cx + dir * 7.0 * s, cy - 7.0 * s, cx - dir * 4.0 * s, cy, fg, 2.6 * s);
-            self.line(cx + dir * 7.0 * s, cy + 7.0 * s, cx - dir * 4.0 * s, cy, fg, 2.6 * s);
-            self.line(cx + dir * 8.0 * s, cy - 7.0 * s, cx + dir * 8.0 * s, cy + 7.0 * s, fg, 2.6 * s);
+            self.icon_button(rect, hit, snap, &|fg| {
+                self.line(cx - dir * 6.0 * s, cy - 7.0 * s, cx - dir * 6.0 * s, cy + 7.0 * s, fg, 2.6 * s);
+                self.line(cx + dir * 7.0 * s, cy - 7.0 * s, cx - dir * 4.0 * s, cy, fg, 2.6 * s);
+                self.line(cx + dir * 7.0 * s, cy + 7.0 * s, cx - dir * 4.0 * s, cy, fg, 2.6 * s);
+                self.line(cx + dir * 8.0 * s, cy - 7.0 * s, cx + dir * 8.0 * s, cy + 7.0 * s, fg, 2.6 * s);
+            });
         }
-        self.button_bg_dark(c.play, Hit::Play, snap);
         let (cx, cy) = (c.play.x + c.play.w / 2.0, c.play.y + c.play.h / 2.0);
-        if snap.paused || !snap.has_file {
-            self.line(cx - 5.0 * s, cy - 9.0 * s, cx - 5.0 * s, cy + 9.0 * s, fg, 3.0 * s);
-            self.line(cx - 5.0 * s, cy - 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
-            self.line(cx - 5.0 * s, cy + 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
-        } else {
-            self.fill_rounded(Rect::new(cx - 8.0 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
-            self.fill_rounded(Rect::new(cx + 2.5 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
-        }
+        self.icon_button(c.play, Hit::Play, snap, &|fg| {
+            if snap.paused || !snap.has_file {
+                self.line(cx - 5.0 * s, cy - 9.0 * s, cx - 5.0 * s, cy + 9.0 * s, fg, 3.0 * s);
+                self.line(cx - 5.0 * s, cy - 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
+                self.line(cx - 5.0 * s, cy + 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
+            } else {
+                self.fill_rounded(Rect::new(cx - 8.0 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
+                self.fill_rounded(Rect::new(cx + 2.5 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
+            }
+        });
         // Right cluster: speed pill, list, gear, fullscreen
-        self.button_bg_dark(c.speed, Hit::Speed, snap);
         self.stroke_rounded(c.speed, 16.0 * s, white(0.25), 1.0 * s);
-        self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
-        self.button_bg_dark(c.sidebar_toggle, Hit::SidebarToggle, snap);
-        let (cx, cy) = (c.sidebar_toggle.x + c.sidebar_toggle.w / 2.0, btn_cy);
-        for i in -1..=1 {
-            let y = cy + i as f32 * 6.0 * s;
-            self.fill_circle(cx - 8.0 * s, y, 1.8 * s, fg);
-            self.line(cx - 3.0 * s, y, cx + 9.0 * s, y, fg, 2.2 * s);
-        }
-        self.button_bg_dark(c.settings_btn, Hit::SettingsButton, snap);
-        let (cx, cy) = (c.settings_btn.x + c.settings_btn.w / 2.0, btn_cy);
-        self.fill_circle(cx, cy, 4.0 * s, fg);
-        for i in 0..8 {
-            let a = i as f32 * std::f32::consts::FRAC_PI_4;
-            self.line(cx + a.cos() * 6.5 * s, cy + a.sin() * 6.5 * s,
-                      cx + a.cos() * 9.5 * s, cy + a.sin() * 9.5 * s, fg, 2.4 * s);
-        }
-        self.button_bg_dark(c.fullscreen, Hit::Fullscreen, snap);
-        let (cx, cy) = (c.fullscreen.x + c.fullscreen.w / 2.0, btn_cy);
-        for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            self.line(cx + sx * 9.0 * s, cy + sy * 4.0 * s, cx + sx * 9.0 * s, cy + sy * 9.0 * s, fg, 2.4 * s);
-            self.line(cx + sx * 4.0 * s, cy + sy * 9.0 * s, cx + sx * 9.0 * s, cy + sy * 9.0 * s, fg, 2.4 * s);
-        }
+        self.icon_button(c.speed, Hit::Speed, snap, &|fg| {
+            self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
+        });
+        let cx = c.sidebar_toggle.x + c.sidebar_toggle.w / 2.0;
+        self.icon_button(c.sidebar_toggle, Hit::SidebarToggle, snap, &|fg| {
+            for i in -1..=1 {
+                let y = btn_cy + i as f32 * 6.0 * s;
+                self.fill_circle(cx - 8.0 * s, y, 1.8 * s, fg);
+                self.line(cx - 3.0 * s, y, cx + 9.0 * s, y, fg, 2.2 * s);
+            }
+        });
+        let cx = c.settings_btn.x + c.settings_btn.w / 2.0;
+        self.icon_button(c.settings_btn, Hit::SettingsButton, snap, &|fg| {
+            self.fill_circle(cx, btn_cy, 4.0 * s, fg);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                self.line(cx + a.cos() * 6.5 * s, btn_cy + a.sin() * 6.5 * s,
+                          cx + a.cos() * 9.5 * s, btn_cy + a.sin() * 9.5 * s, fg, 2.4 * s);
+            }
+        });
+        let cx = c.fullscreen.x + c.fullscreen.w / 2.0;
+        self.icon_button(c.fullscreen, Hit::Fullscreen, snap, &|fg| {
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                self.line(cx + sx * 9.0 * s, btn_cy + sy * 4.0 * s, cx + sx * 9.0 * s, btn_cy + sy * 9.0 * s, fg, 2.4 * s);
+                self.line(cx + sx * 4.0 * s, btn_cy + sy * 9.0 * s, cx + sx * 9.0 * s, btn_cy + sy * 9.0 * s, fg, 2.4 * s);
+            }
+        });
         self.end(panel);
     }
 
     /// Sidebar glass backdrop panel (below content): blurred
     /// backdrop + tint + rim, redrawn on backdrop capture.
     pub fn draw_sidebar_backdrop(&self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32));
         if !self.begin(panel) {
             return;
         }
@@ -1182,6 +1252,7 @@ impl GlassRenderer {
     }
 
     pub fn draw_settings(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32));
         let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
@@ -1227,6 +1298,8 @@ impl GlassRenderer {
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }
             }, "点击切换"),
             ("玻璃透明度", format!("{:.0}%", snap.glass_opacity * 100.0), "拖动滑块·即时生效"),
+            ("边缘折射强度", format!("{:.0}%", snap.glass_refraction * 100.0), "拖动滑块·即时生效"),
+            ("边缘色散", format!("{:.0}%", snap.glass_dispersion * 100.0), "拖动滑块·即时生效"),
         ];
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
@@ -1247,12 +1320,16 @@ impl GlassRenderer {
                 &fmt.small_ellipsis,
                 muted(0.92),
             );
-            if i == ui::GLASS_SLIDER_ROW {
+            if ui::is_slider_row(i) {
                 // Slider instead of value pill: track + fill + knob,
                 // geometry shared with drag via ui::glass_slider_track.
-                let track = ui::glass_slider_track(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+                let track = ui::slider_track(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
                 let cy = track.y + track.h / 2.0;
-                let frac = ((snap.glass_opacity - 0.05) / 0.90).clamp(0.0, 1.0) as f32;
+                let frac = match i {
+                    ui::REFRACTION_SLIDER_ROW => snap.glass_refraction / 2.0,
+                    ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion,
+                    _ => (snap.glass_opacity - 0.05) / 0.90,
+                }.clamp(0.0, 1.0) as f32;
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s, white(0.22));
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s, accent(0.90));
                 self.fill_circle(track.x + track.w * frac, cy, 9.0 * s, white(0.95));
@@ -1268,7 +1345,11 @@ impl GlassRenderer {
             self.text(value, pill, &fmt.center, fg);
         }
         self.text(
-            "改动即时保存到 data/config/settings.json",
+            if self.shader_active.get() {
+                "玻璃：着色器已启用 · 改动即时保存"
+            } else {
+                "玻璃：回退模式（见 app.log）· 改动即时保存"
+            },
             Rect::new(20.0 * s, rect.h - 34.0 * s, rect.w - 40.0 * s, 22.0 * s),
             &fmt.small_ellipsis,
             muted(0.92),
@@ -1436,6 +1517,7 @@ impl GlassRenderer {
     /// Right-click context menu (dark glass, white text). Item order
     /// must match app::menu_activate indices 0..ui::MENU_ITEMS.
     pub fn draw_menu(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32));
         let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;

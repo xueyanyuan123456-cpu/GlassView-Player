@@ -63,7 +63,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 712.0; // header 48 + 12 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 816.0; // header 48 + 14 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -137,7 +137,8 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
     // for that, it pins to the left margin and relies on z-order
     // (settings panel is created last / drawn on top).
     let settings_w = (SETTINGS_W * s).min(avail_w.max(1.0));
-    let settings_h = (SETTINGS_H * s).min((client_h - margin * 2.0).max(1.0));
+    // Never taller than the room above the control bar (rows compress).
+    let settings_h = (SETTINGS_H * s).min((control_bar.y - PANEL_GAP * s - margin).max(1.0));
     let settings_x = (sidebar.x - PANEL_GAP * s - settings_w).max(margin);
     let settings = Rect::new(
         settings_x,
@@ -213,9 +214,17 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
 /// or client, matching `settings`). Draw + drag share geometry.
 /// Value 0.05..=0.95 maps linearly along the track.
 pub const GLASS_SLIDER_ROW: usize = 11;
+pub const REFRACTION_SLIDER_ROW: usize = 12;
+pub const DISPERSION_SLIDER_ROW: usize = 13;
+pub fn is_slider_row(row: usize) -> bool {
+    (GLASS_SLIDER_ROW..=DISPERSION_SLIDER_ROW).contains(&row)
+}
 pub fn glass_slider_track(settings: Rect, scale: f32) -> Rect {
+    slider_track(settings, GLASS_SLIDER_ROW, scale)
+}
+pub fn slider_track(settings: Rect, row: usize, scale: f32) -> Rect {
     let s = sane_scale(scale);
-    let row = settings_row_rect(settings, GLASS_SLIDER_ROW, s);
+    let row = settings_row_rect(settings, row, s);
     Rect::new(settings.right() - 176.0 * s, row.y + row.h / 2.0 - 14.0 * s, 152.0 * s, 28.0 * s)
 }
 /// Tint alpha from the glass-opacity slider (0.05..=0.95,
@@ -362,7 +371,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 12; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass opacity slider
+pub const SETTINGS_ROWS: usize = 14; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass opacity slider
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
