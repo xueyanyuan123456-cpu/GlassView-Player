@@ -60,9 +60,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, ScreenToClient,
-    UpdateWindow, ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient, UpdateWindow, ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
@@ -288,6 +288,12 @@ struct App {
     cursor_hidden: bool,
     layout: Layout,
     playlist: Vec<PlaylistItem>,
+    /// In-memory folder scan cache (build-new 14): (dir, dir
+    /// mtime, items). Switching videos in the same folder
+    /// reuses it instead of re-statting 1000+ files on the HDD;
+    /// a changed dir mtime (add/remove/rename) rescans. Never
+    /// written to disk.
+    folder_cache: Option<(PathBuf, Option<std::time::SystemTime>, Vec<PlaylistItem>)>,
     current_index: Option<usize>,
     /// Scroll target (wheel/autoscroll/drag destination).
     sidebar_scroll: f32,
@@ -794,6 +800,7 @@ impl App {
             cursor_hidden: false,
             layout,
             playlist: Vec::new(),
+            folder_cache: None,
             current_index: None,
             sidebar_scroll: 0.0,
             sidebar_scroll_display: 0.0,
@@ -939,6 +946,14 @@ impl App {
         // exactly; framedrop still escalates to decoder+vo
         // above 1.5x so decode load cannot stall pacing.
         let log_path = self.paths.logs.join("app.log");
+        // Multi-instance (build-new 14): count our own windows;
+        // single instance keeps the verified 400/100 MiB caps.
+        let instances = count_own_windows();
+        let (demuxer_max, demuxer_back) = ui::demuxer_caps(instances);
+        if instances > 1 {
+            glass::append_log(&log_path, &format!(
+                "multi-instance x{instances}: demuxer caps {demuxer_max}/{demuxer_back}"));
+        }
         for (name, value) in [
             ("video-sync", "audio".to_string()),
             ("framedrop", ui::framedrop_mode(self.speed).to_string()),
@@ -960,8 +975,8 @@ impl App {
             ("cache", "yes".to_string()),
             ("cache-on-disk", "no".to_string()),
             ("demuxer-readahead-secs", "25".to_string()),
-            ("demuxer-max-bytes", "419430400".to_string()), // 400 MiB
-            ("demuxer-max-back-bytes", "104857600".to_string()), // 100 MiB
+            ("demuxer-max-bytes", demuxer_max.to_string()),
+            ("demuxer-max-back-bytes", demuxer_back.to_string()),
         ] {
             let rc = set_option(&api, handle, name, &value);
             if rc < 0 {
@@ -1413,6 +1428,29 @@ impl App {
         }
     }
 
+    /// Folder playlist via the in-memory scan cache. Cache
+    /// hit requires same dir, unchanged dir mtime, and the
+    /// file itself present (a just-added file forces rescan).
+    fn playlist_for_file(&mut self, file: &std::path::Path) -> Vec<PlaylistItem> {
+        let dir = file.parent().map(|d| d.to_path_buf());
+        let mtime = dir.as_ref()
+            .and_then(|d| std::fs::metadata(d).ok())
+            .and_then(|m| m.modified().ok());
+        if let (Some(dir), Some((cdir, cmtime, items))) = (&dir, &self.folder_cache) {
+            if cdir == dir && *cmtime == mtime
+                && items.iter().any(|i| i.path == file) {
+                let mut items = items.clone();
+                ui::sort_items(&mut items, self.settings.sidebar_sort);
+                return items;
+            }
+        }
+        let items = ui::scan_folder(file, self.settings.sidebar_sort);
+        if let Some(dir) = dir {
+            self.folder_cache = Some((dir, mtime, items.clone()));
+        }
+        items
+    }
+
     fn load_file(&mut self, file: PathBuf) {
         let name = file
             .file_name()
@@ -1433,10 +1471,10 @@ impl App {
             if !self.playlist.iter().any(|i| i.path == file) {
                 // Playing outside favorites exits favorites view.
                 self.favorites_mode = false;
-                self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
+                self.playlist = self.playlist_for_file(&file);
             }
         } else {
-            self.playlist = ui::scan_folder(&file, self.settings.sidebar_sort);
+            self.playlist = self.playlist_for_file(&file);
         }
         self.current_index = self.playlist.iter().position(|i| i.path == file);
         self.refresh_sidebar_row_heights();
@@ -4570,9 +4608,11 @@ impl App {
     fn favorites_items(&self) -> Vec<PlaylistItem> {
         self.favorites.list().iter().map(|path| {
             let meta = std::fs::metadata(path).ok();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
             PlaylistItem {
-                name: path.file_name().map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                name_lower: name.to_lowercase(),
+                name,
                 size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 modified: meta.and_then(|m| m.modified().ok()),
                 path: path.clone(),
@@ -4621,8 +4661,8 @@ impl App {
         if self.favorites_mode {
             self.favorites_mode = false;
             // Rescan: the playing file may be from another folder now.
-            self.playlist = if let Some(file) = &self.current_file {
-                ui::scan_folder(file, self.settings.sidebar_sort)
+            self.playlist = if let Some(file) = &self.current_file.clone() {
+                self.playlist_for_file(file)
             } else { Vec::new() };
         } else {
             self.favorites_mode = true;
@@ -4808,6 +4848,28 @@ impl App {
                 self.set_property_flag("pause", true);
                 self.update_title();
                 self.redraw_ui();
+            }
+        }
+    }
+
+    /// Remember the normal window rect (build-new 14).
+    /// Fullscreen/maximized/minimized never overwrite it.
+    fn capture_window_rect(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rect).is_ok()
+                && rect.right - rect.left >= 320
+                && rect.bottom - rect.top >= 240 {
+                self.settings.window_x = rect.left;
+                self.settings.window_y = rect.top;
+                self.settings.window_w = rect.right - rect.left;
+                self.settings.window_h = rect.bottom - rect.top;
             }
         }
     }
@@ -5032,6 +5094,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
     match msg {
         WM_DESTROY => {
+            app.capture_window_rect();
             app.save_settings();
             drop(Box::from_raw(app_ptr));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -5526,6 +5589,56 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
+/// Count top-level windows of our class (live instances,
+/// including this one). Class name is unique to the app.
+fn count_own_windows() -> usize {
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut buf);
+            if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "GlassViewPlayerWindow" {
+                *(lparam.0 as *mut usize) += 1;
+            }
+            true.into()
+        }
+    }
+    let mut count = 0usize;
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut count as *mut usize as isize));
+    }
+    count.max(1)
+}
+
+/// Remembered window rect validated against the monitor it
+/// intersects (build-new 14): None = use defaults (never
+/// saved, or its monitor is gone).
+fn restored_window_rect(settings: &Settings) -> Option<(i32, i32, i32, i32)> {
+    let rect = RECT {
+        left: settings.window_x,
+        top: settings.window_y,
+        right: settings.window_x + settings.window_w,
+        bottom: settings.window_y + settings.window_h,
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let w = info.rcWork;
+        ui::clamp_window_rect(
+            settings.window_x, settings.window_y,
+            settings.window_w, settings.window_h,
+            (w.left, w.top, w.right, w.bottom))
+    }
+}
+
 pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i32 {
     unsafe {
         // Per-monitor V2 before any window exists: physical pixels
@@ -5567,15 +5680,26 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             ..Default::default()
         };
         let _ = RegisterClassW(&menu_wc);
+        // Restore last windowed position/size if it still
+        // lands on a connected monitor (build-new 14).
+        let (win_x, win_y, win_w, win_h) = match restored_window_rect(&settings) {
+            Some((x, y, w, h)) => (x, y, w, h),
+            None => (
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                (1280.0 * (GetDpiForSystem().max(96) as f32 / 96.0)) as i32,
+                (720.0 * (GetDpiForSystem().max(96) as f32 / 96.0)) as i32,
+            ),
+        };
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            (1280.0 * (GetDpiForSystem().max(96) as f32 / 96.0)) as i32,
-            (720.0 * (GetDpiForSystem().max(96) as f32 / 96.0)) as i32,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             Some(instance),

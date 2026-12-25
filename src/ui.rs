@@ -1060,6 +1060,10 @@ pub fn sidebar_width_from_drag(client_w: f32, edge_x: f32, scale: f32) -> u32 {
 pub struct PlaylistItem {
     pub path: PathBuf,
     pub name: String,
+    /// Precomputed lowercase name (build-new 14): name sorts
+    /// compare this instead of allocating two Strings per
+    /// comparison on a 1000+ item folder.
+    pub name_lower: String,
     pub size: u64,
     pub modified: Option<SystemTime>,
 }
@@ -1074,6 +1078,37 @@ pub fn is_video_file(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+/// Demuxer cache caps (max_bytes, max_back_bytes) by live
+/// instance count (build-new 14). Single instance keeps the
+/// verified deep HDD cache untouched; only multi-instance
+/// shrinks so N windows do not stack 500 MiB each.
+pub fn demuxer_caps(instances: usize) -> (u64, u64) {
+    match instances {
+        0 | 1 => (419_430_400, 104_857_600), // 400 / 100 MiB
+        2 => (134_217_728, 33_554_432),      // 128 / 32 MiB
+        _ => (67_108_864, 16_777_216),       // 64 / 16 MiB
+    }
+}
+
+/// Clamp a remembered window rect into a monitor work area
+/// (build-new 14). None when the size is unusable; position
+/// is pulled fully inside so a disconnected monitor or a
+/// resolution change can never strand the window off-screen.
+pub fn clamp_window_rect(
+    x: i32, y: i32, w: i32, h: i32,
+    work: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    if w < 320 || h < 240 {
+        return None;
+    }
+    let (wl, wt, wr, wb) = work;
+    let w = w.min((wr - wl).max(320));
+    let h = h.min((wb - wt).max(240));
+    let x = x.clamp(wl, (wr - w).max(wl));
+    let y = y.clamp(wt, (wb - h).max(wt));
+    Some((x, y, w, h))
 }
 
 /// Scan the folder containing `file` for sibling videos, sorted.
@@ -1092,8 +1127,10 @@ pub fn scan_folder(file: &Path, sort: SidebarSort) -> Vec<PlaylistItem> {
                 return None;
             }
             let meta = entry.metadata().ok();
+            let name = entry.file_name().to_string_lossy().into_owned();
             Some(PlaylistItem {
-                name: entry.file_name().to_string_lossy().into_owned(),
+                name_lower: name.to_lowercase(),
+                name,
                 size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 modified: meta.and_then(|m| m.modified().ok()),
                 path,
@@ -1107,8 +1144,8 @@ pub fn scan_folder(file: &Path, sort: SidebarSort) -> Vec<PlaylistItem> {
 pub fn sort_items(items: &mut [PlaylistItem], sort: SidebarSort) {
     match sort {
         SidebarSort::NaturalAsc => items.sort_by(|a, b| natural_cmp(&a.name, &b.name)),
-        SidebarSort::NameAsc => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-        SidebarSort::NameDesc => items.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase())),
+        SidebarSort::NameAsc => items.sort_by(|a, b| a.name_lower.cmp(&b.name_lower)),
+        SidebarSort::NameDesc => items.sort_by(|a, b| b.name_lower.cmp(&a.name_lower)),
         SidebarSort::ModifiedAsc => items.sort_by_key(|i| i.modified),
         SidebarSort::ModifiedDesc => items.sort_by(|a, b| b.modified.cmp(&a.modified)),
         SidebarSort::SizeAsc => items.sort_by_key(|i| i.size),
@@ -1192,7 +1229,33 @@ mod tests {
     use super::*;
 
     fn item(name: &str, size: u64) -> PlaylistItem {
-        PlaylistItem { path: PathBuf::from(name), name: name.to_string(), size, modified: None }
+        PlaylistItem { path: PathBuf::from(name), name_lower: name.to_lowercase(), name: name.to_string(), size, modified: None }
+    }
+
+    #[test]
+    fn demuxer_caps_single_unchanged_multi_shrinks() {
+        assert_eq!(demuxer_caps(1), (419_430_400, 104_857_600));
+        assert!(demuxer_caps(2).0 < demuxer_caps(1).0);
+        assert!(demuxer_caps(5).0 < demuxer_caps(2).0);
+    }
+
+    #[test]
+    fn clamp_window_rect_pulls_inside_work_area() {
+        let work = (0, 0, 2560, 1400);
+        assert_eq!(clamp_window_rect(100, 50, 1280, 720, work), Some((100, 50, 1280, 720)));
+        assert_eq!(clamp_window_rect(4000, -500, 1280, 720, work), Some((1280, 0, 1280, 720)));
+        assert_eq!(clamp_window_rect(0, 0, 100, 100, work), None);
+        // Second monitor to the left (negative coords) stays put.
+        assert_eq!(clamp_window_rect(-2000, 100, 1280, 720, (-2560, 0, 0, 1400)),
+                   Some((-2000, 100, 1280, 720)));
+    }
+
+    #[test]
+    fn name_sort_uses_precomputed_lowercase() {
+        let mut items = vec![item("B.mp4", 0), item("a.mp4", 0), item("C.mp4", 0)];
+        sort_items(&mut items, SidebarSort::NameAsc);
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+                   ["a.mp4", "B.mp4", "C.mp4"]);
     }
 
     fn overlaps(a: Rect, b: Rect) -> bool {

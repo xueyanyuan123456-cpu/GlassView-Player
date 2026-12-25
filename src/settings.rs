@@ -176,6 +176,14 @@ pub struct Settings {
     /// the client area. Toggled by the eye button left of the
     /// speed pill; persisted across restarts.
     pub control_autohide: bool,
+    /// Last windowed position/size (build-new 14), physical px.
+    /// w/h <= 0 = never saved. Fullscreen/maximized/minimized
+    /// closes never overwrite it, so it always holds a normal
+    /// window rect. Stored in data/config/settings.json.
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_w: i32,
+    pub window_h: i32,
 }
 
 impl Default for Settings {
@@ -209,6 +217,10 @@ impl Default for Settings {
             glass_render_scale: 0.5,
             sidebar_pinned: false,
             control_autohide: false,
+            window_x: 0,
+            window_y: 0,
+            window_w: 0,
+            window_h: 0,
         }
     }
 }
@@ -327,6 +339,10 @@ impl Settings {
         self.glass_render_scale = if self.glass_render_scale.is_finite() {
             self.glass_render_scale.clamp(0.5, 1.0)
         } else { 0.5 };
+        if self.window_w < 320 || self.window_h < 240 {
+            self.window_w = 0;
+            self.window_h = 0;
+        }
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
