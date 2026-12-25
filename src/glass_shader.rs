@@ -95,6 +95,7 @@ pub struct GlassFx {
     context: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    ps_magnifier: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     /// Output textures by panel size.
@@ -144,6 +145,7 @@ impl GlassFx {
     pub fn new(device: &ID3D11Device) -> Result<Self, String> {
         let vs_code = compile(s!("VSMain"), s!("vs_4_0"))?;
         let ps_code = compile(s!("PSMain"), s!("ps_4_0"))?;
+        let ps_mag_code = compile(s!("PSMagnifier"), s!("ps_4_0"))?;
         let err = |e: windows::core::Error| e.to_string();
         unsafe {
             let context = device.GetImmediateContext().map_err(err)?;
@@ -151,6 +153,8 @@ impl GlassFx {
             device.CreateVertexShader(bytes(&vs_code), None, Some(&mut vs)).map_err(err)?;
             let mut ps = None;
             device.CreatePixelShader(bytes(&ps_code), None, Some(&mut ps)).map_err(err)?;
+            let mut ps_magnifier = None;
+            device.CreatePixelShader(bytes(&ps_mag_code), None, Some(&mut ps_magnifier)).map_err(err)?;
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -175,6 +179,7 @@ impl GlassFx {
                 context,
                 vs: vs.ok_or("vertex shader")?,
                 ps: ps.ok_or("pixel shader")?,
+                ps_magnifier: ps_magnifier.ok_or("magnifier shader")?,
                 sampler: sampler.ok_or("sampler")?,
                 constants: constants.ok_or("constant buffer")?,
                 targets: HashMap::new(),
@@ -185,12 +190,32 @@ impl GlassFx {
     /// Render one panel's glass; the returned bitmap has the panel's
     /// pixel size. The caller must draw it and flush before the next
     /// call, because same-sized panels share a texture.
+    pub fn render_magnifier(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        sharp: &ID3D11ShaderResourceView,
+        params: &GlassParams,
+    ) -> Option<ID2D1Bitmap1> {
+        self.render_inner(d2d, sharp, sharp, params, true)
+    }
+
     pub fn render(
         &mut self,
         d2d: &ID2D1DeviceContext,
         backdrop: &ID3D11ShaderResourceView,
         sharp: &ID3D11ShaderResourceView,
         params: &GlassParams,
+    ) -> Option<ID2D1Bitmap1> {
+        self.render_inner(d2d, backdrop, sharp, params, false)
+    }
+
+    fn render_inner(
+        &mut self,
+        d2d: &ID2D1DeviceContext,
+        backdrop: &ID3D11ShaderResourceView,
+        sharp: &ID3D11ShaderResourceView,
+        params: &GlassParams,
+        magnifier: bool,
     ) -> Option<ID2D1Bitmap1> {
         let w = params.client[2].ceil().max(1.0) as u32;
         let h = params.client[3].ceil().max(1.0) as u32;
@@ -221,7 +246,7 @@ impl GlassFx {
             }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vs, None);
-            c.PSSetShader(&self.ps, None);
+            c.PSSetShader(if magnifier { &self.ps_magnifier } else { &self.ps }, None);
             c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             c.PSSetShaderResources(0, Some(&[Some(backdrop.clone()), Some(sharp.clone())]));
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));

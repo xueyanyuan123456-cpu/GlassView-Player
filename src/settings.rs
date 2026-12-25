@@ -184,6 +184,16 @@ pub struct Settings {
     pub window_y: i32,
     pub window_w: i32,
     pub window_h: i32,
+    /// Subtitles shown (build-new 16). Track choice itself is
+    /// per-file in mpv; external subs auto-load (sub-auto=fuzzy).
+    pub subtitle_enabled: bool,
+    /// Magnifier (build-new 16): shape/size/zoom persist; the
+    /// on/off state is session-only so it never covers the
+    /// video unexpectedly at startup.
+    pub magnifier_square: bool,
+    /// Lens diameter, logical px (slider up to very large).
+    pub magnifier_size: f64,
+    pub magnifier_zoom: f64,
 }
 
 impl Default for Settings {
@@ -221,6 +231,10 @@ impl Default for Settings {
             window_y: 0,
             window_w: 0,
             window_h: 0,
+            subtitle_enabled: true,
+            magnifier_square: false,
+            magnifier_size: 360.0,
+            magnifier_zoom: 2.0,
         }
     }
 }
@@ -343,6 +357,12 @@ impl Settings {
             self.window_w = 0;
             self.window_h = 0;
         }
+        self.magnifier_size = if self.magnifier_size.is_finite() {
+            self.magnifier_size.clamp(160.0, 1600.0)
+        } else { 360.0 };
+        self.magnifier_zoom = if self.magnifier_zoom.is_finite() {
+            self.magnifier_zoom.clamp(1.5, 4.0)
+        } else { 2.0 };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -431,6 +451,15 @@ mod tests {
         assert_eq!(Settings { glass_render_scale: 9.0, ..Settings::default() }.sanitized().glass_render_scale, 1.0);
         assert_eq!(Settings { glass_render_scale: 0.1, ..Settings::default() }.sanitized().glass_render_scale, 0.5);
         assert_eq!(Settings { glass_render_scale: f64::NAN, ..Settings::default() }.sanitized().glass_render_scale, 0.5);
+    }
+
+    #[test]
+    fn magnifier_defaults_and_clamp() {
+        let d = Settings::default();
+        assert!(d.subtitle_enabled && !d.magnifier_square);
+        assert_eq!((d.magnifier_size, d.magnifier_zoom), (360.0, 2.0));
+        let s = Settings { magnifier_size: 99999.0, magnifier_zoom: f64::NAN, ..d }.sanitized();
+        assert_eq!((s.magnifier_size, s.magnifier_zoom), (1600.0, 2.0));
     }
 
     #[test]

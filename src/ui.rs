@@ -63,7 +63,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 712.0; // header 48 + 12 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 764.0; // header 48 + 13 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -231,6 +231,27 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
 /// Value 0.05..=0.95 maps linearly along the track.
 /// Main-page row that opens the glass sub-page.
 pub const GLASS_ENTRY_ROW: usize = 11;
+/// Main-page row that opens the subtitle/audio/magnifier page.
+pub const MEDIA_ENTRY_ROW: usize = 12;
+/// Rows of the media sub-page (build-new 16).
+pub const MEDIA_BACK_ROW: usize = 0;
+pub const MEDIA_SUB_TOGGLE_ROW: usize = 1;
+pub const MEDIA_SUB_TRACK_ROW: usize = 2;
+pub const MEDIA_AUDIO_TRACK_ROW: usize = 3;
+pub const MEDIA_MAG_TOGGLE_ROW: usize = 4;
+pub const MEDIA_MAG_SHAPE_ROW: usize = 5;
+pub const MEDIA_MAG_SIZE_ROW: usize = 6;
+pub const MEDIA_MAG_ZOOM_ROW: usize = 7;
+pub fn is_media_slider_row(row: usize) -> bool {
+    matches!(row, MEDIA_MAG_SIZE_ROW | MEDIA_MAG_ZOOM_ROW)
+}
+/// Effective lens diameter (physical px): slider size scaled,
+/// capped at the larger client dimension so a very large lens
+/// never allocates a swap chain bigger than the window.
+pub fn magnifier_diameter(size_logical: f64, scale: f32, client_w: f32, client_h: f32) -> f32 {
+    let want = (size_logical.clamp(160.0, 1600.0) as f32) * sane_scale(scale);
+    want.min(client_w.max(client_h).max(120.0)).max(80.0)
+}
 /// Rows of the glass sub-page.
 pub const GLASS_BACK_ROW: usize = 0;
 pub const GLASS_SLIDER_ROW: usize = 1;
@@ -419,7 +440,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 12; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass opacity slider
+pub const SETTINGS_ROWS: usize = 13; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass entry, media entry
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
@@ -1775,6 +1796,13 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn magnifier_diameter_caps_at_window() {
+        assert_eq!(magnifier_diameter(360.0, 1.0, 2560.0, 1440.0), 360.0);
+        assert_eq!(magnifier_diameter(1600.0, 1.0, 1280.0, 720.0), 1280.0);
+        assert_eq!(magnifier_diameter(10.0, 1.0, 2560.0, 1440.0), 160.0);
+    }
+
     fn settings_rows_fit_short_panel() {
         // 11 rows in a clamped short panel: last row still
         // inside the panel and hits its own index.

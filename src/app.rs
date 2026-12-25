@@ -3,7 +3,8 @@
 //!
 //! Controls (liquid-glass UI comes later; this stage proves playback):
 //! - Drag & drop a file, command-line file, or Ctrl+O / O file dialog
-//! - Space / K / middle click / left click on video: pause toggle
+//! - Space / K / left click on video: pause toggle;
+//!   middle click on video: magnifier toggle (build-new 16)
 //!   (immediate; a double click undoes the first toggle and goes
 //!   fullscreen, so playback state never flips twice)
 //! - Right click on video: glass context menu (modal: while open
@@ -218,6 +219,12 @@ struct App {
     sidebar_root: Option<IDCompositionVisual>,
     /// Last backdrop capture instant (throttle ~25Hz).
     last_backdrop_capture: Option<Instant>,
+    /// Magnifier lens panel (build-new 16), created FIRST so
+    /// every glass UI panel stays above it; follows the mouse.
+    panel_magnifier: Option<Panel>,
+    magnifier_enabled: bool,
+    magnifier_rect: ui::Rect,
+    last_magnifier_draw: Option<Instant>,
     panel_capsule: Option<Panel>,
     panel_favorite: Option<Panel>,
     panel_window: Option<Panel>,
@@ -654,6 +661,14 @@ impl App {
                 None
             }
         };
+        let mag_d = ui::magnifier_diameter(
+            settings.magnifier_size, scale, init_w as f32, init_h as f32);
+        let panel_magnifier = make_panel(
+            "magnifier", ui::Rect::new(0.0, 0.0, mag_d, mag_d));
+        if let Some(panel) = &panel_magnifier {
+            panel.set_opacity(0.0);
+            panel.set_visible(false);
+        }
         let panel_control = make_panel("control", layout.control_bar);
         // Sidebar trio under ONE root visual (local rects):
         // backdrop (below), content, frame (above). The root
@@ -772,6 +787,10 @@ impl App {
             _root_visual: root_visual,
             _video_visual: video_visual,
             glass,
+            panel_magnifier,
+            magnifier_enabled: false,
+            magnifier_rect: ui::Rect::new(0.0, 0.0, mag_d, mag_d),
+            last_magnifier_draw: None,
             panel_control,
             panel_sidebar,
             panel_sidebar_content,
@@ -1007,6 +1026,13 @@ impl App {
         // to the window title. Both are valid mpv 0.42 options.
         set_option(&api, handle, "osd-level", "0");
         set_option(&api, handle, "osd-bar", "no");
+        // Subtitles (build-new 16): external files auto-load
+        // (fuzzy name match), visibility from settings. Track
+        // choice stays mpv's default until the user cycles it
+        // in the media settings page.
+        set_option(&api, handle, "sub-auto", "fuzzy");
+        set_option(&api, handle, "sub-visibility",
+            if self.settings.subtitle_enabled { "yes" } else { "no" });
         if self.settings.amf_frc_enabled {
             set_option(
                 &api,
@@ -1812,7 +1838,7 @@ impl App {
         // and playback never waits on it beyond the throttle.
         let mut backdrop_captured = false;
         if (rendered || force)
-            && (self.ui_visible || self.settings.sidebar_pinned
+            && (self.ui_visible || self.magnifier_enabled || self.settings.sidebar_pinned
                 || self.sidebar_on_screen() || self.window_on_screen()
                 || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
@@ -1910,6 +1936,7 @@ impl App {
         }
         self.sync_sidebar_scroll(true);
         self.request_thumbs();
+        self.sync_magnifier(true);
         self.redraw_ui();
     }
 
@@ -2166,6 +2193,15 @@ impl App {
                 }
                 self.toggle_pause();
             }
+            Gesture::ToggleMagnifier => {
+                // Video area only (sidebar middle-click is
+                // autoscroll, handled earlier; UI panels keep
+                // their own middle-click meanings).
+                let hit = self.hit_test(x as f32, y as f32);
+                if hit == Hit::Video || hit == Hit::None {
+                    self.toggle_magnifier();
+                }
+            }
             Gesture::ContextMenu => {
                 // Menu already open: the popup owns input; a
                 // right release reaching the main window means
@@ -2416,7 +2452,7 @@ impl App {
             1 => ("open_file", false),
             2 => ("prev", false),
             3 => ("next", false),
-            4 => ("toggle_sidebar", false),
+            4 => ("toggle_magnifier", false),
             5 => ("cycle_speed", true),
             6 => ("toggle_amf_frc", true),
             7 => ("toggle_playback_mode", true),
@@ -2435,7 +2471,7 @@ impl App {
             1 => self.open_file_dialog(),
             2 => self.play_relative(-1),
             3 => self.play_relative(1),
-            4 => self.toggle_sidebar(),
+            4 => self.toggle_magnifier(),
             5 => self.cycle_speed(),
             6 => self.settings_row_activate(2),
             7 => self.toggle_playback_mode(),
@@ -2800,6 +2836,9 @@ impl App {
     /// Focus loss must not leave hold-speed stuck on, a menu
     /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
+        if let Some(panel) = &self.panel_magnifier {
+            panel.set_visible(false);
+        }
         self.restore_cursor();
         self.set_sidebar_revealed(false, "focus lost");
         self.set_window_revealed(false, "focus lost");
@@ -2817,6 +2856,13 @@ impl App {
     // ---- glass UI ------------------------------------------------------
 
     fn snapshot(&self) -> UiSnapshot<'_> {
+        // Track parsing only while the media page is showing:
+        // snapshot() runs on every redraw/backdrop tick.
+        let (sub_label, audio_label) = if self.settings_open && self.settings_page == 2 {
+            (self.track_label("sub"), self.track_label("audio"))
+        } else {
+            ((String::new(), String::new()), (String::new(), String::new()))
+        };
         UiSnapshot {
             paused: self.get_property_flag("pause"),
             // While dragging the progress bar the bar/label show
@@ -2879,6 +2925,15 @@ impl App {
             has_file: self.current_file.is_some(),
             scale: self.scale,
             maximized: self.is_maximized(),
+            subtitle_enabled: self.settings.subtitle_enabled,
+            subtitle_label: sub_label.0,
+            subtitle_hint: sub_label.1,
+            audio_label: audio_label.0,
+            audio_hint: audio_label.1,
+            magnifier_enabled: self.magnifier_enabled,
+            magnifier_square: self.settings.magnifier_square,
+            magnifier_size: self.settings.magnifier_size,
+            magnifier_zoom: self.settings.magnifier_zoom,
         }
     }
 
@@ -2893,6 +2948,11 @@ impl App {
             return;
         };
         let snap = self.snapshot();
+        if self.magnifier_enabled {
+            if let Some(panel) = &self.panel_magnifier {
+                glass.draw_magnifier(panel, self.magnifier_rect, &snap);
+            }
+        }
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
         if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_sidebar_content {
@@ -2924,6 +2984,11 @@ impl App {
     fn redraw_backdrop_panels(&self) {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
+        if self.magnifier_enabled {
+            if let Some(panel) = &self.panel_magnifier {
+                glass.draw_magnifier(panel, self.magnifier_rect, &snap);
+            }
+        }
         // Only surfaces that are on screen: this runs per frame.
         if self.ui_visible {
             if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
@@ -3371,6 +3436,146 @@ impl App {
         }
     }
 
+    // ---- subtitles / audio tracks / magnifier (build-new 16) ----
+
+    /// Tracks of one kind ("sub"/"audio") from mpv track-list:
+    /// (id, short label, hint, selected).
+    fn tracks(&self, kind: &str) -> Vec<(i64, String, String, bool)> {
+        let mut out = Vec::new();
+        let count = self.get_property_int("track-list/count").unwrap_or(0);
+        for i in 0..count {
+            if self.get_property_string(&format!("track-list/{i}/type")).as_deref() != Some(kind) {
+                continue;
+            }
+            let id = self.get_property_int(&format!("track-list/{i}/id")).unwrap_or(0);
+            let lang = self.get_property_string(&format!("track-list/{i}/lang"));
+            let title = self.get_property_string(&format!("track-list/{i}/title"));
+            let external = self.get_property_flag(&format!("track-list/{i}/external"));
+            let codec = self.get_property_string(&format!("track-list/{i}/codec"));
+            let label = lang.unwrap_or_else(|| format!("#{id}"));
+            let hint = title.unwrap_or_else(|| {
+                if external {
+                    "外挂字幕 · 点击切换".to_string()
+                } else if let Some(c) = codec {
+                    format!("{c} · 点击切换")
+                } else {
+                    "点击切换".to_string()
+                }
+            });
+            let selected = self.get_property_flag(&format!("track-list/{i}/selected"));
+            out.push((id, label, hint, selected));
+        }
+        out
+    }
+
+    /// (value, hint) for the media page track rows.
+    fn track_label(&self, kind: &str) -> (String, String) {
+        let tracks = self.tracks(kind);
+        if tracks.is_empty() {
+            return ("无".to_string(), "当前视频没有此轨道".to_string());
+        }
+        match tracks.iter().find(|t| t.3) {
+            Some(t) => (t.1.clone(), t.2.clone()),
+            None => ("未选".to_string(), "点击选择".to_string()),
+        }
+    }
+
+    fn cycle_track(&mut self, kind: &str) {
+        let tracks = self.tracks(kind);
+        if tracks.is_empty() {
+            return;
+        }
+        let cur = tracks.iter().position(|t| t.3);
+        let next = match cur {
+            Some(i) => &tracks[(i + 1) % tracks.len()],
+            None => &tracks[0],
+        };
+        let prop = if kind == "sub" { "sid" } else { "aid" };
+        self.command(&format!("set {prop} {}", next.0));
+        if kind == "sub" && !self.settings.subtitle_enabled {
+            // Picking a track implies wanting to see it.
+            self.settings.subtitle_enabled = true;
+            self.set_property_flag("sub-visibility", true);
+            self.save_settings();
+        }
+        self.log(&format!("{kind} track -> {} ({})", next.0, next.1));
+    }
+
+    fn toggle_subtitles(&mut self) {
+        self.settings.subtitle_enabled = !self.settings.subtitle_enabled;
+        self.set_property_flag("sub-visibility", self.settings.subtitle_enabled);
+        self.save_settings();
+        self.log(&format!("subtitles={}", self.settings.subtitle_enabled));
+    }
+
+    fn toggle_magnifier(&mut self) {
+        self.magnifier_enabled = !self.magnifier_enabled;
+        if self.magnifier_enabled {
+            // Lens needs a backdrop even while paused / UI hidden.
+            self.last_backdrop_capture = None;
+            self.sync_magnifier(true);
+            if self.current_file.is_some() && self.get_property_flag("pause") {
+                self.render_frame_forced();
+            }
+        } else if let Some(panel) = &self.panel_magnifier {
+            panel.set_opacity(0.0);
+            panel.set_visible(false);
+            self.commit_dcomp("magnifier off");
+        }
+        self.log(&format!("magnifier={}", self.magnifier_enabled));
+        self.redraw_ui();
+    }
+
+    /// Position/size the lens panel at the pointer and redraw
+    /// it. Mouse-move calls are throttled to ~8 ms (offset and
+    /// redraw move together, so the magnified region never
+    /// lags the rim); `force` bypasses the throttle (toggle,
+    /// slider, relayout). Cost is one shader pass over the
+    /// lens area sampling the existing sharp backdrop — no
+    /// extra capture; backdrop refresh stays on the verified
+    /// 12 ms path.
+    fn sync_magnifier(&mut self, force: bool) {
+        if !self.magnifier_enabled {
+            return;
+        }
+        if !force {
+            if let Some(at) = self.last_magnifier_draw {
+                if at.elapsed() < std::time::Duration::from_millis(8) {
+                    return;
+                }
+            }
+        }
+        // Quantize to 4px steps: slider drags then resize the
+        // swap chain / shader target in steps, not per pixel.
+        let d = (ui::magnifier_diameter(
+            self.settings.magnifier_size, self.scale,
+            self.width as f32, self.height as f32) / 4.0).round() * 4.0;
+        let (mx, my) = (
+            self.last_mouse.0.clamp(0, self.width as i32),
+            self.last_mouse.1.clamp(0, self.height as i32),
+        );
+        let rect = ui::Rect::new(mx as f32 - d / 2.0, my as f32 - d / 2.0, d, d);
+        self.magnifier_rect = rect;
+        let mut resize_err = None;
+        if let Some(panel) = &mut self.panel_magnifier {
+            if let Err(e) = panel.resize(rect) {
+                resize_err = Some(e.to_string());
+            }
+            panel.set_offset(rect.x, rect.y);
+            panel.set_opacity(1.0);
+            panel.set_visible(true);
+        }
+        if let Some(e) = resize_err {
+            self.log(&format!("magnifier resize failed: {e}"));
+        }
+        self.commit_dcomp("magnifier move");
+        self.last_magnifier_draw = Some(Instant::now());
+        if let (Some(glass), Some(panel)) = (&self.glass, &self.panel_magnifier) {
+            let snap = self.snapshot();
+            glass.draw_magnifier(panel, rect, &snap);
+        }
+    }
+
     /// Enable/disable the sidebar (Tab / L / control button /
     /// menu / sidebar X). Enabled does NOT mean on screen:
     /// it pops out only at the right edge (edge-reveal model).
@@ -3705,6 +3910,8 @@ impl App {
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
             (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
             (1,5)=>Some((50.0,100.0,s.glass_render_scale*100.0)),
+            (2,6)=>Some((160.0,1600.0,s.magnifier_size)),
+            (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
             _=>None,
         }
     }
@@ -3780,6 +3987,8 @@ impl App {
                 (1,3)=>self.settings.glass_refraction=v/100.0,
                 (1,4)=>self.settings.glass_dispersion=v/100.0,
                 (1,5)=>{self.settings.glass_render_scale=v/100.0;self.refresh_backdrop_now();}
+                (2,6)=>{self.settings.magnifier_size=v;self.sync_magnifier(true);}
+                (2,7)=>{self.settings.magnifier_zoom=v;}
                 _=>{}
             }
             self.save_settings();
@@ -3795,9 +4004,30 @@ impl App {
             if row == ui::GLASS_ENTRY_ROW {
                 self.settings_page = 1;
                 self.redraw_settings();
+            } else if row == ui::MEDIA_ENTRY_ROW {
+                self.settings_page = 2;
+                self.redraw_settings();
             } else {
                 self.settings_row_activate(row);
             }
+            return;
+        }
+        if self.settings_page == 2 {
+            match row {
+                ui::MEDIA_BACK_ROW => self.settings_page = 0,
+                ui::MEDIA_SUB_TOGGLE_ROW => self.toggle_subtitles(),
+                ui::MEDIA_SUB_TRACK_ROW => self.cycle_track("sub"),
+                ui::MEDIA_AUDIO_TRACK_ROW => self.cycle_track("audio"),
+                ui::MEDIA_MAG_TOGGLE_ROW => self.toggle_magnifier(),
+                ui::MEDIA_MAG_SHAPE_ROW => {
+                    self.settings.magnifier_square = !self.settings.magnifier_square;
+                    self.save_settings();
+                    self.sync_magnifier(true);
+                }
+                _ => return,
+            }
+            self.redraw_settings();
+            self.redraw_ui();
             return;
         }
         match row {
@@ -3876,6 +4106,19 @@ impl App {
     fn set_slider(&mut self, row: usize, panel: ui::Rect, px: f32) {
         let track = ui::slider_track(panel, row, self.scale);
         let f = ui::track_fraction(track, px) as f64;
+        if self.settings_page == 2 {
+            match row {
+                ui::MEDIA_MAG_SIZE_ROW => {
+                    self.settings.magnifier_size = 160.0 + 1440.0 * f;
+                    self.sync_magnifier(true);
+                }
+                ui::MEDIA_MAG_ZOOM_ROW => {
+                    self.settings.magnifier_zoom = 1.5 + 2.5 * f;
+                }
+                _ => {}
+            }
+            return;
+        }
         match row {
             ui::GLASS_SLIDER_ROW => {
                 self.settings.glass_opacity = ui::glass_opacity_at(panel, px, self.scale);
@@ -4240,6 +4483,11 @@ impl App {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.last_mouse = (x, y);
+        // Magnifier follows before every early return below
+        // (autohide-away / autoscroll), throttled inside.
+        if self.magnifier_enabled && self.popup_open().is_none() {
+            self.sync_magnifier(false);
+        }
         // Modal popup: hover is the popup's. No UI wake, no
         // control highlight, no drag of any kind.
         if self.popup_open().is_some() {
@@ -5224,6 +5472,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // exemption (build-new 6) cannot keep re-arming
             // the hide timer from a stale panel position.
             app.last_mouse = (-10000, -10000);
+            if let Some(panel) = &app.panel_magnifier {
+                panel.set_visible(false);
+            }
             app.set_sidebar_revealed(false, "mouse leave");
             app.set_window_revealed(false, "mouse leave");
             LRESULT(0)
@@ -5505,7 +5756,8 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.set_settings_open(false, "close button");
                         }
                         ui::ClickRoute::Settings(Some(row))
-                            if app.settings_page == 1 && ui::is_slider_row(row) => {
+                            if (app.settings_page == 1 && ui::is_slider_row(row))
+                                || (app.settings_page == 2 && ui::is_media_slider_row(row)) => {
                             app.slider_drag = Some(row);
                             app.set_slider(row, local, x as f32);
                             app.redraw_settings();

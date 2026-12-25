@@ -140,6 +140,16 @@ pub struct UiSnapshot<'a> {
     pub scale: f32,
     /// Window is maximized: window button shows the restore glyph.
     pub maximized: bool,
+    /// Media page (build-new 16): subtitle/audio state + lens.
+    pub subtitle_enabled: bool,
+    pub subtitle_label: String,
+    pub subtitle_hint: String,
+    pub audio_label: String,
+    pub audio_hint: String,
+    pub magnifier_enabled: bool,
+    pub magnifier_square: bool,
+    pub magnifier_size: f64,
+    pub magnifier_zoom: f64,
 }
 
 impl UiSnapshot<'_> {
@@ -713,6 +723,101 @@ impl GlassRenderer {
             r.inset(inset, inset), (radius - inset).max(0.0), white(0.20), 1.0 * s);
     }
 
+
+    /// Magnifier lens (build-new 16): clear magnified sharp
+    /// backdrop inside a glass rim (refraction + dispersion,
+    /// same shader family as the panels). `rect` is the lens
+    /// in client px; the panel swap chain is exactly that
+    /// size, drawn in local coords. Fallback (no shader):
+    /// D2D scaled sharp region clipped to the lens shape.
+    pub fn draw_magnifier(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let local = Rect::new(1.0, 1.0, (rect.w - 2.0).max(1.0), (rect.h - 2.0).max(1.0));
+        let radius = if snap.magnifier_square { 28.0 * s } else { local.w.min(local.h) / 2.0 };
+        let mut drawn = false;
+        {
+            let slot = self.backdrop.borrow();
+            if let Some(bd) = slot.as_ref() {
+                let mut fx = self.fx.borrow_mut();
+                if let Some(fx) = fx.as_mut() {
+                    let params = GlassParams {
+                        client: [rect.x, rect.y, rect.w, rect.h],
+                        shape: [local.x, local.y, local.w, local.h],
+                        frame_radius_unit: [bd.src_w as f32, bd.src_h as f32, radius, s],
+                        look: [
+                            snap.magnifier_zoom as f32,
+                            0.0,
+                            snap.glass_refraction as f32,
+                            snap.glass_dispersion as f32,
+                        ],
+                    };
+                    if let Some(bitmap) = fx.render_magnifier(&self.d2d, &bd.sharp.srv, &params) {
+                        unsafe {
+                            self.d2d.DrawBitmap(
+                                &bitmap,
+                                Some(&d2d_rect(Rect::new(0.0, 0.0, rect.w.ceil(), rect.h.ceil()))),
+                                1.0,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                            drawn = self.d2d.Flush(None, None).is_ok();
+                        }
+                    }
+                }
+                if !drawn {
+                    // Fallback: scaled sharp region, shape-clipped.
+                    let zoom = snap.magnifier_zoom.max(1.01) as f32;
+                    let down = bd.src_h as f32 / bd.sharp_rows.max(1) as f32;
+                    let cx = (rect.x + rect.w / 2.0) / down;
+                    let cy = (rect.y + rect.h / 2.0) / down;
+                    let sw = rect.w / zoom / down;
+                    let sh = rect.h / zoom / down;
+                    let src = Rect::new(cx - sw / 2.0, cy - sh / 2.0, sw, sh);
+                    unsafe {
+                        let geo: Option<ID2D1Geometry> = self
+                            .d2d_factory
+                            .CreateRoundedRectangleGeometry(&rounded(local, radius))
+                            .ok()
+                            .and_then(|g| g.cast().ok());
+                        let params = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: d2d_rect(local),
+                            geometricMask: std::mem::ManuallyDrop::new(geo),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: windows_numerics::Matrix3x2 {
+                                M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0,
+                            },
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.d2d.PushLayer(&params, None::<&windows::Win32::Graphics::Direct2D::ID2D1Layer>);
+                        drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+                        windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
+                            &self.d2d, &bd.sharp.bitmap,
+                            Some(&d2d_rect(local)),
+                            1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&d2d_rect(src)),
+                        );
+                        self.d2d.PopLayer();
+                    }
+                    drawn = true;
+                }
+            }
+        }
+        if drawn {
+            // Hairline rim over the shader edge (same single
+            // concentric stroke as the fallback glass).
+            let inset = 0.5 * s;
+            self.stroke_rounded(
+                local.inset(inset, inset), (radius - inset).max(0.0), white(0.35), 1.0 * s);
+        }
+        self.end(panel);
+    }
 
     fn button_bg_dark(&self, r: Rect, hit: Hit, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
@@ -1396,8 +1501,12 @@ impl GlassRenderer {
         self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         self.text_shadowed(
-            if snap.settings_page == 1 { "玻璃外观" } else { "设置" },
-            Rect::new(20.0 * s, 6.0 * s, 120.0 * s, 36.0 * s),
+            match snap.settings_page {
+                1 => "玻璃外观",
+                2 => "字幕·音轨·放大镜",
+                _ => "设置",
+            },
+            Rect::new(20.0 * s, 6.0 * s, 220.0 * s, 36.0 * s),
             &fmt.title,
             fg,
             s,
@@ -1430,6 +1539,7 @@ impl GlassRenderer {
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }
             }, "点击切换 · 中键输入"),
             ("玻璃外观", "›".to_string(), "深色底·磨砂·折射·色散"),
+            ("字幕·音轨·放大镜", "›".to_string(), "轨道切换·中键放大镜"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
         let glass_rows: [(&str, String, &str); 7] = [
@@ -1441,8 +1551,21 @@ impl GlassRenderer {
             ("渲染分辨率", pct(snap.glass_render_scale), "50% 流畅 · 100% 原生 · 中键输入"),
             ("恢复默认", "重置".to_string(), "仅玻璃外观"),
         ];
-        let rows: &[(&str, String, &str)] =
-            if snap.settings_page == 1 { &glass_rows } else { &main_rows };
+        let media_rows: [(&str, String, &str); 8] = [
+            ("返回", "‹".to_string(), "回到设置"),
+            ("字幕", if snap.subtitle_enabled { "开".into() } else { "关".into() }, "外挂字幕自动加载"),
+            ("字幕轨道", snap.subtitle_label.clone(), &snap.subtitle_hint),
+            ("音轨", snap.audio_label.clone(), &snap.audio_hint),
+            ("放大镜", if snap.magnifier_enabled { "开".into() } else { "关".into() }, "视频区中键开关"),
+            ("放大镜形状", if snap.magnifier_square { "正方形".into() } else { "圆形".into() }, "点击切换"),
+            ("放大镜大小", format!("{:.0}", snap.magnifier_size), "拖动滑块 · 中键输入"),
+            ("放大倍率", format!("{:.1}x", snap.magnifier_zoom), "拖动滑块 · 中键输入"),
+        ];
+        let rows: &[(&str, String, &str)] = match snap.settings_page {
+            1 => &glass_rows,
+            2 => &media_rows,
+            _ => &main_rows,
+        };
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
             let row = ui::settings_row_rect(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
@@ -1465,16 +1588,19 @@ impl GlassRenderer {
             let editing = snap.settings_edit.filter(|(pg,r,_,_)| *pg==snap.settings_page && *r==i);
             let value = if let Some((_,_,txt,_))=editing { format!("{txt}|") } else { value.clone() };
             let edit_selected = editing.map(|(_,_,_,sel)| sel).unwrap_or(false);
-            if snap.settings_page == 1 && ui::is_slider_row(i) {
+            if (snap.settings_page == 1 && ui::is_slider_row(i))
+                || (snap.settings_page == 2 && ui::is_media_slider_row(i)) {
                 // Slider instead of value pill: track + fill + knob,
                 // geometry shared with drag via ui::glass_slider_track.
                 let track = ui::slider_track(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
                 let cy = track.y + track.h / 2.0;
-                let frac = match i {
-                    ui::REFRACTION_SLIDER_ROW => snap.glass_refraction / 2.0,
-                    ui::DISPERSION_SLIDER_ROW => snap.glass_dispersion,
-                    ui::FROST_SLIDER_ROW => snap.glass_frost,
-                    ui::RENDER_SCALE_SLIDER_ROW => (snap.glass_render_scale - 0.5) / 0.5,
+                let frac = match (snap.settings_page, i) {
+                    (2, ui::MEDIA_MAG_SIZE_ROW) => (snap.magnifier_size - 160.0) / 1440.0,
+                    (2, ui::MEDIA_MAG_ZOOM_ROW) => (snap.magnifier_zoom - 1.5) / 2.5,
+                    (_, ui::REFRACTION_SLIDER_ROW) => snap.glass_refraction / 2.0,
+                    (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
+                    (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
+                    (_, ui::RENDER_SCALE_SLIDER_ROW) => (snap.glass_render_scale - 0.5) / 0.5,
                     _ => snap.glass_opacity / 0.95,
                 }.clamp(0.0, 1.0) as f32;
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s, white(0.22));
@@ -1680,7 +1806,7 @@ impl GlassRenderer {
             ("打开文件…".into(), "Ctrl+O".into()),
             ("上一个".into(), String::new()),
             ("下一个".into(), String::new()),
-            (if snap.sidebar_visible { "关闭侧边栏".into() } else { "开启侧边栏（边缘弹出）".into() }, "Tab".into()),
+            (if snap.magnifier_enabled { "关闭放大镜".into() } else { "开启放大镜".into() }, "中键".into()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
             ("AMD 插帧 amf_frc".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
             ("播放模式".into(), snap.playback_mode.label().into()),

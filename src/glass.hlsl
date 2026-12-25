@@ -110,3 +110,42 @@ float4 PSMain(VSOut i) : SV_Target {
 
     return float4(g * mask, mask); // premultiplied alpha
 }
+
+// Magnifier lens (build-new 16): same SDF/rim/dispersion
+// language as the glass panels, but the interior is a clear
+// magnified sample of the sharp texture (no blur/tint/dim).
+// look = zoom, unused, refraction, dispersion. shape is the
+// lens in panel px; radius = w/2 makes it a circle, a small
+// radius a rounded square.
+float4 PSMagnifier(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    float d = sdf(p);
+    float mask = saturate(0.5 - d);
+    if (mask <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(sdf(p + float2(1, 0)) - sdf(p - float2(1, 0)),
+                      sdf(p + float2(0, 1)) - sdf(p - float2(0, 1)));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float u = frame_radius_unit.w;
+    float band = min(40.0 * u, 0.5 * min(shape.z, shape.w));
+    float e = saturate(1.0 + min(d, 0.0) / band);
+    float zoom = max(look.x, 1.01);
+    float2 center_local = shape.xy + 0.5 * shape.zw;
+    float2 center = client.xy + center_local;
+    // Rim refraction: sample pulled inward near the edge,
+    // exactly like the glass lens bend, scaled into the
+    // magnified source space.
+    float2 bend = n * (0.6 * band * e * e * look.z) / zoom;
+    float2 q = center + (p - center_local) / zoom - bend;
+    float3 g = sharp.SampleLevel(samp, q / frame_radius_unit.xy, 0).rgb;
+    // Dispersion: red/blue split along the rim normal.
+    float2 spread = n * (band * 0.18 * look.w * e * e) / zoom;
+    g.r = sharp.SampleLevel(samp, (q + spread) / frame_radius_unit.xy, 0).r;
+    g.b = sharp.SampleLevel(samp, (q - spread) / frame_radius_unit.xy, 0).b;
+    // Rim shading + directional light, same as glass panels.
+    g *= 1.0 - 0.10 * e * e;
+    float f = dot(n, float2(-0.6, -0.8));
+    float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
+    float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));
+    g = saturate(g + lit * (0.75 * rim + 0.08 * e * e * e * e));
+    return float4(g * mask, mask);
+}

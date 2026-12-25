@@ -7,7 +7,9 @@
 //! - Left double click: fullscreen toggle; the first click's pause
 //!   toggle is undone so playback state does not flip twice.
 //! - Right click on video: context menu.
-//! - Middle click / Space: pause toggle.
+//! - Middle click on video: magnifier toggle (build-new 16;
+//!   sidebar middle-click autoscroll is handled before this).
+//! - Space: pause toggle.
 //! - Dragging beyond MOVE_TOLERANCE_PX moves the window instead
 //!   (windowed) and cancels the click.
 //!
@@ -39,6 +41,7 @@ pub struct Press {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
     TogglePause,
+    ToggleMagnifier,
     ContextMenu,
     /// Dragged too far or otherwise not a click: do nothing.
     Ignored,
@@ -56,7 +59,8 @@ pub fn classify(press: Press) -> Gesture {
         return Gesture::Ignored;
     }
     match press.button {
-        Button::Left | Button::Middle => Gesture::TogglePause,
+        Button::Left => Gesture::TogglePause,
+        Button::Middle => Gesture::ToggleMagnifier,
         Button::Right => Gesture::ContextMenu,
     }
 }
@@ -116,8 +120,8 @@ mod tests {
 
 
     #[test]
-    fn middle_click_pauses() {
-        assert_eq!(classify(press(Button::Middle, 100, 0, 0)), Gesture::TogglePause);
+    fn middle_click_toggles_magnifier() {
+        assert_eq!(classify(press(Button::Middle, 100, 0, 0)), Gesture::ToggleMagnifier);
     }
 
     #[test]
