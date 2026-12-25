@@ -5,6 +5,7 @@ on:
     branches: [倍速重构]
   workflow_dispatch:
 
+# build-new 13: exe-only (icon embedded via winres).
 # build-new 5: exe-only. The patched libmpv + dependency DLLs
 # from build-new 4 are reused as-is (user keeps them next to
 # the exe); CI no longer rebuilds libmpv. Artifact = exe +
@@ -28,7 +29,7 @@ jobs:
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-new-12
+          GV_BUILD_ID: build-new-13
 
       - name: Assemble exe-only package
         shell: pwsh
