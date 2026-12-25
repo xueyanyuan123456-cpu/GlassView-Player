@@ -149,7 +149,7 @@ jobs:
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-new-3
+          GV_BUILD_ID: build-new-4
 
       - name: Assemble portable package
         shell: pwsh
