@@ -2,17 +2,16 @@
 //! DirectComposition swap chains, animated with IDCompositionAnimation
 //! (compositor thread, refresh-rate driven — no per-frame timers).
 //!
-//! Glass material: unified modernz dark liquid glass on EVERY
-//! surface (control bar, sidebar, settings, menu, capsule, star,
-//! window buttons, stats): tint #17181C over a D2D backdrop blur
-//! sampled from the video frame (build #28 path; the #29 D3D11
-//! glass shader was removed - performance bug, no visible gain).
-//! The glass-opacity slider drives tint alpha on all surfaces at
-//! once. Panel radius 34, margin 20 (modernz geometry). All
+//! Glass material: ModernGlass-style shader (glass_shader.rs) over
+//! a blurred backdrop of the video; the glass-opacity slider drives
+//! the tint on all surfaces. The D2D tint fill remains as fallback.
+//! All
 //! sizes are physical pixels; base sizes multiply by
 //! `UiSnapshot::scale`.
 
 use crate::gesture::format_time;
+use crate::glass_shader::{shared_texture, GlassFx, GlassParams, SharedTexture};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use crate::ui::{self, Hit, PlaylistItem, Rect};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -27,7 +26,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
     D2D1_ROUNDED_RECT,
 };
@@ -190,17 +189,17 @@ struct TextFormats {
 }
 
 struct Backdrop {
-    /// Blurred frame at 1/DOWN resolution.
-    bitmap: ID2D1Bitmap1,
-    /// Unblurred quarter-res intermediate, reused per capture.
+    /// Blurred frame, BACKDROP_ROWS high (sampled by the shader).
+    blurred: SharedTexture,
+    /// Unblurred downscale, reused per capture.
     scratch: ID2D1Bitmap1,
     src_w: u32,
     src_h: u32,
 }
 
-/// Backdrop downscale factor: quarter res + Gaussian stddev 6
-/// ~= 24px full-res frost at a fraction of the GPU cost.
-const BACKDROP_DOWN: f32 = 4.0;
+/// ModernGlass look: a fixed 270 rows with Gaussian sigma 3, so the
+/// frost is the same at any window size.
+const BACKDROP_ROWS: u32 = 270;
 
 pub struct GlassRenderer {
     log_path: std::path::PathBuf,
@@ -219,6 +218,8 @@ pub struct GlassRenderer {
     /// themselves. None until the first capture (tint-only
     /// fallback, alpha floor keeps text readable).
     backdrop: std::cell::RefCell<Option<Backdrop>>,
+    device: ID3D11Device,
+    fx: std::cell::RefCell<Option<GlassFx>>,
     thumb_bitmaps: std::cell::RefCell<(
         std::collections::HashMap<std::path::PathBuf, windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
         std::collections::VecDeque<std::path::PathBuf>,
@@ -233,6 +234,14 @@ impl GlassRenderer {
             let d2d_device = factory.CreateDevice(dxgi_device)?;
             let d2d = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let device: ID3D11Device = dxgi_device.cast()?;
+            let fx = match GlassFx::new(&device) {
+                Ok(fx) => Some(fx),
+                Err(e) => {
+                    append_log(&log_path, &format!("glass shader unavailable: {e}"));
+                    None
+                }
+            };
             let renderer = Self {
                 log_path,
                 d2d_factory: factory,
@@ -241,6 +250,8 @@ impl GlassRenderer {
                 dwrite,
                 formats: std::cell::RefCell::new(None),
                 backdrop: std::cell::RefCell::new(None),
+                device,
+                fx: std::cell::RefCell::new(fx),
                 thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
             };
             // Fail fast at startup if text formats cannot be created.
@@ -411,8 +422,8 @@ impl GlassRenderer {
         if src_w < 8 || src_h < 8 {
             return false;
         }
-        let qw = ((src_w as f32 / BACKDROP_DOWN) as u32).max(2);
-        let qh = ((src_h as f32 / BACKDROP_DOWN) as u32).max(2);
+        let qh = BACKDROP_ROWS.min(src_h);
+        let qw = ((src_w as u64 * qh as u64 / src_h as u64) as u32).max(2);
         unsafe {
             let surface: IDXGISurface = match back_buffer.cast() {
                 Ok(s) => s,
@@ -444,24 +455,27 @@ impl GlassRenderer {
                     ..src_props
                 };
                 let size = D2D_SIZE_U { width: qw, height: qh };
-                let (Ok(scratch), Ok(bitmap)) = (
+                let (Ok(scratch), Ok(blurred)) = (
                     self.d2d.CreateBitmap(size, None, 0, &tgt_props),
-                    self.d2d.CreateBitmap(size, None, 0, &tgt_props),
+                    shared_texture(&self.device, &self.d2d, qw, qh, D2D1_BITMAP_OPTIONS_TARGET),
                 ) else {
-                    self.log_once("backdrop: quarter bitmap creation failed".into());
+                    self.log_once("backdrop: bitmap creation failed".into());
                     return false;
                 };
-                *slot = Some(Backdrop { bitmap, scratch, src_w, src_h });
+                *slot = Some(Backdrop { blurred, scratch, src_w, src_h });
             }
             let bd = slot.as_ref().unwrap();
             // 1) Downscale frame -> scratch.
             self.d2d.SetTarget(&bd.scratch);
             self.d2d.BeginDraw();
             self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 1.0)));
-            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
-                &self.d2d, &src,
+            self.d2d.DrawBitmap(
+                &src,
                 Some(&d2d_rect(Rect::new(0.0, 0.0, qw as f32, qh as f32))),
-                1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None,
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
             );
             if self.d2d.EndDraw(None, None).is_err() {
                 self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
@@ -476,7 +490,7 @@ impl GlassRenderer {
                 }
             };
             effect.SetInput(0, &bd.scratch, true);
-            let stddev = 6.0f32;
+            let stddev = 3.0f32;
             let _ = effect.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                 D2D1_PROPERTY_TYPE_FLOAT,
@@ -488,7 +502,7 @@ impl GlassRenderer {
                 D2D1_PROPERTY_TYPE_ENUM,
                 &border.to_ne_bytes(),
             );
-            self.d2d.SetTarget(&bd.bitmap);
+            self.d2d.SetTarget(&bd.blurred.bitmap);
             self.d2d.BeginDraw();
             self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 1.0)));
             let Ok(output) = effect.GetOutput() else {
@@ -516,13 +530,9 @@ impl GlassRenderer {
         if bd.src_w == 0 || bd.src_h == 0 {
             return;
         }
-        // Source region in quarter-res backdrop coordinates.
-        let src = Rect::new(
-            client.x / BACKDROP_DOWN,
-            client.y / BACKDROP_DOWN,
-            client.w / BACKDROP_DOWN,
-            client.h / BACKDROP_DOWN,
-        );
+        // Source region in backdrop coordinates.
+        let down = bd.src_h as f32 / BACKDROP_ROWS.min(bd.src_h) as f32;
+        let src = Rect::new(client.x / down, client.y / down, client.w / down, client.h / down);
         unsafe {
             let geo: Option<ID2D1Geometry> = self
                 .d2d_factory
@@ -545,13 +555,50 @@ impl GlassRenderer {
             // (ManuallyDrop would leak one COM ref per redraw).
             drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
-                &self.d2d, &bd.bitmap,
+                &self.d2d, &bd.blurred.bitmap,
                 Some(&d2d_rect(local)),
                 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 Some(&d2d_rect(src)),
             );
             self.d2d.PopLayer();
         }
+    }
+
+    /// Shader glass (refraction, rim light). False when the shader
+    /// or the backdrop is unavailable.
+    fn draw_liquid_glass(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) -> bool {
+        let slot = self.backdrop.borrow();
+        let Some(bd) = slot.as_ref() else { return false };
+        let mut fx = self.fx.borrow_mut();
+        let Some(fx) = fx.as_mut() else { return false };
+        // Sidebar, settings, menu and stats are frostier.
+        let frost = if r.h > 200.0 * scale { 1.0 } else { 0.0 };
+        let params = GlassParams {
+            client: [client.x, client.y, client.w, client.h],
+            shape: [r.x, r.y, r.w, r.h],
+            frame_radius_unit: [bd.src_w as f32, bd.src_h as f32, radius, scale],
+            look: [opacity.clamp(0.05, 0.95) as f32, frost, 0.0, 0.0],
+        };
+        let Some(bitmap) = fx.render(&self.d2d, &bd.blurred.srv, &params) else {
+            self.log_once("glass: shader pass failed".into());
+            return false;
+        };
+        let dest = Rect::new(0.0, 0.0, client.w.ceil(), client.h.ceil());
+        unsafe {
+            self.d2d.DrawBitmap(
+                &bitmap,
+                Some(&d2d_rect(dest)),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            // Same-sized panels reuse the texture: submit now.
+            if self.d2d.Flush(None, None).is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Unified modernz dark glass, ONE geometry layer: blurred
@@ -565,6 +612,9 @@ impl GlassRenderer {
     /// below uses exactly `r` / `radius`.
     fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) {
         let s = ui::sane_scale(scale);
+        if self.draw_liquid_glass(client, r, radius, s, opacity) {
+            return;
+        }
         self.draw_backdrop(client, r, radius);
         let a = ui::glass_tint_alpha(opacity);
         // Top stop lightened (sheen), bottom stop deeper tint.
