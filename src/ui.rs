@@ -55,7 +55,7 @@ pub struct Layout {
 }
 
 // Base sizes at scale 1.0 (modernz: panel_margin 20, panel_radius 34).
-pub const CONTROL_BAR_H: f32 = 116.0; // modernz 3-row panel, tightened to plugin proportions
+pub const CONTROL_BAR_H: f32 = 120.0; // modernz 3-row panel, tightened to plugin proportions
 pub const PANEL_MARGIN: f32 = 20.0;
 pub const SIDEBAR_TOP: f32 = 76.0; // margin + capsule 40 + 16 gap
 pub const SIDEBAR_BOTTOM_GAP: f32 = 148.0; // margin + bar 116 + 12 gap
@@ -193,7 +193,10 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
         (time_right.x - 10.0 * s - time_left.right() - 10.0 * s).max(0.0),
         28.0 * s,
     );
-    let btn_cy = bar.y + 90.0 * s;
+    // Button row center: play circle (48) gets an 8pt bottom safe
+    // margin inside the 120pt bar instead of touching the edge
+    // (HIG safe-area/alignment); whole row shares this center line.
+    let btn_cy = bar.y + 88.0 * s;
     let btn = |cx: f32, size: f32| Rect::new(cx - size / 2.0, btn_cy - size / 2.0, size, size);
     let cx = bar.x + bar.w / 2.0;
     let play = btn(cx, 48.0 * s);

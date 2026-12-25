@@ -1,8 +1,8 @@
 diff --git a/audio/out/ao.c b/audio/out/ao.c
-index 4e5e9e3..1d6d317 100644
+index 4e5e9e3..98e48bd 100644
 --- a/audio/out/ao.c
 +++ b/audio/out/ao.c
-@@ -155,7 +155,11 @@ const struct m_sub_options ao_conf = {
+@@ -155,7 +155,13 @@ const struct m_sub_options ao_conf = {
      },
      .size = sizeof(OPT_BASE_STRUCT),
      .defaults = &(const OPT_BASE_STRUCT){
@@ -11,15 +11,88 @@ index 4e5e9e3..1d6d317 100644
 +        // take effect almost immediately (like browser media engines,
 +        // where stretching happens at the output stage) instead of
 +        // draining ~0.2s of audio processed at the old speed.
-+        .audio_buffer = 0.05,
++        // build-new 3: 0.05 -> 0.03, residual release hitch was still
++        // perceptible; segment timing covers what little remains.
++        .audio_buffer = 0.03,
          .audio_device = "auto",
          .audio_client_name = "mpv",
      },
 diff --git a/player/audio.c b/player/audio.c
-index 553873b..b40cf6a 100644
+index 553873b..5d1fd74 100644
 --- a/player/audio.c
 +++ b/player/audio.c
-@@ -196,7 +196,19 @@ void audio_update_volume(struct MPContext *mpctx)
+@@ -21,6 +21,7 @@
+ #include <limits.h>
+ #include <math.h>
+ #include <assert.h>
++#include <string.h>
+ 
+ #include "mpv_talloc.h"
+ 
+@@ -193,10 +194,79 @@ void audio_update_volume(struct MPContext *mpctx)
+     ao_set_gain(ao_c->ao, gain);
+ }
+ 
++
++// --- GlassView speed rework: multi-segment AO clock -------------------
++// Settle the layer stack to "now": consume elapsed output seconds from
++// the front layers, dropping drained ones. Returns total output seconds
++// still queued in old-speed layers.
++static double speed_seg_settle(struct ao_chain *ao_c)
++{
++    if (!ao_c->seg_time_ns)
++        return 0;
++    double elapsed = (mp_time_ns() - ao_c->seg_time_ns) / 1e9;
++    ao_c->seg_time_ns = mp_time_ns();
++    while (ao_c->seg_count > 0 && elapsed > 0) {
++        if (ao_c->seg_left[0] > elapsed) {
++            ao_c->seg_left[0] -= elapsed;
++            elapsed = 0;
++        } else {
++            elapsed -= ao_c->seg_left[0];
++            memmove(&ao_c->seg_speed[0], &ao_c->seg_speed[1],
++                    sizeof(double) * (ao_c->seg_count - 1));
++            memmove(&ao_c->seg_left[0], &ao_c->seg_left[1],
++                    sizeof(double) * (ao_c->seg_count - 1));
++            ao_c->seg_count--;
++        }
++    }
++    double total = 0;
++    for (int i = 0; i < ao_c->seg_count; i++)
++        total += ao_c->seg_left[i];
++    return total;
++}
++
++// Freeze the audio queued at the outgoing speed as a new back layer.
++static void speed_seg_push(struct ao_chain *ao_c, double old_speed,
++                           double ao_delay)
++{
++    double old_total = speed_seg_settle(ao_c);
++    double cur = ao_delay - old_total; // queued at outgoing speed
++    ao_c->seg_time_ns = mp_time_ns();
++    if (cur <= 0.001 || old_speed <= 0)
++        return;
++    if (ao_c->seg_count > 0 &&
++        ao_c->seg_speed[ao_c->seg_count - 1] == old_speed) {
++        ao_c->seg_left[ao_c->seg_count - 1] += cur;
++        return;
++    }
++    if (ao_c->seg_count >= 8) { // merge two oldest, keep timing ~exact
++        double a = ao_c->seg_left[0], b = ao_c->seg_left[1];
++        ao_c->seg_speed[1] = (ao_c->seg_speed[0] * a +
++                              ao_c->seg_speed[1] * b) / (a + b);
++        ao_c->seg_left[1] = a + b;
++        memmove(&ao_c->seg_speed[0], &ao_c->seg_speed[1],
++                sizeof(double) * (ao_c->seg_count - 1));
++        memmove(&ao_c->seg_left[0], &ao_c->seg_left[1],
++                sizeof(double) * (ao_c->seg_count - 1));
++        ao_c->seg_count--;
++    }
++    ao_c->seg_speed[ao_c->seg_count] = old_speed;
++    ao_c->seg_left[ao_c->seg_count] = cur;
++    ao_c->seg_count++;
++}
++
  // Call this if opts->playback_speed or mpctx->speed_factor_* change.
  void update_playback_speed(struct MPContext *mpctx)
  {
@@ -30,55 +103,55 @@ index 553873b..b40cf6a 100644
 +    // already queued in the AO was processed at the old speed and must
 +    // keep being timed at that speed until it has drained.
 +    if (mpctx->ao_chain && mpctx->ao &&
-+        new_audio_speed != mpctx->audio_speed && mpctx->audio_speed > 0) {
-+        struct ao_chain *ao_c = mpctx->ao_chain;
-+        ao_c->speed_seg_old_speed = mpctx->audio_speed;
-+        ao_c->speed_seg_queued = ao_get_delay(mpctx->ao);
-+        ao_c->speed_seg_time_ns = mp_time_ns();
-+    }
++        new_audio_speed != mpctx->audio_speed && mpctx->audio_speed > 0)
++        speed_seg_push(mpctx->ao_chain, mpctx->audio_speed,
++                       ao_get_delay(mpctx->ao));
 +    mpctx->audio_speed = new_audio_speed;
      mpctx->video_speed = mpctx->opts->playback_speed * mpctx->speed_factor_v;
  
      update_speed_filters(mpctx);
-@@ -662,7 +674,21 @@ double playing_audio_pts(struct MPContext *mpctx)
+@@ -662,7 +732,20 @@ double playing_audio_pts(struct MPContext *mpctx)
      double pts = written_audio_pts(mpctx);
      if (pts == MP_NOPTS_VALUE || !mpctx->ao)
          return pts;
 -    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
 +    double delay = ao_get_delay(mpctx->ao);
 +    struct ao_chain *ao_c = mpctx->ao_chain;
-+    if (ao_c && ao_c->speed_seg_time_ns && ao_c->speed_seg_old_speed > 0 &&
-+        ao_c->speed_seg_old_speed != mpctx->audio_speed) {
-+        double elapsed = (mp_time_ns() - ao_c->speed_seg_time_ns) / 1e9;
-+        double old_left = ao_c->speed_seg_queued - elapsed;
-+        if (old_left > 0) {
-+            old_left = MPMIN(old_left, delay);
-+            double new_part = delay - old_left;
-+            return pts - (old_left * ao_c->speed_seg_old_speed +
-+                          new_part * mpctx->audio_speed);
++    if (ao_c && ao_c->seg_count > 0) {
++        speed_seg_settle(ao_c);
++        double weighted = 0, layered = 0;
++        for (int i = 0; i < ao_c->seg_count && layered < delay; i++) {
++            double part = MPMIN(ao_c->seg_left[i], delay - layered);
++            weighted += part * ao_c->seg_speed[i];
++            layered += part;
 +        }
-+        ao_c->speed_seg_time_ns = 0; // old segment fully drained
++        weighted += (delay - layered) * mpctx->audio_speed;
++        return pts - weighted;
 +    }
 +    return pts - mpctx->audio_speed * delay;
  }
  
  // This garbage is needed for untimed AOs. These consume audio infinitely fast,
 diff --git a/player/core.h b/player/core.h
-index f0124c7..1b053c3 100644
+index f0124c7..17df21b 100644
 --- a/player/core.h
 +++ b/player/core.h
-@@ -216,6 +216,14 @@ struct ao_chain {
+@@ -216,6 +216,18 @@ struct ao_chain {
      bool untimed_throttle;
  
      bool ao_underrun;   // last known AO state
-+    // Speed-change clock segment (GlassView speed rework): audio already
-+    // queued in the AO was tempo-processed at speed_seg_old_speed; only
-+    // audio queued after the change uses the new speed. playing_audio_pts()
-+    // accounts the queued remainder at the old speed so the video timeline
-+    // stays continuous instead of dropping frames to catch up.
-+    double speed_seg_old_speed;
-+    double speed_seg_queued; // AO delay (output seconds) at change time
-+    int64_t speed_seg_time_ns;
++    // Speed-change clock segments (GlassView speed rework): the AO queue
++    // is a stack of layers, front (playing now) first. Each layer was
++    // tempo-processed at seg_speed[i] and had seg_left[i] output seconds
++    // remaining at seg_time_ns. Audio queued after the last change uses
++    // the current speed and sits behind all layers. playing_audio_pts()
++    // times every layer at its own speed, so press AND release (and rapid
++    // re-presses) keep the video timeline continuous instead of dropping
++    // frames to catch up.
++    double seg_speed[8];
++    double seg_left[8];
++    int seg_count;
++    int64_t seg_time_ns;
      bool underrun;      // for cache pause logic
  };
  
