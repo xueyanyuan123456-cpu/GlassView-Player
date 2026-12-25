@@ -255,6 +255,11 @@ struct App {
     /// REVEALED while the pointer is at the right edge / inside
     /// it. Disabled = never reveals (user spec build #24).
     sidebar_revealed: bool,
+    /// Window bar independently revealed in control auto-hide
+    /// mode (build-new 13, same model as the sidebar): pointer
+    /// in the top-right apron pops the window buttons out
+    /// without waking the control bar.
+    window_revealed: bool,
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -776,6 +781,7 @@ impl App {
             scale,
             dpi_scale,
             sidebar_revealed: false,
+            window_revealed: false,
             sidebar_grace_until: None,
             slider_drag: None,
             settings_edit: None,
@@ -1764,7 +1770,7 @@ impl App {
         let mut backdrop_captured = false;
         if (rendered || force)
             && (self.ui_visible || self.settings.sidebar_pinned
-                || self.sidebar_on_screen()
+                || self.sidebar_on_screen() || self.window_on_screen()
                 || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
                 .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
@@ -2753,6 +2759,7 @@ impl App {
     fn on_focus_lost(&mut self) {
         self.restore_cursor();
         self.set_sidebar_revealed(false, "focus lost");
+        self.set_window_revealed(false, "focus lost");
         self.stop_autoscroll();
         if let Some(kind) = self.popup_open() {
             self.close_popup(kind);
@@ -2881,6 +2888,9 @@ impl App {
             if self.current_file.is_some() {
                 if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
             }
+            if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
+        }
+        if !self.ui_visible && self.window_on_screen() {
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
         if self.sidebar_on_screen() {
@@ -3065,7 +3075,7 @@ impl App {
             glass::set_visual_offset(
                 root, self.layout.window_bar.x, self.layout.window_bar.y,
                 &self.paths.logs.join("app.log"));
-            glass::set_visual_opacity(root, if self.ui_visible { 1.0 } else { 0.0 });
+            glass::set_visual_opacity(root, if self.window_on_screen() { 1.0 } else { 0.0 });
         }
         // Single geometry source: child panels of a root stay at
         // local (0,0); only the root carries client offset. Pin
@@ -3137,8 +3147,10 @@ impl App {
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        if let Some(root) = &self.window_root {
-            glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        if !self.window_revealed {
+            if let Some(root) = &self.window_root {
+                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
         }
         if self.current_file.is_some() {
             if let Some(panel) = &self.panel_favorite {
@@ -3187,6 +3199,70 @@ impl App {
             && (self.ui_visible || self.settings.sidebar_pinned
                 || self.settings.control_autohide)
     }
+    /// Window bar counts as on screen when the UI is up, or
+    /// independently revealed in control auto-hide mode
+    /// (build-new 13: close/min/max reachable without first
+    /// waking the control bar at the bottom).
+    fn window_on_screen(&self) -> bool {
+        self.ui_visible
+            || (self.settings.control_autohide && self.window_revealed)
+    }
+    /// Fade the window bar in/out on its own (interruptible
+    /// DComp opacity, same timing as the rest of the chrome).
+    fn set_window_revealed(&mut self, revealed: bool, why: &str) {
+        if self.window_revealed == revealed {
+            return;
+        }
+        self.window_revealed = revealed;
+        if !revealed && matches!(self.hover, Hit::WinMin | Hit::WinMax | Hit::WinClose) {
+            self.hover = Hit::None;
+        }
+        // While the full UI is up the bar is already opaque;
+        // only animate when it is carrying itself.
+        if !self.ui_visible {
+            if let Some(root) = &self.window_root {
+                glass::animate(&self.dcomp_device, root, AnimProp::Opacity,
+                    if revealed { 0.0 } else { 1.0 },
+                    if revealed { 1.0 } else { 0.0 },
+                    motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+            self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
+            if revealed {
+                self.restore_cursor();
+                // Paused video produces no frames: resample the
+                // backdrop now so the glass is not frozen/black.
+                if self.current_file.is_some() && self.get_property_flag("pause") {
+                    self.last_backdrop_capture = None;
+                    self.render_frame_forced();
+                }
+                if let Some(glass) = &self.glass {
+                    let snap = self.snapshot();
+                    if let Some(panel) = &self.panel_window {
+                        glass.draw_window_controls(panel, self.layout.window_bar, &snap);
+                    }
+                }
+            }
+        }
+        self.log(&format!("window revealed={revealed} ({why})"));
+    }
+    /// Pointer-position apron reveal, evaluated on mouse move
+    /// (client + NC). Only in control auto-hide mode; normal
+    /// mode the bar follows ui_visible as before.
+    fn update_window_edge(&mut self, x: i32, y: i32) {
+        if !self.settings.control_autohide
+            || self.popup_open().is_some()
+            || self.drag_mode != DragMode::None
+            || self.press.is_some()
+        {
+            return;
+        }
+        let want = ui::window_edge_reveal(
+            x as f32, y as f32, self.layout.window_bar, self.scale);
+        if want != self.window_revealed {
+            self.set_window_revealed(want, "edge");
+        }
+    }
     /// Eye button: toggle control-bar auto-hide mode.
     /// On: UI hides, pointer to the bottom brings it back.
     /// Off: back to normal inactivity auto-hide.
@@ -3195,6 +3271,7 @@ impl App {
         self.save_settings();
         self.log(&format!("control autohide -> {}", self.settings.control_autohide));
         if self.settings.control_autohide {
+            self.update_window_edge(self.last_mouse.0, self.last_mouse.1);
             if self.in_bottom_zone(self.last_mouse.1) {
                 // Pointer is on the bar (it just clicked the
                 // eye): stay up, hide once it leaves the bottom.
@@ -3203,6 +3280,9 @@ impl App {
                 self.hide_ui();
             }
         } else {
+            // Back to ui_visible ownership; drop the independent
+            // state so re-enabling later starts clean.
+            self.window_revealed = false;
             self.show_ui();
         }
         self.redraw_ui();
@@ -3215,9 +3295,13 @@ impl App {
         self.ui_visible = false;
         // Cursor hides with the UI (user spec); any pointer
         // move wakes both (show_ui restores). WM_SETCURSOR
-        // keeps it hidden until then.
-        self.cursor_hidden = true;
-        unsafe { SetCursor(None); }
+        // keeps it hidden until then. Exception: an
+        // independently revealed window bar needs a visible
+        // pointer to aim at (build-new 13).
+        if !(self.settings.control_autohide && self.window_revealed) {
+            self.cursor_hidden = true;
+            unsafe { SetCursor(None); }
+        }
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
         let to_y = self.layout.control_bar.y + 28.0 * self.scale;
         if let Some(panel) = &self.panel_control {
@@ -3229,8 +3313,10 @@ impl App {
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        if let Some(root) = &self.window_root {
-            glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        if !(self.settings.control_autohide && self.window_revealed) {
+            if let Some(root) = &self.window_root {
+                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
         }
         if let Some(root) = self.sidebar_root.as_ref()
             .filter(|_| !self.settings.sidebar_pinned && !self.settings.control_autohide) {
@@ -3372,7 +3458,11 @@ impl App {
         // in control auto-hide mode (build-new 6).
         let sidebar_area = self.sidebar_on_screen()
             && self.layout.sidebar.contains(x, y);
-        if !self.ui_visible && !sidebar_area {
+        // Window buttons stay hittable while independently
+        // revealed in control auto-hide mode (build-new 13).
+        let window_area = self.window_on_screen()
+            && self.layout.window_bar.contains(x, y);
+        if !self.ui_visible && !sidebar_area && !window_area {
             return Hit::Video;
         }
         // Sidebar left-edge drag handle (before sidebar items).
@@ -4148,8 +4238,12 @@ impl App {
                     let _ = TrackMouseEvent(&mut tme);
                 }
                 self.update_sidebar_edge(x, y);
-                if !(self.sidebar_revealed
-                    && self.layout.sidebar.contains(x as f32, y as f32)) {
+                self.update_window_edge(x, y);
+                let in_sidebar = self.sidebar_revealed
+                    && self.layout.sidebar.contains(x as f32, y as f32);
+                let in_window = self.window_revealed
+                    && self.layout.window_bar.contains(x as f32, y as f32);
+                if !in_sidebar && !in_window {
                     return;
                 }
             }
@@ -4169,6 +4263,7 @@ impl App {
             let _ = TrackMouseEvent(&mut tme);
         }
         self.update_sidebar_edge(x, y);
+        self.update_window_edge(x, y);
         // Left-drag moves the window only when the press started
         // in the top 20% band (and never in fullscreen), once
         // past the click tolerance; the click never fires.
@@ -5038,6 +5133,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // the hide timer from a stale panel position.
             app.last_mouse = (-10000, -10000);
             app.set_sidebar_revealed(false, "mouse leave");
+            app.set_window_revealed(false, "mouse leave");
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -5069,6 +5165,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     app.show_ui();
                 }
                 app.update_sidebar_edge(pt.x, pt.y);
+                // Top/right resize border (HTTOP/HTTOPRIGHT):
+                // pointer slammed to the corner lands here with
+                // no WM_MOUSEMOVE; apron includes negative y.
+                if app.settings.control_autohide {
+                    app.restore_cursor();
+                }
+                app.update_window_edge(pt.x, pt.y);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -5435,10 +5538,16 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         };
         let class_name = wide("GlassViewPlayerWindow");
         let title = wide(&format!("GlassView Player [{BUILD_ID}] - 拖入视频开始播放"));
+        // App icon embedded by build.rs/winres as resource id 1
+        // (assets/app.ico). Class icon drives taskbar/Alt-Tab;
+        // missing resource (dev build) falls back to default.
+        let app_icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16))
+            .unwrap_or_default();
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
@@ -5476,6 +5585,10 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             Err(_) => return 1,
         };
         DragAcceptFiles(hwnd, true);
+        if !app_icon.is_invalid() {
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(app_icon.0 as isize)));
+            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(app_icon.0 as isize)));
+        }
         // Keep the DWM shadow/rounded corners on the borderless
         // window: extend the frame 1px into the client at the bottom.
         let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 1 };

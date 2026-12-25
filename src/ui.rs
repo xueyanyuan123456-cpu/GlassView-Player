@@ -672,6 +672,17 @@ pub fn sidebar_edge_reveal(
     }
 }
 
+/// Top-right window-bar reveal (build-new 13): in control
+/// auto-hide mode the window buttons pop out on their own
+/// when the pointer enters the apron around the bar (14
+/// logical px left/below, open to the top/right edges so the
+/// NC resize border counts), without waking the control bar.
+/// Leaving the apron retracts. Pure logic, unit-tested.
+pub fn window_edge_reveal(px: f32, py: f32, window_bar: Rect, scale: f32) -> bool {
+    let s = sane_scale(scale);
+    px >= window_bar.x - 14.0 * s && py <= window_bar.bottom() + 14.0 * s
+}
+
 /// Total list content height for variable row heights.
 pub fn sidebar_content_h(row_heights: &[f32]) -> f32 {
     row_heights.iter().map(|h| h.max(1.0)).sum()
@@ -1683,6 +1694,21 @@ mod tests {
         assert!(sidebar_edge_reveal(true, true, 1490.0, 400.0, 1920.0, sb, 1.0));
         assert!(!sidebar_edge_reveal(true, true, 1400.0, 400.0, 1920.0, sb, 1.0));
         assert!(!sidebar_edge_reveal(true, true, 1600.0, 900.0, 1920.0, sb, 1.0));
+    }
+
+    #[test]
+    fn window_edge_reveal_logic() {
+        // Window bar at right margin: x 1748..1880, y 20..60.
+        let wb = Rect::new(1748.0, 20.0, 132.0, 40.0);
+        // Inside bar / apron left+below / NC border (negative y): reveal.
+        assert!(window_edge_reveal(1800.0, 40.0, wb, 1.0));
+        assert!(window_edge_reveal(1735.0, 40.0, wb, 1.0));
+        assert!(window_edge_reveal(1800.0, 73.0, wb, 1.0));
+        assert!(window_edge_reveal(1919.0, -5.0, wb, 1.0));
+        // Left of apron / below apron (sidebar band): no.
+        assert!(!window_edge_reveal(1733.0, 40.0, wb, 1.0));
+        assert!(!window_edge_reveal(1800.0, 75.0, wb, 1.0));
+        assert!(!window_edge_reveal(960.0, 40.0, wb, 1.0));
     }
 
     #[test]
