@@ -753,6 +753,23 @@ impl GlassRenderer {
         self.button_bg_dark(r, hit, snap);
     }
 
+    /// Hover/press fill for wide pill buttons (speed pill,
+    /// sidebar favorites): capsule covering the whole ellipse
+    /// instead of a center disc (build-new 6). Same white
+    /// alphas as `button_bg_dark`; pressed shrinks slightly
+    /// (emil press feedback), radius stays h/2 so the fill
+    /// matches the stroked outline exactly.
+    fn pill_button_bg(&self, r: Rect, hit: Hit, snap: &UiSnapshot) {
+        let s = ui::sane_scale(snap.scale);
+        if snap.pressed == hit {
+            let inset = 1.0 * s;
+            let rr = r.inset(inset, inset);
+            self.fill_rounded(rr, rr.h / 2.0, white(0.40));
+        } else if snap.level(hit) > 0.0 {
+            self.fill_rounded(r, r.h / 2.0, white(0.30 * snap.level(hit)));
+        }
+    }
+
     fn log_once(&self, msg: String) {
         if !self.error_logged.replace(true) {
             append_log(&self.log_path, &msg);
@@ -921,10 +938,14 @@ impl GlassRenderer {
                           cx + 9.0 * s, btn_cy - 9.0 * s, fg, 2.4 * s);
             }
         });
-        self.stroke_rounded(c.speed, 16.0 * s, white(0.25), 1.0 * s);
-        self.icon_button(c.speed, Hit::Speed, snap, &|fg| {
-            self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
-        });
+        self.pill_button_bg(c.speed, Hit::Speed, snap);
+        self.stroke_rounded(c.speed, c.speed.h / 2.0, white(0.25), 1.0 * s);
+        {
+            let (cx, cy) = (c.speed.x + c.speed.w / 2.0, c.speed.y + c.speed.h / 2.0);
+            self.hover_icon(cx, cy, snap.level(Hit::Speed), s, &|fg| {
+                self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
+            });
+        }
         let cx = c.sidebar_toggle.x + c.sidebar_toggle.w / 2.0;
         self.icon_button(c.sidebar_toggle, Hit::SidebarToggle, snap, &|fg| {
             for i in -1..=1 {
@@ -996,8 +1017,8 @@ impl GlassRenderer {
         // Favorites-mode toggle (star, yellow when active).
         let fav_btn = ui::sidebar_favorites_button(
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
-        self.button_bg(fav_btn, Hit::SidebarFavorites, snap);
-        self.stroke_rounded(fav_btn, 18.0 * s, white(0.18), 1.0 * s);
+        self.pill_button_bg(fav_btn, Hit::SidebarFavorites, snap);
+        self.stroke_rounded(fav_btn, fav_btn.h / 2.0, white(0.18), 1.0 * s);
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
@@ -1672,8 +1693,10 @@ impl GlassRenderer {
     }
 
     /// Window controls: three glass circles in a pill, same material
-    /// as the capsule. Hover tints follow modernz (min green, max
-    /// yellow, close red); pressed is brighter and slightly smaller.
+    /// as the capsule. Hover fill is white for minimize/maximize
+    /// like every other button (build-new 6, user request; was
+    /// modernz green/yellow), close keeps its red; pressed is
+    /// brighter and slightly smaller.
     pub fn draw_window_controls(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
         if !self.begin(panel) {
             return;
@@ -1684,8 +1707,8 @@ impl GlassRenderer {
         let w = ui::window_control_layout(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         // (button rect, hit, hover tint)
         let buttons = [
-            (w.min, Hit::WinMin, color(0x43 as f32 / 255.0, 0xCB as f32 / 255.0, 0x44 as f32 / 255.0, 1.0)),
-            (w.max, Hit::WinMax, color(0xF8 as f32 / 255.0, 0xBC as f32 / 255.0, 0x3A as f32 / 255.0, 1.0)),
+            (w.min, Hit::WinMin, color(1.0, 1.0, 1.0, 1.0)),
+            (w.max, Hit::WinMax, color(1.0, 1.0, 1.0, 1.0)),
             (w.close, Hit::WinClose, color(0xF4 as f32 / 255.0, 0x5C as f32 / 255.0, 0x5B as f32 / 255.0, 1.0)),
         ];
         for (btn, hit, tint) in buttons {
@@ -1696,7 +1719,9 @@ impl GlassRenderer {
             let radius = if pressed { base * 0.94 } else { base * (1.0 + 0.06 * t) };
             self.fill_circle(cx, cy, radius, white(0.08 * (1.0 - t)));
             if t > 0.0 {
-                let alpha = if hit == Hit::WinClose { 0.95 } else { 0.70 };
+                // White hover at the shared button alpha
+                // (button_bg_dark 0.30); close red stays strong.
+                let alpha = if hit == Hit::WinClose { 0.95 } else { 0.30 };
                 self.fill_circle(cx, cy, radius, color(tint.r, tint.g, tint.b, alpha * t));
             }
             // No circle stroke: fill edge is the only rim

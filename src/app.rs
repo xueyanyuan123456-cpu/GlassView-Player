@@ -1731,6 +1731,7 @@ impl App {
         let mut backdrop_captured = false;
         if (rendered || force)
             && (self.ui_visible || self.settings.sidebar_pinned
+                || self.sidebar_on_screen()
                 || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
                 .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
@@ -2537,7 +2538,15 @@ impl App {
             }
             TIMER_HIDE_UI => {
                 unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
-                if self.drag_mode == DragMode::None && self.popup_open().is_none() {
+                // Hover exemption (build-new 6): pointer resting
+                // on the control bar / sidebar (or any visible
+                // glass panel) never auto-hides, in any mode.
+                // Re-arm and re-check; moving away lets the next
+                // expiry hide normally (mouse move also re-arms).
+                let hovering_panel = self.ui_visible
+                    && self.over_visible_panel(self.last_mouse.0, self.last_mouse.1);
+                if self.drag_mode == DragMode::None && self.popup_open().is_none()
+                    && !hovering_panel {
                     self.hide_ui();
                 } else {
                     // Menu/settings/drag in progress: check again
@@ -2839,7 +2848,7 @@ impl App {
             }
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
-        if self.sidebar_revealed && (self.ui_visible || self.settings.sidebar_pinned) {
+        if self.sidebar_on_screen() {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
         }
         self.redraw_settings();
@@ -2964,7 +2973,7 @@ impl App {
             };
             glass::set_visual_offset(root, x, self.layout.sidebar.y, &self.paths.logs.join("app.log"));
             glass::set_visual_opacity(
-                root, if self.sidebar_revealed && (self.ui_visible || self.settings.sidebar_pinned) { 1.0 } else { 0.0 });
+                root, if self.sidebar_on_screen() { 1.0 } else { 0.0 });
         }
         if let Some(root) = &self.window_root {
             glass::set_visual_offset(
@@ -3083,6 +3092,15 @@ impl App {
             || (self.current_file.is_some() && self.layout.favorite_btn.contains(x, y))
             || (self.sidebar_revealed && self.layout.sidebar.contains(x, y))
     }
+    /// Sidebar counts as on screen when revealed and either
+    /// the UI is up, it is pinned, or control auto-hide mode
+    /// is on (build-new 6: sidebar logic independent of the
+    /// control bar, so it can pop out while the bar is hidden).
+    fn sidebar_on_screen(&self) -> bool {
+        self.sidebar_revealed
+            && (self.ui_visible || self.settings.sidebar_pinned
+                || self.settings.control_autohide)
+    }
     /// Eye button: toggle control-bar auto-hide mode.
     /// On: UI hides, pointer to the bottom brings it back.
     /// Off: back to normal inactivity auto-hide.
@@ -3128,7 +3146,8 @@ impl App {
         if let Some(root) = &self.window_root {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
-        if let Some(root) = self.sidebar_root.as_ref().filter(|_| !self.settings.sidebar_pinned) {
+        if let Some(root) = self.sidebar_root.as_ref()
+            .filter(|_| !self.settings.sidebar_pinned && !self.settings.control_autohide) {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
@@ -3263,10 +3282,11 @@ impl App {
         if self.popup_open().is_some() {
             return Hit::None;
         }
-        let pinned_area = self.settings.sidebar_pinned
-            && self.sidebar_revealed
+        // Sidebar stays hittable while independently revealed
+        // in control auto-hide mode (build-new 6).
+        let sidebar_area = self.sidebar_on_screen()
             && self.layout.sidebar.contains(x, y);
-        if !self.ui_visible && !pinned_area {
+        if !self.ui_visible && !sidebar_area {
             return Hit::Video;
         }
         // Sidebar left-edge drag handle (before sidebar items).
@@ -3996,7 +4016,28 @@ impl App {
                 unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 700, None); }
             }
             if !self.ui_visible {
-                return;
+                // Sidebar edge reveal is independent of the
+                // control bar (build-new 6): evaluate it before
+                // bailing out, so the right edge pops the
+                // sidebar without waking the bar first. Arm
+                // WM_MOUSELEAVE too, else leaving the window
+                // would strand it revealed. Pointer inside the
+                // revealed sidebar falls through to hover/cursor
+                // handling below (still no show_ui).
+                unsafe {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                self.update_sidebar_edge(x, y);
+                if !(self.sidebar_revealed
+                    && self.layout.sidebar.contains(x as f32, y as f32)) {
+                    return;
+                }
             }
         } else {
             self.show_ui();
@@ -4836,6 +4877,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            // Pointer gone: clear last_mouse so the hover
+            // exemption (build-new 6) cannot keep re-arming
+            // the hide timer from a stale panel position.
+            app.last_mouse = (-10000, -10000);
             app.set_sidebar_revealed(false, "mouse leave");
             LRESULT(0)
         }
@@ -4941,7 +4986,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let (x, y) = mouse_pos(lparam);
                 if app.autoscroll.is_some() {
                     app.stop_autoscroll();
-                } else if app.sidebar_revealed && (app.ui_visible || app.settings.sidebar_pinned)
+                } else if app.sidebar_on_screen()
                     && app.layout.sidebar.contains(x as f32, y as f32) {
                     app.start_autoscroll(x, y);
                 } else {
