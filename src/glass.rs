@@ -973,6 +973,12 @@ impl GlassRenderer {
                 self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
             });
         }
+        // Sidebar switch active state: filled accent disc,
+        // same as the auto-hide eye (build-new 15; HIG state
+        // visible, consistent active treatment).
+        if snap.sidebar_visible {
+            self.fill_circle(c.sidebar_toggle.x + c.sidebar_toggle.w / 2.0, btn_cy, 19.0 * s, accent(0.90));
+        }
         let cx = c.sidebar_toggle.x + c.sidebar_toggle.w / 2.0;
         self.icon_button(c.sidebar_toggle, Hit::SidebarToggle, snap, &|fg| {
             for i in -1..=1 {

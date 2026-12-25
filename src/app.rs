@@ -266,6 +266,10 @@ struct App {
     /// retracting it before the user can reach it. Cleared
     /// once the pointer enters the sidebar.
     sidebar_grace_until: Option<Instant>,
+    /// One-shot favorites exception (build-new 15): sidebar
+    /// switch off, but control-bar favorites popped it out.
+    /// Cleared on retract so the right edge stays dead.
+    sidebar_temp_reveal: bool,
     /// Dragging the glass-opacity slider in settings popup.
     /// Settings slider row being dragged.
     slider_drag: Option<usize>,
@@ -789,6 +793,7 @@ impl App {
             sidebar_revealed: false,
             window_revealed: false,
             sidebar_grace_until: None,
+            sidebar_temp_reveal: false,
             slider_drag: None,
             settings_edit: None,
             last_mouse: (0, 0),
@@ -3235,7 +3240,7 @@ impl App {
     fn sidebar_on_screen(&self) -> bool {
         self.sidebar_revealed
             && (self.ui_visible || self.settings.sidebar_pinned
-                || self.settings.control_autohide)
+                || self.settings.control_autohide || self.sidebar_temp_reveal)
     }
     /// Window bar counts as on screen when the UI is up, or
     /// independently revealed in control auto-hide mode
@@ -3357,7 +3362,7 @@ impl App {
             }
         }
         if let Some(root) = self.sidebar_root.as_ref()
-            .filter(|_| !self.settings.sidebar_pinned && !self.settings.control_autohide) {
+            .filter(|_| !self.settings.sidebar_pinned && !self.settings.control_autohide && !self.sidebar_temp_reveal) {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
@@ -3373,6 +3378,7 @@ impl App {
     /// retracts when the pointer leaves; disabling retracts
     /// at once and it never appears until re-enabled.
     fn toggle_sidebar(&mut self) {
+        self.sidebar_temp_reveal = false;
         // Closing a pinned sidebar unpins it.
         self.settings.sidebar_pinned = false;
         self.settings.sidebar_visible = !self.settings.sidebar_visible;
@@ -3398,6 +3404,7 @@ impl App {
         if self.sidebar_revealed == revealed || (!revealed && self.settings.sidebar_pinned) {
             return;
         }
+        if !revealed { self.sidebar_temp_reveal = false; }
         self.sidebar_revealed = revealed;
         let shown_x = self.layout.sidebar.x;
         let hidden_x = shown_x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale;
@@ -3437,9 +3444,10 @@ impl App {
             return;
         }
         let want = ui::sidebar_edge_reveal(
-            self.settings.sidebar_visible, self.sidebar_revealed,
+            self.settings.sidebar_visible || self.sidebar_temp_reveal, self.sidebar_revealed,
             x as f32, y as f32, self.width as f32, self.layout.sidebar, self.scale);
         if want != self.sidebar_revealed {
+            if !want { self.sidebar_temp_reveal = false; }
             self.set_sidebar_revealed(want, "edge");
             self.redraw_sidebar();
         }
@@ -4124,7 +4132,8 @@ impl App {
                 Hit::SettingsButton => self.toggle_settings(),
                 Hit::Fullscreen => self.toggle_fullscreen(),
                 Hit::SidebarClose => self.toggle_sidebar(),
-                Hit::SidebarFavorites | Hit::ControlFavorites => self.toggle_favorites_mode(),
+                Hit::SidebarFavorites => self.toggle_favorites_mode(),
+                Hit::ControlFavorites => self.open_favorites_sidebar(),
                 Hit::SidebarPin => self.toggle_pin(),
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
@@ -4657,6 +4666,27 @@ impl App {
         self.redraw_ui();
     }
 
+    /// Control-bar favorites (build-new 15): always pop the
+    /// sidebar out showing favorites, like moving to the
+    /// right edge. Switch on (blue): normal reveal. Switch
+    /// off (grey): one-shot temporary exception - the switch
+    /// state does not change, and once it retracts the right
+    /// edge does not trigger it again.
+    fn open_favorites_sidebar(&mut self) {
+        if !self.favorites_mode {
+            self.toggle_favorites_mode();
+        }
+        if !self.settings.sidebar_visible {
+            self.sidebar_temp_reveal = true;
+        }
+        self.show_ui();
+        self.sidebar_grace_until =
+            Some(Instant::now() + std::time::Duration::from_millis(2000));
+        self.set_sidebar_revealed(true, "favorites");
+        self.request_thumbs();
+        self.redraw_ui();
+    }
+
     fn toggle_favorites_mode(&mut self) {
         if self.favorites_mode {
             self.favorites_mode = false;
@@ -4667,7 +4697,6 @@ impl App {
         } else {
             self.favorites_mode = true;
             self.playlist = self.favorites_items();
-            if !self.settings.sidebar_visible { self.toggle_sidebar(); }
         }
         self.gap_index = None;
         self.current_index = self.current_file.as_ref()
