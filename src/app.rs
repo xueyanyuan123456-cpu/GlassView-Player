@@ -451,11 +451,26 @@ struct MpvPlayer {
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
         unsafe {
+            if !self.handle.is_null() {
+                // build-new 17: quit first, then terminate on a
+                // detached thread. terminate_destroy waits for
+                // mpv core/audio threads; on the UI thread a
+                // stuck audio output (seen with mp3) froze the
+                // whole window on close. Process exit does not
+                // wait for this thread.
+                if let Ok(c) = CString::new("quit") {
+                    (self.loaded.api.command_string)(self.handle, c.as_ptr());
+                }
+            }
             if !self.render.is_null() {
                 (self.loaded.api.render_context_free)(self.render);
             }
             if !self.handle.is_null() {
-                (self.loaded.api.terminate_destroy)(self.handle);
+                let terminate = self.loaded.api.terminate_destroy;
+                let handle = self.handle as usize;
+                std::thread::spawn(move || {
+                    terminate(handle as *mut mpv_handle);
+                });
             }
         }
     }
@@ -2343,11 +2358,21 @@ impl App {
             y: rect.y.round() as i32,
         };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let scale = self.scale;
         if let Some(popup) = self.popup_slot(kind).as_mut() {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
             let _ = popup.panel.resize(local);
-            popup.panel.set_offset(0.0, 0.0);
-            popup.panel.set_opacity(1.0);
+            if kind == PopupKind::Settings {
+                // build-new 17: settings rises+fades on the
+                // compositor, same ease-out family as control
+                // bar/sidebar (POPOVER_MS, transform+opacity
+                // only). Close stays synchronous (no ghost).
+                popup.panel.set_offset(0.0, 14.0 * scale);
+                popup.panel.set_opacity(0.0);
+            } else {
+                popup.panel.set_offset(0.0, 0.0);
+                popup.panel.set_opacity(1.0);
+            }
             popup.panel.set_visible(true);
             unsafe {
                 let _ = SetWindowPos(
@@ -2356,6 +2381,16 @@ impl App {
                     rect.w.round() as i32, rect.h.round() as i32,
                     SWP_SHOWWINDOW | SWP_NOACTIVATE,
                 );
+            }
+        }
+        if kind == PopupKind::Settings {
+            if let Some(popup) = self.popup_ref(kind) {
+                let log = self.paths.logs.join("app.log");
+                glass::animate(&self.dcomp_device, &popup.panel.visual,
+                    AnimProp::OffsetY, 14.0 * self.scale, 0.0,
+                    motion::POPOVER_MS, &log);
+                glass::animate(&self.dcomp_device, &popup.panel.visual,
+                    AnimProp::Opacity, 0.0, 1.0, motion::POPOVER_MS, &log);
             }
         }
         self.commit_dcomp("popup open");
@@ -2452,15 +2487,14 @@ impl App {
             1 => ("open_file", false),
             2 => ("prev", false),
             3 => ("next", false),
-            4 => ("toggle_magnifier", false),
-            5 => ("cycle_speed", true),
-            6 => ("toggle_amf_frc", true),
-            7 => ("toggle_playback_mode", true),
-            8 => ("settings", false),
-            9 => ("toggle_fullscreen", false),
-            10 => ("toggle_favorite", true),
-            11 => ("toggle_favorites_mode", false),
-            12 => ("exit", false),
+            // build-new 17: magnifier/favorite/favorites entries
+            // removed from menu only; functions kept elsewhere.
+            4 => ("cycle_speed", true),
+            5 => ("toggle_amf_frc", true),
+            6 => ("toggle_playback_mode", true),
+            7 => ("settings", false),
+            8 => ("toggle_fullscreen", false),
+            9 => ("exit", false),
             _ => ("unknown", false),
         };
         if !keep_open {
@@ -2471,15 +2505,12 @@ impl App {
             1 => self.open_file_dialog(),
             2 => self.play_relative(-1),
             3 => self.play_relative(1),
-            4 => self.toggle_magnifier(),
-            5 => self.cycle_speed(),
-            6 => self.settings_row_activate(2),
-            7 => self.toggle_playback_mode(),
-            8 => self.toggle_settings(),
-            9 => self.toggle_fullscreen(),
-            10 => self.toggle_favorite_current(),
-            11 => self.toggle_favorites_mode(),
-            12 => unsafe {
+            4 => self.cycle_speed(),
+            5 => self.settings_row_activate(2),
+            6 => self.toggle_playback_mode(),
+            7 => self.toggle_settings(),
+            8 => self.toggle_fullscreen(),
+            9 => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             _ => {}
@@ -3998,15 +4029,31 @@ impl App {
     }
     fn cancel_settings_edit(&mut self){ self.settings_edit=None; self.redraw_settings(); }
 
+    /// build-new 17: sub-page slide+fade on compositor.
+    /// dir>0 entering sub-page (from right), dir<0 back.
+    fn animate_settings_page(&self, dir: f32) {
+        if let Some(popup) = self.popup_ref(PopupKind::Settings) {
+            let log = self.paths.logs.join("app.log");
+            glass::animate(&self.dcomp_device, &popup.panel.visual,
+                AnimProp::OffsetX, 18.0 * self.scale * dir, 0.0,
+                motion::POPOVER_MS, &log);
+            glass::animate(&self.dcomp_device, &popup.panel.visual,
+                AnimProp::Opacity, 0.35, 1.0, motion::POPOVER_MS, &log);
+            self.commit_dcomp("settings page");
+        }
+    }
+
     /// A click on a settings row, on whichever page is showing.
     fn settings_click(&mut self, row: usize) {
         if self.settings_page == 0 {
             if row == ui::GLASS_ENTRY_ROW {
                 self.settings_page = 1;
                 self.redraw_settings();
+                self.animate_settings_page(1.0);
             } else if row == ui::MEDIA_ENTRY_ROW {
                 self.settings_page = 2;
                 self.redraw_settings();
+                self.animate_settings_page(1.0);
             } else {
                 self.settings_row_activate(row);
             }
@@ -4026,7 +4073,9 @@ impl App {
                 }
                 _ => return,
             }
+            let back = row == ui::MEDIA_BACK_ROW;
             self.redraw_settings();
+            if back { self.animate_settings_page(-1.0); }
             self.redraw_ui();
             return;
         }
@@ -4044,7 +4093,9 @@ impl App {
             }
             _ => return,
         }
+        let back = row == ui::GLASS_BACK_ROW;
         self.redraw_settings();
+        if back { self.animate_settings_page(-1.0); }
         self.redraw_ui();
     }
 
@@ -4646,6 +4697,15 @@ impl App {
             let target = self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
                 * self.settings.wheel_scroll_multiplier as f32;
             self.set_sidebar_scroll(target, true);
+        } else if self.magnifier_enabled && delta != 0 {
+            // build-new 17: wheel over video resizes the lens
+            // steplessly (sidebar wheel above unchanged; volume
+            // wheel resumes when the lens is off).
+            let notches = delta as f64 / 120.0;
+            self.settings.magnifier_size =
+                (self.settings.magnifier_size * 1.1f64.powf(notches)).clamp(160.0, 1600.0);
+            self.save_settings();
+            self.sync_magnifier(true);
         } else if delta != 0 {
             self.adjust_volume((delta as f64 / 120.0) * 5.0);
             self.redraw_control();
@@ -5310,6 +5370,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
         }
         match msg {
+            WM_CLOSE => {
+                // build-new 17: close must never be swallowed by
+                // the modal gate; dismiss popup, then fall through
+                // to DefWindowProc which destroys the window.
+                app.close_popup(kind);
+            }
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO => {}

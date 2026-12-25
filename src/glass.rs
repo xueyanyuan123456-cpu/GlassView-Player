@@ -1806,14 +1806,11 @@ impl GlassRenderer {
             ("打开文件…".into(), "Ctrl+O".into()),
             ("上一个".into(), String::new()),
             ("下一个".into(), String::new()),
-            (if snap.magnifier_enabled { "关闭放大镜".into() } else { "开启放大镜".into() }, "中键".into()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
             ("AMD 插帧 amf_frc".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
             ("播放模式".into(), snap.playback_mode.label().into()),
             ("设置…".into(), "S".into()),
             (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, "F".into()),
-            (if snap.current_favorited { "取消收藏".into() } else { "收藏当前视频".into() }, "Ctrl+D".into()),
-            (if snap.favorites_mode { "返回文件夹".into() } else { "收藏夹".into() }, String::new()),
             ("退出".into(), String::new()),
         ];
         for (i, (label, hint)) in items.iter().enumerate() {
@@ -1839,7 +1836,7 @@ impl GlassRenderer {
                 self.text(hint, hint_rect, &fmt.small_ellipsis, hint_c);
             }
             // Separator after open-file group and before exit.
-            if i == 1 || i == 9 {
+            if i == 1 || i == 7 {
                 self.line(
                     16.0 * s,
                     y + ui::MENU_ITEM_H * s,

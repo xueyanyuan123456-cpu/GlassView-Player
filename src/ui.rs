@@ -888,7 +888,7 @@ pub fn sidebar_scroll_from_thumb_top(
 pub const MENU_W: f32 = 248.0;
 pub const MENU_ITEM_H: f32 = 40.0;
 pub const MENU_PAD: f32 = 8.0;
-pub const MENU_ITEMS: usize = 13;
+pub const MENU_ITEMS: usize = 10; // build-new 17: favorites/favorite/magnifier entries removed (functions kept)
 
 pub fn menu_height(scale: f32) -> f32 {
     (MENU_PAD * 2.0 + MENU_ITEM_H * MENU_ITEMS as f32) * sane_scale(scale)
