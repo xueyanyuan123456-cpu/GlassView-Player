@@ -315,17 +315,27 @@ impl Gpu {
             target.SetRoot(&visual).ok()?;
 
             // Static: upload once. Live: open the writer's
-            // shared textures on THIS device and sample the
-            // published slot under its keyed mutex each frame.
+            // shared textures on THIS device. Build-new 28:
+            // never sample a shared slot directly. When a new
+            // generation is published, copy it into a private
+            // texture while holding the keyed mutex, flush the
+            // copy, then release; sampling the private copy
+            // cannot race the writer overwriting the slot
+            // (build-new 27 flickered like a broken driver
+            // because Present+ReleaseSync let the writer
+            // rewrite a slot the GPU was still sampling).
             enum Views {
                 Static(ID3D11ShaderResourceView),
                 Live {
-                    views: [ID3D11ShaderResourceView; 2],
+                    textures: [ID3D11Texture2D; 2],
                     mutexes: [IDXGIKeyedMutex; 2],
                     published: Arc<AtomicUsize>,
+                    private_tex: ID3D11Texture2D,
+                    private_view: ID3D11ShaderResourceView,
+                    copied_generation: Option<usize>,
                 },
             }
-            let views = match &job.source {
+            let mut views = match &job.source {
                 Source::Static(pixels) => {
                     let mut texture = None;
                     self.device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
@@ -358,16 +368,34 @@ impl Gpu {
                         let _ = windows::Win32::Foundation::CloseHandle(handle);
                         let tex = tex.ok()?;
                         let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
-                        let mut view = None;
-                        self.device.CreateShaderResourceView(
-                            &tex, None, Some(&mut view)).ok()?;
-                        opened.push((view?, mutex));
+                        opened.push((tex, mutex));
                     }
-                    let [(v0, m0), (v1, m1)] =
+                    let [(t0, m0), (t1, m1)] =
                         <[_; 2]>::try_from(opened).ok()?;
+                    // Private copy target on this device; the
+                    // shader only ever samples this texture.
+                    let mut private_tex = None;
+                    self.device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
+                        Width: w as u32,
+                        Height: h as u32,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        ..Default::default()
+                    }, None, Some(&mut private_tex)).ok()?;
+                    let private_tex = private_tex?;
+                    let mut private_view = None;
+                    self.device.CreateShaderResourceView(
+                        &private_tex, None, Some(&mut private_view)).ok()?;
                     Views::Live {
-                        views: [v0, v1], mutexes: [m0, m1],
+                        textures: [t0, t1], mutexes: [m0, m1],
                         published: published.clone(),
+                        private_tex,
+                        private_view: private_view?,
+                        copied_generation: None,
                     }
                 }
             };
@@ -399,17 +427,35 @@ impl Gpu {
                     || pid != GetCurrentProcessId() {
                     break;
                 }
-                // Live slot acquire (key 1). Busy slot: keep
-                // the previous presented frame this tick.
-                let mut live_slot: Option<usize> = None;
-                if let Views::Live { mutexes, published, .. } = &views {
-                    let slot = published.load(Ordering::Acquire) % 2;
-                    if mutexes[slot].AcquireSync(1, 4).is_err() {
-                        if start.is_none() { return None; }
-                        std::thread::sleep(Duration::from_millis(2));
-                        continue;
+                // Live: copy only when the writer published a
+                // new generation (12 ms cadence); between
+                // publishes reuse the private texture, so the
+                // 240 Hz loop does no extra GPU work. Busy
+                // slot: keep the previous presented frame.
+                if let Views::Live {
+                    textures, mutexes, published,
+                    private_tex, copied_generation, ..
+                } = &mut views {
+                    let generation = published.load(Ordering::Acquire);
+                    if *copied_generation != Some(generation) {
+                        let slot = generation % 2;
+                        if mutexes[slot].AcquireSync(1, 4).is_err() {
+                            if start.is_none() { return None; }
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        // Copy + flush while holding the mutex:
+                        // the keyed-mutex release then orders
+                        // the writer's next overwrite after this
+                        // copy on the GPU. Sampling below reads
+                        // only the private texture, on this same
+                        // context queue after the copy.
+                        self.context.CopyResource(
+                            &*private_tex, &textures[slot]);
+                        self.context.Flush();
+                        let _ = mutexes[slot].ReleaseSync(0);
+                        *copied_generation = Some(generation);
                     }
-                    live_slot = Some(slot);
                 }
                 params.time = time;
                 c.UpdateSubresource(&self.constants, 0, None, &params as *const _ as *const _, 0, 0);
@@ -434,19 +480,17 @@ impl Gpu {
                 c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
                 let view = match &views {
                     Views::Static(v) => v.clone(),
-                    Views::Live { views, .. } =>
-                        views[live_slot.unwrap_or(0)].clone(),
+                    Views::Live { private_view, .. } =>
+                        private_view.clone(),
                 };
                 c.PSSetShaderResources(0, Some(&[Some(view)]));
                 c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
                 c.Draw(count * 6, 0);
                 // Present(1) paces this thread to the display.
-                let presented = chain.Present(1, DXGI_PRESENT(0));
-                if let (Views::Live { mutexes, .. }, Some(slot)) =
-                    (&views, live_slot) {
-                    let _ = mutexes[slot].ReleaseSync(0);
-                }
-                presented.ok().ok()?;
+                // No mutex is held here any more (build-new 28):
+                // the shared slot was released right after the
+                // private copy above.
+                chain.Present(1, DXGI_PRESENT(0)).ok().ok()?;
                 if start.is_none() {
                     self.dcomp.Commit().ok()?;
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

@@ -257,14 +257,20 @@ struct Backdrop {
 /// 720 sharp rows, Gaussian sigma 3 (scaled with blurred rows so
 /// frost strength stays constant as resolution changes).
 
-/// build-new 27: NT handles + publish index handed to the
-/// dust thread. The dust overlay keeps its OWN D3D11 device
-/// (build-new 26 same-device sharing removed the main GPU
-/// device when particles faulted); it opens these shared
-/// textures and samples whichever slot the UI thread last
-/// published. Keyed mutex protocol per slot: writer
+/// build-new 27: NT handles + publish generation handed to
+/// the dust thread. The dust overlay keeps its OWN D3D11
+/// device (build-new 26 same-device sharing removed the
+/// main GPU device when particles faulted); it opens these
+/// shared textures and copies whichever slot the UI thread
+/// last published into a private texture (build-new 28:
+/// sampling the shared slot directly flickered, because
+/// the writer could overwrite it while the reader's GPU
+/// was still sampling). `published` is a monotonic
+/// generation whose parity is the slot index, so the
+/// reader can tell a fresh publish of the same slot from
+/// no publish. Keyed mutex protocol per slot: writer
 /// AcquireSync(0) -> draw -> ReleaseSync(1); reader
-/// AcquireSync(1) -> sample -> ReleaseSync(0).
+/// AcquireSync(1) -> copy to private -> ReleaseSync(0).
 pub struct LiveDustHandles {
     pub handles: [usize; 2],
     pub published: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -281,6 +287,9 @@ struct LiveSlots {
     published: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     next: usize,
     writing: Option<usize>,
+    /// Monotonic publish generation; parity = slot index
+    /// (slots strictly alternate on successful publishes).
+    generation: usize,
 }
 
 pub struct GlassRenderer {
@@ -1023,7 +1032,7 @@ impl GlassRenderer {
         *self.live.borrow_mut() = Some(LiveSlots {
             slots: [slot0, slot1],
             published: published.clone(),
-            next: 0, writing: None,
+            next: 0, writing: None, generation: 0,
         });
         self.live_armed.set(true);
         Some(LiveDustHandles { handles: [handle0, handle1], published })
@@ -1135,8 +1144,11 @@ impl GlassRenderer {
                         }
                         let _ = live.slots[slot].mutex.ReleaseSync(1);
                     }
+                    debug_assert_eq!(live.generation % 2, slot);
                     live.published.store(
-                        slot, std::sync::atomic::Ordering::Release);
+                        live.generation,
+                        std::sync::atomic::Ordering::Release);
+                    live.generation = live.generation.wrapping_add(1);
                     return;
                 }
             }
