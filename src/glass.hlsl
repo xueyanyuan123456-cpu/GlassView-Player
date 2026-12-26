@@ -79,11 +79,15 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     // Vibrancy.
     g = saturate(lerp(dot(g, luma).xxx, g, 1.35));
 
+    // build-new 41: knob passes encode concentration as
+    // -(value + 2) in look.x: same dimming/tint, but no rim
+    // light (on a tiny circle it reads as a white specular dot).
+    float conc = look.x < -1.0 ? -look.x - 2.0 : look.x;
     // Legibility dimming scales with dark-base concentration:
     // 0% = zero dimming, pure blurred backdrop + refraction
     // (build-new 9; dimming used to be unconditional, so 0%
     // still looked black-based). Full dimming at 95% cap is 95% strength.
-    float dim = saturate(look.x);
+    float dim = saturate(conc);
     if (dim > 0.0) {
         float2 o = 10.0 * texel;
         float under = dot(sample_blur(q) + sample_blur(q + float2(o.x, 0)) +
@@ -94,15 +98,17 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     }
 
     // Settings slider: #17181C tint over the glass, zero at 0%.
-    g = lerp(g, float3(0.0902, 0.0941, 0.1098), saturate(look.x * 0.22));
+    g = lerp(g, float3(0.0902, 0.0941, 0.1098), saturate(conc * 0.22));
 
     // Rounded edge darkens, then the light: brightest upper left,
     // weaker where it leaves at the lower right.
     g *= 1.0 - 0.10 * e * e;
-    float f = dot(n, float2(-0.6, -0.8));
-    float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
-    float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));
-    g = saturate(g + lit * (0.75 * rim + 0.08 * e * e * e * e));
+    if (look.x >= -1.0) { // panels only; knobs stay pure glass
+        float f = dot(n, float2(-0.6, -0.8));
+        float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
+        float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));
+        g = saturate(g + lit * (0.75 * rim + 0.08 * e * e * e * e));
+    }
 
     return float4(g * mask, mask); // premultiplied alpha
 }

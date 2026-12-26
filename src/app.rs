@@ -5248,6 +5248,13 @@ impl App {
                 self.layout.control_bar.y - ui::PANEL_GAP * self.scale,
                 self.scale);
             self.settings_rect = Some(rect);
+            // Pre-draw page 0 into the real panel before any
+            // show/morph/dust path, so stale sub-page pixels
+            // from last time never flash (build-new 41).
+            if let Some(popup) = self.settings_popup.as_mut() {
+                let _ = popup.panel.resize(ui::Rect::new(0.0, 0.0, rect.w, rect.h));
+            }
+            self.redraw_settings();
             let morph = self.try_morph_open(PopupKind::Settings, rect);
             match morph.then_some(3.0)
                 .or_else(|| self.try_dust_assemble(PopupKind::Settings, rect)) {
