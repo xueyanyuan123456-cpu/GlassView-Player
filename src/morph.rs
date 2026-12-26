@@ -127,6 +127,15 @@ impl Motion {
         self.x
     }
 
+    /// build-new 37 float-button pop: scale from 0.55 with the
+    /// spring overshoot carrying past 1.0, opacity clamped.
+    pub fn pop_scale(&self) -> f32 {
+        (0.55 + 0.45 * self.x).max(0.05)
+    }
+    pub fn pop_opacity(&self) -> f32 {
+        self.x.clamp(0.0, 1.0)
+    }
+
     /// Reverse (or resume) from the current position and speed.
     pub fn retarget(&mut self, opening: bool) {
         if opening == self.opening {
@@ -269,6 +278,18 @@ mod tests {
         let f = m.frame(&g);
         assert!(f.field > 15.0, "field {}", f.field);
         assert!(f.lens > 20.0 && f.lens < 40.0, "lens {}", f.lens);
+    }
+
+    #[test]
+    fn pop_overshoots_then_settles() {
+        let mut m = Motion::new(true, 0.35);
+        let mut peak = 0.0f32;
+        for _ in 0..240 { m.advance(1.0/240.0); peak = peak.max(m.pop_scale()); }
+        assert!(peak > 1.005 && peak < 1.03, "peak {peak}");
+        assert!(m.settled() && (m.pop_scale()-1.0).abs() < 0.01);
+        m.retarget(false);
+        run(&mut m, 1.5);
+        assert!(m.settled() && m.pop_opacity() < 0.01);
     }
 
     #[test]

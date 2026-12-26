@@ -121,12 +121,12 @@ impl App {
             PopupKind::Menu => {
                 let (x, y) = self.menu_anchor;
                 (ui::Rect::new(x - 22.0 * s, y - 22.0 * s, 44.0 * s, 44.0 * s),
-                 false, 20.0 * s)
+                 false, 26.0 * s)
             }
             _ => {
                 let b = whole(self.layout.settings_btn);
                 (ui::Rect::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0),
-                 self.settings_btn_on_screen(), 28.0 * s)
+                 self.settings_btn_on_screen(), 32.0 * s)
             }
         };
 

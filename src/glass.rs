@@ -121,6 +121,8 @@ pub struct UiSnapshot<'a> {
     /// yellow when favorited, 0 = settled white/ink).
     pub current_favorited: bool,
     pub favorite_anim_t: f32,
+    /// build-new 37 Apple pop scale per float button [star, gear].
+    pub float_scale: [f32; 2],
     /// Sidebar shows the favorites list instead of the folder.
     pub favorites_mode: bool,
     pub amf_frc_enabled: bool,
@@ -1886,6 +1888,38 @@ impl GlassRenderer {
         }
     }
 
+    /// Classic 8-tooth gear (build-new 37, candidate 1):
+    /// filled toothed outline with a punched centre hole via
+    /// alternate fill. Replaces the sun/brightness glyph.
+    fn draw_gear(&self, cx: f32, cy: f32, radius: f32) {
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+        };
+        let Some(brush) = self.brush(ink(0.92)) else { return };
+        let Ok(geo) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { geo.Open() }) else { return };
+        unsafe {
+            sink.SetFillMode(windows::Win32::Graphics::Direct2D::Common::D2D1_FILL_MODE_ALTERNATE);
+            for i in 0..32 {
+                let r = if i % 4 == 1 || i % 4 == 2 { radius } else { radius * 0.76 };
+                let a = i as f32 * std::f32::consts::PI / 16.0;
+                let pt = Vector2 { X: cx + r * a.cos(), Y: cy + r * a.sin() };
+                if i == 0 { sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED); }
+                else { sink.AddLine(pt); }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            for i in 0..24 {
+                let a = i as f32 * std::f32::consts::PI / 12.0;
+                let pt = Vector2 { X: cx + radius * 0.34 * a.cos(), Y: cy + radius * 0.34 * a.sin() };
+                if i == 0 { sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED); }
+                else { sink.AddLine(pt); }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.d2d.FillGeometry(&geo, &brush, None);
+        }
+    }
+
     /// Floating favorite button: dark-glass circle + star.
     /// Hover/press feedback is immediate; the star color/pop
     /// transition is driven by `favorite_anim_t` from the app
@@ -1902,7 +1936,9 @@ impl GlassRenderer {
     /// target (build-new 31 float-pair union overlay).
     fn favorite_content(&self, rect: Rect, ox: f32, oy: f32, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
-        let local = Rect::new(ox + 1.0, oy + 1.0, rect.w - 2.0, rect.h - 2.0);
+        let k = snap.float_scale[0].clamp(0.05, 1.2);
+        let (cw, ch) = ((rect.w - 2.0) * k, (rect.h - 2.0) * k);
+        let local = Rect::new(ox + (rect.w - cw) / 2.0, oy + (rect.h - ch) / 2.0, cw, ch);
         self.glass_panel_at(rect, local, local.h / 2.0, s, snap.glass_opacity, ox, oy);
         if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
@@ -1919,7 +1955,9 @@ impl GlassRenderer {
             1.0
         };
         // Star scales with the (user-resizable) button edge.
-        self.draw_star(ox + rect.w / 2.0, oy + rect.h / 2.0, rect.w * (13.0 / 46.0) * pop, t);
+        // Optical size: solid star reads larger than the gear
+        // at equal bounds; 11.5 vs gear 12.5 balances weight.
+        self.draw_star(ox + rect.w / 2.0, oy + rect.h / 2.0, rect.w * (11.5 / 46.0) * pop * k, t);
     }
 
     /// Floating settings (gear) button (build-new 24): same
@@ -1937,20 +1975,15 @@ impl GlassRenderer {
     /// target (build-new 31 float-pair union overlay).
     fn settings_btn_content(&self, rect: Rect, ox: f32, oy: f32, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
-        let local = Rect::new(ox + 1.0, oy + 1.0, rect.w - 2.0, rect.h - 2.0);
+        let k = snap.float_scale[1].clamp(0.05, 1.2);
+        let (cw, ch) = ((rect.w - 2.0) * k, (rect.h - 2.0) * k);
+        let local = Rect::new(ox + (rect.w - cw) / 2.0, oy + (rect.h - ch) / 2.0, cw, ch);
         self.glass_panel_at(rect, local, local.h / 2.0, s, snap.glass_opacity, ox, oy);
         if snap.hover == Hit::SettingsButton || snap.pressed == Hit::SettingsButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
         let (cx, cy) = (ox + rect.w / 2.0, oy + rect.h / 2.0);
-        let u = rect.w / 46.0;
-        let fg = ink(0.92);
-        self.fill_circle(cx, cy, 4.0 * u, fg);
-        for i in 0..8 {
-            let a = i as f32 * std::f32::consts::FRAC_PI_4;
-            self.line(cx + a.cos() * 6.5 * u, cy + a.sin() * 6.5 * u,
-                      cx + a.cos() * 9.5 * u, cy + a.sin() * 9.5 * u, fg, 2.4 * u);
-        }
+        self.draw_gear(cx, cy, rect.w * (12.5 / 46.0) * k);
         let _ = s;
     }
 
@@ -2011,7 +2044,7 @@ impl GlassRenderer {
         let header_h = ui::settings_header_h(s);
         let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
+        self.glass_panel(client, local, 32.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         self.text_shadowed(
             match snap.settings_page {
@@ -2086,19 +2119,25 @@ impl GlassRenderer {
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
             let row = ui::settings_row_rect(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
-            if snap.hover == Hit::SettingsRow(i) {
-                self.fill_rounded(row, 14.0 * s, white(0.09));
-            }
+            // iOS grouped card row (build-new 37): soft card,
+            // capsule hover, icon chip, text indented past it.
+            let hovered = snap.hover == Hit::SettingsRow(i)
+                || snap.pressed == Hit::SettingsRow(i);
+            self.fill_rounded(row, 18.0 * s, white(if hovered { 0.13 } else { 0.055 }));
+            self.stroke_rounded(row, 18.0 * s, white(0.08), 1.0 * s);
+            let chip = Rect::new(row.x + 10.0 * s, y + (row_h - 30.0 * s) / 2.0, 30.0 * s, 30.0 * s);
+            self.fill_rounded(chip, 10.0 * s, white(0.10));
+            self.fill_circle(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0, 4.0 * s, accent(0.85));
             self.text_shadowed(
                 label,
-                Rect::new(24.0 * s, y + 2.0 * s, 170.0 * s, 26.0 * s),
+                Rect::new(64.0 * s, y + 2.0 * s, 140.0 * s, 26.0 * s),
                 &fmt.normal_ellipsis,
                 fg,
                 s,
             );
             self.text(
                 hint,
-                Rect::new(24.0 * s, y + 27.0 * s, 170.0 * s, 20.0 * s),
+                Rect::new(64.0 * s, y + 27.0 * s, 140.0 * s, 20.0 * s),
                 &fmt.small_ellipsis,
                 muted(0.92),
             );
@@ -2157,10 +2196,10 @@ impl GlassRenderer {
             // Value pill on the right
             let pill_h = (32.0 * s).min((row_h - 8.0 * s).max(18.0 * s));
             let pill = Rect::new(rect.w - 116.0 * s, y + (row_h - pill_h) / 2.0, 92.0 * s, pill_h);
-            self.fill_rounded(pill, 16.0 * s,
+            self.fill_rounded(pill, pill_h / 2.0,
                 if edit_selected { accent(0.55) }
-                else if editing.is_some() { white(0.28) } else { white(0.14) });
-            self.stroke_rounded(pill, 16.0 * s, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
+                else if editing.is_some() { white(0.28) } else { white(0.10) });
+            self.stroke_rounded(pill, pill_h / 2.0, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
             self.text(&value, pill, &fmt.center, fg);
         }
         self.text(
@@ -2343,7 +2382,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
+        self.glass_panel(client, local, 26.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         let items: [(String, String); ui::MENU_ITEMS] = [
             (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, "空格".into()),
@@ -2361,14 +2400,19 @@ impl GlassRenderer {
             let y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s;
             let row = Rect::new(8.0 * s, y + 2.0 * s, rect.w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s);
             let hovered = snap.hover == Hit::MenuItem(i) || snap.pressed == Hit::MenuItem(i);
+            // iOS capsule hover (build-new 37), not solid accent.
             if hovered {
-                self.fill_rounded(row, 10.0 * s, accent(0.85));
+                self.fill_rounded(row, row.h / 2.0, white(0.16));
+                self.stroke_rounded(row, row.h / 2.0, white(0.14), 1.0 * s);
             }
-            let text_c = if hovered { white(0.98) } else { fg };
-            let hint_c = if hovered { white(0.85) } else { muted(0.9) };
+            let text_c = fg;
+            let hint_c = muted(0.9);
+            let chip = Rect::new(row.x + 8.0 * s, row.y + (row.h - 26.0 * s) / 2.0, 26.0 * s, 26.0 * s);
+            self.fill_rounded(chip, 9.0 * s, white(0.10));
+            self.fill_circle(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0, 3.5 * s, accent(0.85));
             self.text(
                 label,
-                Rect::new(row.x + 14.0 * s, row.y, row.w - 90.0 * s, row.h),
+                Rect::new(row.x + 44.0 * s, row.y, row.w - 120.0 * s, row.h),
                 &fmt.normal_ellipsis,
                 text_c,
             );

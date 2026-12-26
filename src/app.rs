@@ -32,6 +32,7 @@ use crate::favorites::{same_path, FavoritesStore};
 use crate::gesture::{self, Button, Gesture, Press};
 use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
 use crate::thumbs::ThumbWorker;
+use crate::morph::Motion as MorphMotion;
 use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
@@ -147,6 +148,7 @@ struct Autoscroll {
 
 /// In-flight DComp animation, tracked so interruption resumes from
 /// the current presentation value instead of jumping.
+struct FloatPop { motion: MorphMotion, last: Instant }
 #[derive(Clone, Copy)]
 struct AnimState { started: Instant, from: f32, to: f32, duration_ms: u32, linear: bool }
 impl AnimState {
@@ -341,6 +343,8 @@ struct App {
     /// Dust assemble deadlines for the floating buttons
     /// (panel invisible until particles land).
     float_dust_until: [Option<Instant>; 2],
+    /// build-new 37 Apple elastic pop per float button.
+    float_pop: [Option<FloatPop>; 2],
     dust_live: Option<DustLive>,
     /// build-new 34 hosted dust visual in the main tree +
     /// removal deadline. Particles render on their own
@@ -924,6 +928,7 @@ impl App {
             favorite_revealed: false,
             settings_btn_revealed: false,
             float_dust_until: [None, None],
+            float_pop: [None, None],
             dust_live: None,
             dust_host: None,
             morph: None,
@@ -3862,6 +3867,10 @@ impl App {
                 a.anchor_y - self.layout.sidebar.y)),
             current_favorited: self.current_file.as_ref()
                 .map(|f| self.favorites.contains(f)).unwrap_or(false),
+            float_scale: [
+                self.float_pop[0].as_ref().map(|p| p.motion.pop_scale()).unwrap_or(1.0),
+                self.float_pop[1].as_ref().map(|p| p.motion.pop_scale()).unwrap_or(1.0),
+            ],
             favorite_anim_t: self.favorite_anim
                 .map(|at| (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0))
                 .unwrap_or(1.0),
@@ -4125,13 +4134,13 @@ impl App {
         }
         if let Some(panel) = &self.panel_favorite {
             panel.set_offset(self.layout.favorite_btn.x.round(), self.layout.favorite_btn.y.round());
-            if self.float_dust_until[0].is_none() {
+            if self.float_dust_until[0].is_none() && self.float_pop[0].is_none() {
                 panel.set_opacity(if self.favorite_on_screen() { 1.0 } else { 0.0 });
             }
         }
         if let Some(panel) = &self.panel_settings_btn {
             panel.set_offset(self.layout.settings_btn.x.round(), self.layout.settings_btn.y.round());
-            if self.float_dust_until[1].is_none() {
+            if self.float_dust_until[1].is_none() && self.float_pop[1].is_none() {
                 panel.set_opacity(if self.settings_btn_on_screen() { 1.0 } else { 0.0 });
             }
         }
@@ -4476,6 +4485,11 @@ impl App {
         };
         let log = self.paths.logs.join("app.log");
         let dust_mode = self.popup_anim_mode() == PopupAnimMode::Dust;
+        if self.popup_anim_mode() == PopupAnimMode::Apple {
+            self.animate_float_pop(which, revealed);
+            return;
+        }
+        self.float_pop[which] = None;
         if revealed {
             self.restore_cursor();
             if self.current_file.is_some() && self.get_property_flag("pause") {
@@ -4617,6 +4631,61 @@ impl App {
         self.log(&format!("float[{which}] revealed={revealed}"));
     }
 
+
+    /// build-new 37 Apple elastic pop: spring scale overshoot
+    /// on reveal, shrink on hide, interruptible via retarget
+    /// (position + velocity preserved, morph.rs language).
+    fn animate_float_pop(&mut self, which: usize, revealed: bool) {
+        self.float_dust_until[which] = None;
+        if revealed { self.restore_cursor(); }
+        if let Some(pop) = &mut self.float_pop[which] {
+            pop.motion.retarget(revealed);
+            pop.last = Instant::now();
+        } else {
+            self.float_pop[which] = Some(FloatPop {
+                motion: MorphMotion::new(revealed, self.settings.apple_anim_duration as f32),
+                last: Instant::now(),
+            });
+        }
+        let panel = if which == 0 { &self.panel_favorite } else { &self.panel_settings_btn };
+        if let Some(panel) = panel {
+            let o = self.float_pop[which].as_ref().map(|p| p.motion.pop_opacity()).unwrap_or(0.0);
+            panel.set_opacity(o);
+        }
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        self.redraw_ui();
+        self.commit_dcomp("float pop");
+        self.log(&format!("float[{which}] pop revealed={revealed}"));
+    }
+
+    fn tick_float_pop(&mut self) -> bool {
+        let mut active = false;
+        for which in 0..2 {
+            let Some(pop) = &mut self.float_pop[which] else { continue };
+            let now = Instant::now();
+            pop.motion.advance(now.duration_since(pop.last).as_secs_f32());
+            pop.last = now;
+            let done = pop.motion.settled();
+            if done { pop.motion.finish(); }
+            let (opacity, opening) = (pop.motion.pop_opacity(), pop.motion.opening());
+            let panel = if which == 0 { &self.panel_favorite } else { &self.panel_settings_btn };
+            if let Some(panel) = panel { panel.set_opacity(opacity); }
+            if done {
+                self.float_pop[which] = None;
+                let panel = if which == 0 { &self.panel_favorite } else { &self.panel_settings_btn };
+                if let Some(panel) = panel {
+                    panel.set_opacity(if opening { 1.0 } else { 0.0 });
+                }
+            } else {
+                active = true;
+            }
+        }
+        if active || self.float_pop.iter().any(|p| p.is_some()) {
+            self.redraw_ui();
+            self.commit_dcomp("float pop tick");
+        }
+        active
+    }
 
     /// build-new 31: eye-mode suite wake/hide animates the
     /// floating star/gear with the selected popup animation
@@ -6804,6 +6873,9 @@ impl App {
         if self.dust_live.is_some() {
             active = true;
             self.tick_dust_live();
+        }
+        if self.tick_float_pop() {
+            active = true;
         }
         if matches!(&self.dust_host, Some((_, until)) if Instant::now() >= *until) {
             self.unmount_dust_host();
