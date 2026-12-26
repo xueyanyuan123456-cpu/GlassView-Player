@@ -112,11 +112,13 @@ const HOVER_IN: f32 = 0.18;
 /// build-new 7): uniform per-frame cost paces smoothly, while
 /// a 40 ms cap made periodic frame-time spikes (build-new 8).
 const BACKDROP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(12);
-/// build-new 25: dust assemble handoff crossfade. The real
-/// panel fades in over the last 70 ms while the particle
-/// overlay fades out (dust.hlsl), so the two never stack at
-/// full brightness (the build-new 24 end-of-assemble flash).
-const DUST_HANDOFF_MS: u64 = 70;
+/// build-new 29: dust assemble handoff crossfade. The real
+/// panel fades in over the last 120 ms with the SAME
+/// smoothstep curve the particle overlay fades out with
+/// (dust.hlsl), so panel + particle opacity sums to a
+/// constant instead of bumping then dipping (the build-new
+/// 28 residual handoff flicker: smoothstep vs linear).
+const DUST_HANDOFF_MS: u64 = 120;
 const HOVER_OUT: f32 = 0.25;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -2215,7 +2217,7 @@ impl App {
                 };
             let video_name = wide("视频文件");
             let video_spec = wide(
-                "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.mp3;*.flac;*.wav;*.ogg;*.opus",
+                "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.rmvb;*.asf;*.f4v;*.m4s;*.mp3;*.flac;*.wav;*.ogg;*.opus",
             );
             let all_name = wide("所有文件");
             let all_spec = wide("*.*");
@@ -2600,6 +2602,10 @@ impl App {
                 to_offset_y: 0.0,
                 to_opacity: 1.0,
             });
+            // 16 ms anim timer drives the handoff deadline
+            // precisely; TIMER_POPUP_EXIT alone can lag a
+            // full Windows timer tick (~15 ms) past it.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         } else if animated {
             // Proportional duration when resuming mid-exit so
             // the remaining travel keeps the same pace.
@@ -2723,7 +2729,7 @@ impl App {
                 popup.panel.set_offset(0.0, 0.0);
                 popup.panel.set_visible(true);
                 let log = self.paths.logs.join("app.log");
-                glass::animate_linear(&self.dcomp_device, &popup.panel.visual,
+                glass::animate_smoothstep(&self.dcomp_device, &popup.panel.visual,
                     AnimProp::Opacity, 0.0, 1.0, DUST_HANDOFF_MS as u32, &log);
             }
             self.commit_dcomp("popup assemble done");
@@ -4443,7 +4449,7 @@ impl App {
                     if let Some(panel) = panel {
                         if on {
                             let log = self.paths.logs.join("app.log");
-                            glass::animate_linear(
+                            glass::animate_smoothstep(
                                 &self.dcomp_device, &panel.visual,
                                 AnimProp::Opacity, 0.0, 1.0,
                                 DUST_HANDOFF_MS as u32, &log);
@@ -5298,7 +5304,9 @@ impl App {
         // rather than leaving an invisible modal popup.
         for kind in [PopupKind::Menu, PopupKind::Settings] {
             if matches!(self.popup_anims[kind.index()],
-                Some(a) if a.assembling && Instant::now() >= a.deadline())
+                Some(a) if a.assembling
+                    && Instant::now() >= a.deadline()
+                        + std::time::Duration::from_millis(100))
             {
                 self.log("popup watchdog: finishing overrun dust assemble");
                 self.finish_popup_assemble(kind);
@@ -6426,6 +6434,20 @@ impl App {
         if self.dust_live.is_some() {
             active = true;
             self.tick_dust_live();
+        }
+        // Popup dust handoff on the same 16 ms cadence as
+        // the float buttons (build-new 29).
+        for kind in [PopupKind::Menu, PopupKind::Settings] {
+            if matches!(self.popup_anims[kind.index()],
+                Some(a) if a.assembling && Instant::now() >= a.deadline())
+            {
+                self.finish_popup_assemble(kind);
+            }
+            if matches!(self.popup_anims[kind.index()],
+                Some(a) if a.assembling)
+            {
+                active = true;
+            }
         }
         self.settle_sidebar_layout();
         if self.sidebar_layout_pending { active = true; }

@@ -1180,7 +1180,7 @@ pub struct PlaylistItem {
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "ts", "m2ts", "mts",
-    "vob", "ogv", "3gp", "rmvb", "asf", "f4v",
+    "vob", "ogv", "3gp", "rmvb", "asf", "f4v", "m4s",
 ];
 
 pub fn is_video_file(path: &Path) -> bool {
@@ -1710,6 +1710,7 @@ mod tests {
     fn video_extension_filter() {
         assert!(is_video_file(Path::new("a.MKV")));
         assert!(is_video_file(Path::new("a.mp4")));
+        assert!(is_video_file(Path::new("a.m4s")));
         assert!(!is_video_file(Path::new("a.txt")));
         assert!(!is_video_file(Path::new("noext")));
     }

@@ -2748,6 +2748,30 @@ pub enum AnimProp {
     Opacity,
 }
 
+/// Smoothstep cubic: value = from + d*(3u^2 - 2u^3), the
+/// exact complement of the dust shader's handoff fade-out
+/// (1 - smoothstep), so panel + particles sum constant.
+fn smoothstep_animation(
+    dcomp: &DcompDevice,
+    from: f32,
+    to: f32,
+    duration_ms: u32,
+) -> Option<IDCompositionAnimation> {
+    let t = duration_ms as f64 / 1000.0;
+    if t <= 0.0 {
+        return None;
+    }
+    let d = (to - from) as f64;
+    unsafe {
+        let anim = dcomp.create_animation().ok()?;
+        anim.AddCubic(0.0, from, 0.0,
+            (d * 3.0 / (t * t)) as f32,
+            (d * -2.0 / (t * t * t)) as f32).ok()?;
+        anim.End(t, to).ok()?;
+        Some(anim)
+    }
+}
+
 fn linear_animation(
     dcomp: &DcompDevice,
     from: f32,
@@ -2779,8 +2803,24 @@ pub fn animate_linear(
     duration_ms: u32,
     log_path: &std::path::Path,
 ) {
-    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, true);
+    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, Curve::Linear);
 }
+
+/// Smoothstep compositor segment (dust handoff crossfade).
+pub fn animate_smoothstep(
+    dcomp: &DcompDevice,
+    visual: &IDCompositionVisual,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+    duration_ms: u32,
+    log_path: &std::path::Path,
+) {
+    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, Curve::Smoothstep);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Curve { Linear, EaseOut, Smoothstep }
 
 /// Animate one visual property on the compositor thread.
 pub fn animate(
@@ -2792,7 +2832,7 @@ pub fn animate(
     duration_ms: u32,
     log_path: &std::path::Path,
 ) {
-    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, false);
+    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, Curve::EaseOut);
 }
 
 fn animate_inner(
@@ -2803,7 +2843,7 @@ fn animate_inner(
     to: f32,
     duration_ms: u32,
     log_path: &std::path::Path,
-    linear: bool,
+    curve: Curve,
 ) {
     // Never swallow a failed animation silently: if setting the
     // animation or committing fails, pin the static final value so
@@ -2823,10 +2863,10 @@ fn animate_inner(
         }
     };
     unsafe {
-        match if linear {
-            linear_animation(dcomp, from, to, duration_ms)
-        } else {
-            ease_out_animation(dcomp, from, to, duration_ms)
+        match match curve {
+            Curve::Linear => linear_animation(dcomp, from, to, duration_ms),
+            Curve::EaseOut => ease_out_animation(dcomp, from, to, duration_ms),
+            Curve::Smoothstep => smoothstep_animation(dcomp, from, to, duration_ms),
         } {
             Some(anim) => {
                 let result = match prop {
