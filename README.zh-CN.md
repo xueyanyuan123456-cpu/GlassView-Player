@@ -41,7 +41,7 @@
 
 ## 内核说明
 
-- libmpv 固定 0.42.0，不自动更新；本分支使用带补丁的自制 `libmpv-2.dll`（补丁见 `mpv-patches/0001-speed-rework.patch`），依赖 DLL 随包同目录分发
+- libmpv 固定 0.42.0，不自动更新；本分支使用带补丁的自制 `libmpv-2.dll`，依赖 DLL 随包同目录分发
 - 玻璃设计参考 modern_glass_zh（ModernGlass/ModernZ 思路，LGPL-2.1），着色器为 HLSL 重写并保留署名
 
 ---

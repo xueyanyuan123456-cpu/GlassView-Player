@@ -41,7 +41,7 @@ To upgrade, close the player and overwrite the executable (or unzip the new pack
 
 ## About the core
 
-- libmpv is pinned at 0.42.0 and does not auto-update. This branch ships a self-built patched `libmpv-2.dll` (see `mpv-patches/0001-speed-rework.patch`); its dependency DLLs are distributed alongside it.
+- libmpv is pinned at 0.42.0 and does not auto-update. This branch ships a self-built patched `libmpv-2.dll`; its dependency DLLs are distributed alongside it.
 - Glass design is inspired by modern_glass_zh (ModernGlass / ModernZ approach, LGPL-2.1); shaders are rewritten in HLSL with attribution retained.
 
 ---
