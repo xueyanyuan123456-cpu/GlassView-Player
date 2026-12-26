@@ -112,6 +112,8 @@ pub struct GlassFx {
     ps_magnifier: ID3D11PixelShader,
     /// None when it failed to build: only Apple mode is lost.
     ps_morph: Option<ID3D11PixelShader>,
+    /// Why the morph shader is missing, for app.log.
+    pub morph_error: Option<String>,
     morph_constants: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
@@ -163,7 +165,7 @@ impl GlassFx {
         let vs_code = compile(s!("VSMain"), s!("vs_4_0"))?;
         let ps_code = compile(s!("PSMain"), s!("ps_4_0"))?;
         let ps_mag_code = compile(s!("PSMagnifier"), s!("ps_4_0"))?;
-        let ps_morph_code = compile(s!("PSMorph"), s!("ps_4_0")).ok();
+        let ps_morph_code = compile(s!("PSMorph"), s!("ps_4_0"));
         let err = |e: windows::core::Error| e.to_string();
         unsafe {
             let context = device.GetImmediateContext().map_err(err)?;
@@ -193,9 +195,13 @@ impl GlassFx {
             let mut constants = None;
             device.CreateBuffer(&buffer_desc, None, Some(&mut constants)).map_err(err)?;
             let mut ps_morph = None;
-            if let Some(code) = &ps_morph_code {
-                let _ = device.CreatePixelShader(bytes(code), None, Some(&mut ps_morph));
-            }
+            let morph_error = match &ps_morph_code {
+                Ok(code) => device
+                    .CreatePixelShader(bytes(code), None, Some(&mut ps_morph))
+                    .err()
+                    .map(|e| e.to_string()),
+                Err(e) => Some(e.clone()),
+            };
             let morph_desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<MorphParams>() as u32,
                 ..buffer_desc
@@ -204,6 +210,7 @@ impl GlassFx {
             device.CreateBuffer(&morph_desc, None, Some(&mut morph_constants)).map_err(err)?;
             Ok(Self {
                 ps_morph,
+                morph_error,
                 morph_constants: morph_constants.ok_or("morph constants")?,
                 device: device.clone(),
                 context,

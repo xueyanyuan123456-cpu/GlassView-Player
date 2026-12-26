@@ -206,8 +206,8 @@ impl App {
             running: Arc::new(AtomicBool::new(true)),
             pending: Arc::new(AtomicBool::new(false)),
         };
-        if !self.render_morph_frame(&run) {
-            self.log("morph: first frame failed, normal animation");
+        if let Err(e) = self.render_morph_frame(&run) {
+            self.log(&format!("morph: first frame failed ({e}), normal animation"));
             return false;
         }
         if unsafe { self.root_visual.AddVisual(&run.visual, false, None) }.is_err() {
@@ -238,12 +238,13 @@ impl App {
                 }
             }
         });
+        self.log(&format!("morph: start kind={} opening={opening}", kind.name()));
         self.morph = Some(run);
         true
     }
 
-    fn render_morph_frame(&self, run: &MorphRun) -> bool {
-        let Some(glass) = &self.glass else { return false };
+    fn render_morph_frame(&self, run: &MorphRun) -> Result<(), String> {
+        let glass = self.glass.as_ref().ok_or("no glass renderer")?;
         let f = run.motion.frame(&run.geometry);
         let o = run.overlay;
         let local = |r: ui::Rect| [r.x - o.x, r.y - o.y, r.w, r.h];
@@ -302,9 +303,10 @@ impl App {
         }
         let drawn = self.render_morph_frame(&run);
         let (kind, opening) = (run.kind, run.motion.opening());
-        if !drawn {
-            self.log("morph: frame failed, ending");
+        if let Err(e) = &drawn {
+            self.log(&format!("morph: frame failed ({e}), ending"));
         }
+        let drawn = drawn.is_ok();
         if opening && (done || !drawn) {
             run.retire = Some(OVERLAP_FRAMES);
             let rect = run.rect;

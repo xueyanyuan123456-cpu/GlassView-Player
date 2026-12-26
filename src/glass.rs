@@ -1118,8 +1118,10 @@ impl GlassRenderer {
     }
 
     /// Draw and present one morph frame. `client` is the
-    /// overlay rect in window pixels. False = cannot (no
-    /// shader or no backdrop yet).
+    /// overlay rect in window pixels. The error names the step.
+    /// No D2D Flush here: nothing is bound between EndDraw and
+    /// this call, and Flush then fails (same trap as build-new 24;
+    /// build-new 35 fell back to the normal fade because of it).
     pub fn draw_morph(
         &self,
         swap_chain: &IDXGISwapChain1,
@@ -1129,11 +1131,11 @@ impl GlassRenderer {
         morph: &MorphParams,
         scale: f32,
         opacity: f64,
-    ) -> bool {
+    ) -> Result<(), String> {
         let slot = self.backdrop.borrow();
-        let Some(bd) = slot.as_ref() else { return false };
+        let bd = slot.as_ref().ok_or("no backdrop captured yet")?;
         let fx = self.fx.borrow();
-        let Some(fx) = fx.as_ref() else { return false };
+        let fx = fx.as_ref().ok_or("glass shader unavailable")?;
         let glass = GlassParams {
             client: [client.x, client.y, client.w, client.h],
             shape: [0.0; 4],
@@ -1146,20 +1148,20 @@ impl GlassRenderer {
             ],
         };
         unsafe {
-            if self.d2d.Flush(None, None).is_err() {
-                return false;
-            }
-            let Ok(back) = swap_chain.GetBuffer::<ID3D11Texture2D>(0) else { return false };
+            let back = swap_chain.GetBuffer::<ID3D11Texture2D>(0)
+                .map_err(|e| format!("GetBuffer: {e}"))?;
             let mut rtv = None;
-            if self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() {
-                return false;
-            }
-            let Some(rtv) = rtv else { return false };
+            self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))
+                .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
+            let rtv = rtv.ok_or("no render target view")?;
             if !fx.render_morph(&rtv, client.w as u32, client.h as u32,
                 [&bd.blurred.srv, &bd.sharp.srv, &popup.srv, &icon.srv], &glass, morph) {
-                return false;
+                return Err(format!("morph shader: {}",
+                    fx.morph_error.as_deref().unwrap_or("missing")));
             }
-            swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).is_ok()
+            swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+                .ok()
+                .map_err(|e| format!("Present: {e}"))
         }
     }
 
@@ -3117,3 +3119,100 @@ pub fn append_log(path: &std::path::Path, msg: &str) {
     }
 }
 
+
+#[cfg(test)]
+mod morph_gpu_tests {
+    //! Runs on the Windows CI runner with the WARP software
+    //! adapter: real shader compiler, real D2D/D3D calls.
+    use super::*;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    #[test]
+    fn first_morph_frame_reaches_the_back_buffer() {
+        unsafe {
+            let mut device = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                Some(&mut device), None, None).expect("WARP device");
+            let device = device.unwrap();
+            let dxgi: IDXGIDevice = device.cast().unwrap();
+            let glass = GlassRenderer::new(&dxgi,
+                std::env::temp_dir().join("gv-morph-test.log")).expect("renderer");
+            {
+                let fx = glass.fx.borrow();
+                let fx = fx.as_ref().expect("glass shaders compile");
+                assert_eq!(fx.morph_error, None);
+            }
+            let context = device.GetImmediateContext().unwrap();
+            let video_desc = D3D11_TEXTURE2D_DESC {
+                Width: 640, Height: 360, MipLevels: 1, ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0, MiscFlags: 0,
+            };
+            let mut video = None;
+            device.CreateTexture2D(&video_desc, None, Some(&mut video)).unwrap();
+            let video = video.unwrap();
+            let mut video_rtv = None;
+            device.CreateRenderTargetView(&video, None, Some(&mut video_rtv)).unwrap();
+            context.ClearRenderTargetView(&video_rtv.unwrap(), &[0.2, 0.4, 0.6, 1.0]);
+            assert!(glass.capture_backdrop(&video, 640, 360, 1.0), "backdrop");
+
+            let factory: IDXGIFactory2 = dxgi.GetAdapter().unwrap().GetParent().unwrap();
+            let chain = factory.CreateSwapChainForComposition(&device, &DXGI_SWAP_CHAIN_DESC1 {
+                Width: 320, Height: 240,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            }, None).expect("composition swap chain");
+
+            let content = glass.blank_content().expect("content");
+            let icon = glass.blank_content().expect("icon");
+            let params = MorphParams {
+                pop_box: [60.0, 40.0, 200.0, 160.0],
+                src_box: [250.0, 190.0, 40.0, 40.0],
+                radii_field: [28.0, 20.0, 20.0, 10.0],
+                content_look: [0.5, 2.0, 1.0, 1.0],
+                content_size: [200.0, 160.0, 2.0, 2.0],
+                fade: [1.0, 0.0, 0.0, 0.0],
+            };
+            // Draw, then again, as the tick loop does.
+            for _ in 0..3 {
+                glass.draw_morph(&chain, Rect::new(10.0, 10.0, 320.0, 240.0),
+                    &content, &icon, &params, 1.0, 0.0).expect("morph frame");
+            }
+
+            let back: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            back.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &back);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+            let alpha = |x: usize, y: usize| {
+                *(map.pData as *const u8).add(y * map.RowPitch as usize + x * 4 + 3)
+            };
+            let (inside, outside) = (alpha(160, 120), alpha(5, 5));
+            context.Unmap(&staging, 0);
+            assert_eq!((inside, outside), (255, 0), "glass inside, clear outside");
+        }
+    }
+}
