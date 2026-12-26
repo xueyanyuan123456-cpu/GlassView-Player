@@ -1,5 +1,8 @@
 name: release-46-pack
-on: workflow_dispatch
+on:
+  push:
+    branches: [倍速重构]
+    paths: [.github/workflows/release46.yml]
 permissions:
   contents: write
   actions: read
