@@ -85,10 +85,7 @@ impl PopupAnimMode {
     }
     /// Mode actually played in this build.
     pub fn effective(self) -> Self {
-        match self {
-            Self::Apple => Self::Normal,
-            other => other,
-        }
+        self
     }
 }
 
@@ -604,7 +601,7 @@ mod tests {
         let apple: Settings =
             serde_json::from_str(r#"{"popup_anim_mode":"apple"}"#).unwrap();
         assert_eq!(apple.popup_anim_mode, PopupAnimMode::Apple);
-        assert_eq!(apple.popup_anim_mode.effective(), PopupAnimMode::Normal);
+        assert_eq!(apple.popup_anim_mode.effective(), PopupAnimMode::Apple);
         assert_eq!(PopupAnimMode::Dust.effective(), PopupAnimMode::Dust);
         // Floating gear defaults + clamp (build-new 24).
         assert_eq!((d.settings_btn_size, d.settings_btn_x_ratio), (46.0, -1.0));

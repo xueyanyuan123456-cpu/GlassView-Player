@@ -288,7 +288,7 @@ pub fn is_slider_row(row: usize) -> bool {
 /// the Apple row is drawn greyed and must not respond
 /// (build-new 23; enabled when the morph lands in 24+).
 pub fn is_enabled_slider_row(row: usize) -> bool {
-    is_slider_row(row) && row != GLASS_APPLE_DURATION_ROW
+    is_slider_row(row)
 }
 
 /// Segmented popup-animation mode control (build-new 23):
@@ -1970,7 +1970,7 @@ mod tests {
         assert!(!is_slider_row(GLASS_ANIM_MODE_ROW));
         assert!(is_enabled_slider_row(GLASS_NORMAL_DURATION_ROW));
         assert!(is_enabled_slider_row(GLASS_DUST_DURATION_ROW));
-        assert!(!is_enabled_slider_row(GLASS_APPLE_DURATION_ROW));
+        assert!(is_enabled_slider_row(GLASS_APPLE_DURATION_ROW));
         assert_eq!(GLASS_PAGE_ROWS, 11);
     }
 

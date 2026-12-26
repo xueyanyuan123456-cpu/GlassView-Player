@@ -3,6 +3,7 @@
 mod favorites;
 mod gesture;
 mod ui;
+mod morph;
 mod motion;
 mod mpv_ffi;
 mod paths;

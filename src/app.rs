@@ -94,6 +94,8 @@ pub const BUILD_ID: &str = match option_env!("GV_BUILD_ID") {
     None => "dev",
 };
 
+#[path = "app_morph.rs"]
+mod app_morph;
 const WM_MPV_FRAME: u32 = WM_APP + 1;
 const WM_MPV_EVENT: u32 = WM_APP + 2;
 const WM_THUMB_READY: u32 = WM_APP + 3;
@@ -345,6 +347,10 @@ struct App {
     /// device into a chain mounted here, sharing the main
     /// composition clock with the panels (handoff flash).
     dust_host: Option<(IDCompositionVisual, Instant)>,
+    /// Apple mode stand-in layer while a popup morphs.
+    morph: Option<app_morph::MorphRun>,
+    /// Right-click point the menu grows out of.
+    menu_anchor: (f32, f32),
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -920,6 +926,8 @@ impl App {
             float_dust_until: [None, None],
             dust_live: None,
             dust_host: None,
+            morph: None,
+            menu_anchor: (0.0, 0.0),
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
             slider_drag: None,
@@ -1974,7 +1982,7 @@ impl App {
                     || self.sidebar_on_screen() || self.window_on_screen()
                     || self.favorite_on_screen() || self.settings_btn_on_screen()
                     || self.popup_open().is_some() || self.stats_open
-                    || self.dust_live.is_some())
+                    || self.dust_live.is_some() || self.morph.is_some())
                     && self.last_backdrop_capture
                         .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
                         .unwrap_or(true)))
@@ -2635,7 +2643,7 @@ impl App {
             // so it starts exactly at duration-handoff, the same
             // instant the shader starts fading particles out.
             // Timer polling started it up to 16 ms late (29 flash).
-            if let Some(popup) = self.popup_ref(kind) {
+            if let Some(popup) = self.popup_ref(kind).filter(|_| self.morph.is_none()) {
                 let log = self.paths.logs.join("app.log");
                 glass::animate_smoothstep_delayed(
                     &self.dcomp_device, &popup.panel.visual,
@@ -3029,6 +3037,7 @@ impl App {
     }
 
     fn cancel_dust(&mut self) {
+        self.cancel_morph();
         if let Some(dust) = &self.dust { dust.cancel(); }
         self.unmount_dust_host();
         self.dust_live = None;
@@ -3194,6 +3203,17 @@ impl App {
         // Closing mid-assemble: cancel the overlay and hide at
         // once; the panel was never visible, so there is
         // nothing to fade or dissolve (clean cancel, no ghost).
+        let morphing = allow_dust && self.try_morph_close(kind);
+        if morphing {
+            self.popup_anims[kind.index()] = None;
+            self.set_popup_click_through(kind, true);
+        }
+        // A plain close must still give the absorbed gear back.
+        if kind == PopupKind::Settings && !morphing {
+            if let Some(panel) = &self.panel_settings_btn {
+                panel.set_visible(true);
+            }
+        }
         let assembling = self.popup_assembling(kind);
         if assembling {
             self.cancel_dust();
@@ -3209,14 +3229,14 @@ impl App {
             && matches!(kind, PopupKind::Menu | PopupKind::Settings)
             && self.popup_anim_mode() == PopupAnimMode::Dust
             && self.play_dust(kind);
-        let animated = !dusted && !assembling
+        let animated = !morphing && !dusted && !assembling
             && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 if GetCapture() == popup.hwnd {
                     let _ = ReleaseCapture();
                 }
-                if !animated {
+                if !animated && !morphing {
                     let _ = ShowWindow(popup.hwnd, SW_HIDE);
                 }
                 let _ = SetFocus(Some(self.hwnd));
@@ -3288,8 +3308,10 @@ impl App {
         let rect = ui::menu_rect(
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
         self.menu_rect = Some(rect);
+        self.menu_anchor = (x as f32, y as f32);
         self.hover = Hit::None;
-        match self.try_dust_assemble(PopupKind::Menu, rect) {
+        let morph = self.try_morph_open(PopupKind::Menu, rect);
+        match morph.then_some(3.0).or_else(|| self.try_dust_assemble(PopupKind::Menu, rect)) {
             Some(duration) => self.show_popup_assembling(PopupKind::Menu, rect, duration),
             None => {
                 self.show_popup(PopupKind::Menu, rect);
@@ -5148,7 +5170,9 @@ impl App {
             self.wake_ui_for_popup();
             self.resample_backdrop_if_paused();
             let rect = self.layout.settings;
-            match self.try_dust_assemble(PopupKind::Settings, rect) {
+            let morph = self.try_morph_open(PopupKind::Settings, rect);
+            match morph.then_some(3.0)
+                .or_else(|| self.try_dust_assemble(PopupKind::Settings, rect)) {
                 Some(duration) =>
                     self.show_popup_assembling(PopupKind::Settings, rect, duration),
                 None => {
@@ -5397,6 +5421,7 @@ impl App {
             (1,5)=>Some((50.0,100.0,s.glass_render_scale*100.0)),
             (1,8)=>Some((0.10,0.60,s.normal_anim_duration)),
             (1,9)=>Some((0.3,2.0,s.dust_duration)),
+            (1,10)=>Some((0.10,1.0,s.apple_anim_duration)),
             (2,6)=>Some((160.0,1600.0,s.magnifier_size)),
             (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
             _=>None,
@@ -5476,6 +5501,7 @@ impl App {
                 (1,5)=>{self.settings.glass_render_scale=v/100.0;self.refresh_backdrop_now();}
                 (1,8)=>self.settings.normal_anim_duration=v,
                 (1,9)=>self.settings.dust_duration=v,
+                (1,10)=>self.settings.apple_anim_duration=v,
                 (2,6)=>{self.settings.magnifier_size=v;self.sync_magnifier(true);}
                 (2,7)=>{self.settings.magnifier_zoom=v;}
                 _=>{}
@@ -5561,12 +5587,8 @@ impl App {
         self.redraw_ui();
     }
 
-    /// Segmented popup-animation mode (build-new 23). Apple is
-    /// a disabled placeholder until the morph lands in 24+.
+    /// Segmented popup-animation mode: Normal / Dust / Apple.
     fn set_popup_anim_mode(&mut self, mode: PopupAnimMode) {
-        if mode == PopupAnimMode::Apple {
-            return;
-        }
         if self.settings.popup_anim_mode != mode {
             self.settings.popup_anim_mode = mode;
             self.save_settings();
@@ -5602,6 +5624,7 @@ impl App {
             foreground_lost = !front.is_invalid() && pid != std::process::id();
         }
         if foreground_lost {
+            self.cancel_morph();
             if let Some(kind) = open {
                 self.log("popup watchdog: app not in foreground, closing");
                 self.close_popup_without_dust(kind);
@@ -5710,7 +5733,9 @@ impl App {
             ui::GLASS_DUST_DURATION_ROW => {
                 self.settings.dust_duration = 0.3 + 1.7 * f;
             }
-            // Apple duration row is disabled in 23: never drags.
+            ui::GLASS_APPLE_DURATION_ROW => {
+                self.settings.apple_anim_duration = 0.10 + 0.90 * f;
+            }
             _ => {}
         }
     }
@@ -7054,7 +7079,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
-            | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO => {}
+            | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
+            | app_morph::WM_MORPH_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -7160,6 +7186,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if msg == WM_PAINT {
                 let _ = ValidateRect(Some(hwnd), None);
             }
+            LRESULT(0)
+        }
+        app_morph::WM_MORPH_TICK => {
+            app.on_morph_tick();
             LRESULT(0)
         }
         WM_MPV_EVENT => {
@@ -7450,7 +7480,9 @@ unsafe extern "system" fn popup_wnd_proc(
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = mouse_pos(lparam);
                 let r = app.popup_rect(kind);
+                let close = ui::settings_close_rect(ui::Rect::new(0.0, 0.0, r.w, r.h), app.scale);
                 !(x >= 0 && y >= 0 && (x as f32) < r.w && (y as f32) < r.h)
+                    || (kind == PopupKind::Settings && close.contains(x as f32, y as f32))
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS | WM_ACTIVATEAPP => true,
             _ => false,

@@ -10,7 +10,7 @@
 //! `UiSnapshot::scale`.
 
 use crate::gesture::format_time;
-use crate::glass_shader::{shared_texture, GlassFx, GlassParams, SharedTexture};
+use crate::glass_shader::{MorphParams, shared_texture, GlassFx, GlassParams, SharedTexture};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
@@ -330,6 +330,11 @@ pub struct GlassRenderer {
     /// build-new 27 live shared-texture slots for dust.
     live: std::cell::RefCell<Option<LiveSlots>>,
     live_armed: std::cell::Cell<bool>,
+    /// Apple morph: the next draw goes into this texture with
+    /// the glass left out (content layer only).
+    content_armed: std::cell::Cell<Option<(u32, u32)>>,
+    content_target: std::cell::RefCell<Option<SharedTexture>>,
+    content_only: std::cell::Cell<bool>,
 }
 
 impl GlassRenderer {
@@ -361,6 +366,9 @@ impl GlassRenderer {
                 lens: std::cell::Cell::new((1.0, 0.2, 0.6)),
                 shader_active: std::cell::Cell::new(false),
                 thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
+                content_armed: std::cell::Cell::new(None),
+                content_target: std::cell::RefCell::new(None),
+                content_only: std::cell::Cell::new(false),
                 capture_armed: std::cell::Cell::new(false),
                 capture_size: std::cell::Cell::new(None),
                 capture_target: std::cell::RefCell::new(None),
@@ -772,6 +780,9 @@ impl GlassRenderer {
     /// target-local (offset included), shader shape stays
     /// button-local, blit lands at (dest_x, dest_y).
     fn glass_panel_at(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64, dest_x: f32, dest_y: f32) {
+        if self.content_only.get() {
+            return;
+        }
         let s = ui::sane_scale(scale);
         let shape = Rect::new(1.0, 1.0, r.w, r.h);
         let shader = self.draw_liquid_glass_at(client, shape, radius, s, opacity, dest_x, dest_y);
@@ -1078,8 +1089,94 @@ impl GlassRenderer {
         *self.live.borrow_mut() = None;
     }
 
+    /// Arm the next draw to produce only the content layer of
+    /// a w x h panel (transparent where the glass would be).
+    pub fn begin_content(&self, w: u32, h: u32) {
+        self.content_target.borrow_mut().take();
+        self.content_armed.set(Some((w.max(2), h.max(2))));
+    }
+
+    pub fn take_content(&self) -> Option<SharedTexture> {
+        self.content_armed.set(None);
+        self.content_only.set(false);
+        self.content_target.borrow_mut().take()
+    }
+
+    /// Fully transparent texture for "no icon".
+    pub fn blank_content(&self) -> Option<SharedTexture> {
+        self.begin_content(2, 2);
+        let (w, h) = self.content_armed.take()?;
+        let t = shared_texture(&self.device, &self.d2d, w, h, D2D1_BITMAP_OPTIONS_TARGET).ok()?;
+        unsafe {
+            self.d2d.SetTarget(&t.bitmap);
+            self.d2d.BeginDraw();
+            self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            self.d2d.EndDraw(None, None).ok()?;
+            self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
+        }
+        Some(t)
+    }
+
+    /// Draw and present one morph frame. `client` is the
+    /// overlay rect in window pixels. False = cannot (no
+    /// shader or no backdrop yet).
+    pub fn draw_morph(
+        &self,
+        swap_chain: &IDXGISwapChain1,
+        client: Rect,
+        popup: &SharedTexture,
+        icon: &SharedTexture,
+        morph: &MorphParams,
+        scale: f32,
+        opacity: f64,
+    ) -> bool {
+        let slot = self.backdrop.borrow();
+        let Some(bd) = slot.as_ref() else { return false };
+        let fx = self.fx.borrow();
+        let Some(fx) = fx.as_ref() else { return false };
+        let glass = GlassParams {
+            client: [client.x, client.y, client.w, client.h],
+            shape: [0.0; 4],
+            frame_radius_unit: [bd.src_w as f32, bd.src_h as f32, morph.radii_field[0], scale],
+            look: [
+                ui::glass_concentration(opacity),
+                self.lens.get().2,
+                self.lens.get().0,
+                self.lens.get().1,
+            ],
+        };
+        unsafe {
+            if self.d2d.Flush(None, None).is_err() {
+                return false;
+            }
+            let Ok(back) = swap_chain.GetBuffer::<ID3D11Texture2D>(0) else { return false };
+            let mut rtv = None;
+            if self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() {
+                return false;
+            }
+            let Some(rtv) = rtv else { return false };
+            if !fx.render_morph(&rtv, client.w as u32, client.h as u32,
+                [&bd.blurred.srv, &bd.sharp.srv, &popup.srv, &icon.srv], &glass, morph) {
+                return false;
+            }
+            swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).is_ok()
+        }
+    }
+
     /// Begin drawing into a panel swap chain; returns false on failure.
     fn begin(&self, panel: &Panel) -> bool {
+        if let Some((w, h)) = self.content_armed.take() {
+            let Ok(t) = shared_texture(&self.device, &self.d2d, w, h, D2D1_BITMAP_OPTIONS_TARGET)
+            else { return false };
+            unsafe {
+                self.d2d.SetTarget(&t.bitmap);
+                self.d2d.BeginDraw();
+                self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            }
+            *self.content_target.borrow_mut() = Some(t);
+            self.content_only.set(true);
+            return true;
+        }
         if self.live_armed.replace(false) {
             let mut live = self.live.borrow_mut();
             let Some(live) = live.as_mut() else { return false };
@@ -1152,6 +1249,15 @@ impl GlassRenderer {
     }
 
     fn end(&self, panel: &Panel) {
+        if self.content_only.replace(false) {
+            unsafe {
+                if let Err(e) = self.d2d.EndDraw(None, None) {
+                    self.log_once(format!("glass: content EndDraw failed: {e}"));
+                }
+                self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
+            }
+            return;
+        }
         // build-new 27 live slot: publish instead of Present.
         {
             let mut live = self.live.borrow_mut();
@@ -1955,10 +2061,10 @@ impl GlassRenderer {
             ("边缘色散", pct(snap.glass_dispersion), "拖动滑块"),
             ("渲染分辨率", pct(snap.glass_render_scale), "50% 流畅 · 100% 原生 · 中键输入"),
             ("恢复默认", "重置".to_string(), "仅玻璃外观"),
-            ("弹窗动画", String::new(), "Apple后续版本"),
+            ("弹窗动画", String::new(), "Apple=液态变形"),
             ("普通时长", format!("{:.2}s", snap.normal_anim_duration), "拖动滑块 · 中键输入"),
             ("消散时长", format!("{:.2}s", snap.dust_duration), "拖动滑块 · 中键输入"),
-            ("Apple时长", format!("{:.2}s", snap.apple_anim_duration), "后续版本 · 暂不可调"),
+            ("Apple时长", format!("{:.2}s", snap.apple_anim_duration), "拖动滑块 · 中键输入"),
         ];
         let media_rows: [(&str, String, &str); 8] = [
             ("返回", "‹".to_string(), "回到设置"),
@@ -2010,15 +2116,11 @@ impl GlassRenderer {
                 for (seg, (mode, text)) in modes.iter().enumerate() {
                     let r = ui::anim_mode_segment_rect(local_panel, seg, s);
                     let selected = snap.popup_anim_mode == *mode;
-                    let disabled = *mode == crate::settings::PopupAnimMode::Apple;
                     self.fill_rounded(r, 10.0 * s,
-                        if selected { accent(0.90) }
-                        else if disabled { white(0.05) }
-                        else { white(0.14) });
+                        if selected { accent(0.90) } else { white(0.14) });
                     self.stroke_rounded(r, 10.0 * s,
                         if selected { accent(0.95) } else { white(0.16) }, 1.0 * s);
-                    self.text(text, r, &fmt.center,
-                        if disabled { muted(0.45) } else { fg });
+                    self.text(text, r, &fmt.center, fg);
                 }
                 continue;
             }
@@ -2040,18 +2142,14 @@ impl GlassRenderer {
                     (_, ui::GLASS_APPLE_DURATION_ROW) => (snap.apple_anim_duration - 0.10) / 0.90,
                     _ => snap.glass_opacity / 0.95,
                 }.clamp(0.0, 1.0) as f32;
-                // Apple duration is a disabled placeholder in 23.
-                let disabled = snap.settings_page == 1
-                    && i == ui::GLASS_APPLE_DURATION_ROW;
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s,
-                    if disabled { white(0.10) } else { white(0.22) });
+                    white(0.22));
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
-                    if disabled { white(0.22) } else { accent(0.90) });
+                    accent(0.90));
                 self.fill_circle(track.x + track.w * frac, cy, 9.0 * s,
-                    if disabled { white(0.35) } else { white(0.95) });
+                    white(0.95));
                 self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.45), 1.0 * s);
-                self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center,
-                    if disabled { muted(0.50) } else { fg });
+                self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
                 continue;
             }
             // Value pill on the right

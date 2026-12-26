@@ -36,6 +36,17 @@ pub struct GlassParams {
     pub look: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MorphParams {
+    pub pop_box: [f32; 4],
+    pub src_box: [f32; 4],
+    pub radii_field: [f32; 4],
+    pub content_look: [f32; 4],
+    pub content_size: [f32; 4],
+    pub fade: [f32; 4],
+}
+
 /// A texture usable both by Direct2D (bitmap) and by the shader.
 pub struct SharedTexture {
     pub bitmap: ID2D1Bitmap1,
@@ -99,6 +110,9 @@ pub struct GlassFx {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     ps_magnifier: ID3D11PixelShader,
+    /// None when it failed to build: only Apple mode is lost.
+    ps_morph: Option<ID3D11PixelShader>,
+    morph_constants: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     /// Output textures by panel size.
@@ -149,6 +163,7 @@ impl GlassFx {
         let vs_code = compile(s!("VSMain"), s!("vs_4_0"))?;
         let ps_code = compile(s!("PSMain"), s!("ps_4_0"))?;
         let ps_mag_code = compile(s!("PSMagnifier"), s!("ps_4_0"))?;
+        let ps_morph_code = compile(s!("PSMorph"), s!("ps_4_0")).ok();
         let err = |e: windows::core::Error| e.to_string();
         unsafe {
             let context = device.GetImmediateContext().map_err(err)?;
@@ -177,7 +192,19 @@ impl GlassFx {
             };
             let mut constants = None;
             device.CreateBuffer(&buffer_desc, None, Some(&mut constants)).map_err(err)?;
+            let mut ps_morph = None;
+            if let Some(code) = &ps_morph_code {
+                let _ = device.CreatePixelShader(bytes(code), None, Some(&mut ps_morph));
+            }
+            let morph_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<MorphParams>() as u32,
+                ..buffer_desc
+            };
+            let mut morph_constants = None;
+            device.CreateBuffer(&morph_desc, None, Some(&mut morph_constants)).map_err(err)?;
             Ok(Self {
+                ps_morph,
+                morph_constants: morph_constants.ok_or("morph constants")?,
                 device: device.clone(),
                 context,
                 vs: vs.ok_or("vertex shader")?,
@@ -188,6 +215,45 @@ impl GlassFx {
                 targets: HashMap::new(),
             })
         }
+    }
+
+    /// One morph frame straight into `target` (w x h).
+    /// `textures` = backdrop, sharp, popup content, icon.
+    pub fn render_morph(
+        &self,
+        target: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        textures: [&ID3D11ShaderResourceView; 4],
+        glass: &GlassParams,
+        morph: &MorphParams,
+    ) -> bool {
+        let Some(ps) = &self.ps_morph else { return false };
+        let c = &self.context;
+        unsafe {
+            c.UpdateSubresource(&self.constants, 0, None, glass as *const _ as *const _, 0, 0);
+            c.UpdateSubresource(&self.morph_constants, 0, None, morph as *const _ as *const _, 0, 0);
+            c.ClearState();
+            c.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.vs, None);
+            c.PSSetShader(ps, None);
+            c.PSSetConstantBuffers(0, Some(&[
+                Some(self.constants.clone()), Some(self.morph_constants.clone())]));
+            c.PSSetShaderResources(0, Some(&textures.map(|t| Some(t.clone()))));
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.Draw(3, 0);
+            c.ClearState();
+        }
+        true
     }
 
     /// Render one panel's glass; the returned bitmap has the panel's

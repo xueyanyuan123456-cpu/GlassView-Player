@@ -36,22 +36,18 @@ float3 sample_video(float2 window_px, float blur) {
     return lerp(clear, sample_blur(window_px), blur);
 }
 
-float4 PSMain(VSOut i) : SV_Target {
+// The glass material for one pixel: d = signed distance, n =
+// outward normal, extent = smaller side of the shape. Shared by
+// resting panels and the morph so the handoff is pixel equal.
+float4 shade(float2 p, float d, float2 n, float extent) {
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
-    float2 p = i.pos.xy;
-    float d = sdf(p);
     float mask = saturate(0.5 - d);
     if (mask <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
-
-    // Outward normal of the nearest edge.
-    float2 n = float2(sdf(p + float2(1, 0)) - sdf(p - float2(1, 0)),
-                      sdf(p + float2(0, 1)) - sdf(p - float2(0, 1)));
-    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
 
     // Lens: near the rim take the picture from further inside.
     // Small pills get a proportionally narrower lens.
     float u = frame_radius_unit.w;
-    float band = min(40.0 * u, 0.5 * min(shape.z, shape.w));
+    float band = max(min(40.0 * u, 0.5 * extent), 1.0);
     float e = saturate(1.0 + min(d, 0.0) / band);
     float2 bend = n * (0.6 * band * e * e * look.z);
     float2 q = client.xy + p - bend;
@@ -109,6 +105,88 @@ float4 PSMain(VSOut i) : SV_Target {
     g = saturate(g + lit * (0.75 * rim + 0.08 * e * e * e * e));
 
     return float4(g * mask, mask); // premultiplied alpha
+}
+
+float4 PSMain(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    // Outward normal of the nearest edge.
+    float2 n = float2(sdf(p + float2(1, 0)) - sdf(p - float2(1, 0)),
+                      sdf(p + float2(0, 1)) - sdf(p - float2(0, 1)));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    return shade(p, sdf(p), n, min(shape.z, shape.w));
+}
+
+// ---- Liquid morph (Apple popup mode) ----
+cbuffer Morph : register(b1) {
+    float4 pop_box;      // popup glass x, y, w, h in overlay px
+    float4 src_box;      // source button x, y, w, h (w = 0: none)
+    float4 radii_field;  // popup radius, source radius, field px, lens px
+    float4 content_look; // opacity, blur px, lens blur px, popup scale
+    float4 content_size; // popup content w, h, source content w, h
+    float4 fade;         // whole-shape alpha, unused
+};
+Texture2D popup_content : register(t2);  // premultiplied, no glass
+Texture2D source_content : register(t3); // button icon
+
+float box_sdf(float2 p, float4 box, float radius) {
+    float2 half_size = 0.5 * box.zw;
+    float rad = min(radius, min(half_size.x, half_size.y));
+    float2 q = abs(p - (box.xy + half_size)) - half_size + rad;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+}
+
+// Two shapes joined by the field: a smooth minimum makes the
+// neck appear and break on its own.
+float morph_sdf(float2 p) {
+    float a = box_sdf(p, pop_box, radii_field.x);
+    if (src_box.z < 0.5) return a;
+    float b = box_sdf(p, src_box, radii_field.y);
+    float k = radii_field.z * 1.6;
+    if (k < 0.01) return min(a, b);
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+float4 content_tap(Texture2D tex, float2 uv) {
+    float inside = all(uv >= 0.0) && all(uv <= 1.0) ? 1.0 : 0.0;
+    return tex.SampleLevel(samp, uv, 0) * inside;
+}
+
+float4 PSMorph(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    float d = morph_sdf(p);
+    if (d >= 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(morph_sdf(p + float2(1, 0)) - morph_sdf(p - float2(1, 0)),
+                      morph_sdf(p + float2(0, 1)) - morph_sdf(p - float2(0, 1)));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float4 glass = shade(p, d, n, min(pop_box.z, pop_box.w));
+
+    // Content rides the popup: uniform scale (text never
+    // stretches), bent near the rim, blurred while faint.
+    float band = max(0.45 * min(pop_box.z, pop_box.w), 1.0);
+    float rim = saturate(1.0 + min(box_sdf(p, pop_box, radii_field.x), 0.0) / band);
+    float2 q = p - n * radii_field.w * rim * rim;
+    float2 size = content_size.xy * content_look.w;
+    float2 uv = (q - (pop_box.xy + 0.5 * pop_box.zw)) / size + 0.5;
+    float radius = content_look.y + content_look.z * rim;
+    float4 c = content_tap(popup_content, uv);
+    if (radius > 0.25) {
+        for (int k = 0; k < 8; k++) {
+            float a = 0.7854 * k;
+            c += content_tap(popup_content, uv + float2(cos(a), sin(a)) * radius / size);
+        }
+        c /= 9.0;
+    }
+    c *= content_look.x;
+
+    if (src_box.z >= 0.5) {
+        float2 suv = (p - (src_box.xy + 0.5 * src_box.zw)) / content_size.zw + 0.5;
+        float4 icon = content_tap(source_content, suv) * (1.0 - content_look.x);
+        c = icon + c * (1.0 - icon.a);
+    }
+    // Premultiplied content over premultiplied glass, clipped.
+    float mask = saturate(0.5 - d);
+    return (c * mask + glass * (1.0 - c.a * mask)) * fade.x;
 }
 
 // Magnifier lens (build-new 16): same SDF/rim/dispersion
