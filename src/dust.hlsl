@@ -63,6 +63,13 @@ VsOut VSMain(uint id : SV_VertexID) {
     o.alpha = reverse > 0.5
         ? smoothstep(0.0, 0.4, 1.0 - t)
         : 1.0 - smoothstep(0.35, 1.0, t);
+    // build-new 25 handoff: assemble particles fade out over
+    // the last 70 ms while the real panel fades in under
+    // them (DUST_HANDOFF_MS in app.rs), so the two layers
+    // never stack at full brightness.
+    if (reverse > 0.5) {
+        o.alpha *= 1.0 - smoothstep(duration - 0.07, duration, time);
+    }
     return o;
 }
 

@@ -112,6 +112,11 @@ const HOVER_IN: f32 = 0.18;
 /// build-new 7): uniform per-frame cost paces smoothly, while
 /// a 40 ms cap made periodic frame-time spikes (build-new 8).
 const BACKDROP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(12);
+/// build-new 25: dust assemble handoff crossfade. The real
+/// panel fades in over the last 70 ms while the particle
+/// overlay fades out (dust.hlsl), so the two never stack at
+/// full brightness (the build-new 24 end-of-assemble flash).
+const DUST_HANDOFF_MS: u64 = 70;
 const HOVER_OUT: f32 = 0.25;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -1934,6 +1939,7 @@ impl App {
         if (rendered || force)
             && (self.ui_visible || self.magnifier_enabled || self.settings.sidebar_pinned
                 || self.sidebar_on_screen() || self.window_on_screen()
+                || self.favorite_on_screen() || self.settings_btn_on_screen()
                 || self.popup_open().is_some() || self.stats_open)
             && self.last_backdrop_capture
                 .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
@@ -2562,10 +2568,12 @@ impl App {
             }
         }
         if let Some(duration_s) = assemble_s {
-            // Reveal a hair before the overlay ends: particles
-            // settle over the real panel instead of a gap.
-            let duration_ms = (((duration_s * 1000.0).round() as u32)
-                .saturating_sub(8)).max(1);
+            // build-new 25: start the crossfade handoff 70 ms
+            // before the overlay ends (panel fades in as the
+            // particles fade out) instead of revealing at full
+            // opacity under still-settling particles.
+            let duration_ms = (((duration_s * 1000.0).round() as u64)
+                .saturating_sub(DUST_HANDOFF_MS)).max(1) as u32;
             self.popup_anims[kind.index()] = Some(PopupAnim {
                 exiting: false,
                 assembling: true,
@@ -2687,15 +2695,20 @@ impl App {
         }
         self.popup_anims[kind.index()] = None;
         if self.popup_open() == Some(kind) {
-            if let Some(popup) = self.popup_ref(kind) {
-                popup.panel.set_offset(0.0, 0.0);
-                popup.panel.set_opacity(1.0);
-                popup.panel.set_visible(true);
-            }
+            // Redraw BEFORE revealing so the first visible
+            // frame already carries current hover/backdrop,
+            // then crossfade in under the fading particles.
             match kind {
                 PopupKind::Menu => self.redraw_menu(),
                 PopupKind::Settings => self.redraw_settings(),
                 PopupKind::Stats => {}
+            }
+            if let Some(popup) = self.popup_ref(kind) {
+                popup.panel.set_offset(0.0, 0.0);
+                popup.panel.set_visible(true);
+                let log = self.paths.logs.join("app.log");
+                glass::animate_linear(&self.dcomp_device, &popup.panel.visual,
+                    AnimProp::Opacity, 0.0, 1.0, DUST_HANDOFF_MS as u32, &log);
             }
             self.commit_dcomp("popup assemble done");
         }
@@ -4092,6 +4105,21 @@ impl App {
             }
             let mut assembled = false;
             if dust_mode {
+                // Capture with the FINAL hover state: reveal is
+                // triggered before this move's hover update, so
+                // without this the particles carry the unhovered
+                // button and the real panel pops brighter at
+                // handoff (build-new 24 flash).
+                if rect.contains(self.last_mouse.0 as f32, self.last_mouse.1 as f32) {
+                    self.hover = if which == 0 {
+                        Hit::FavoriteButton
+                    } else {
+                        Hit::SettingsButton
+                    };
+                    self.hover_from = 1.0;
+                    self.hover_since =
+                        Instant::now() - std::time::Duration::from_secs(1);
+                }
                 // Capture the button offscreen, particles fly in.
                 let captured = {
                     let snap = self.snapshot();
@@ -4128,7 +4156,8 @@ impl App {
                         self.float_dust_until[which] = Some(
                             Instant::now()
                                 + std::time::Duration::from_millis(
-                                    ((duration * 1000.0) as u64).saturating_sub(8)));
+                                    ((duration * 1000.0) as u64)
+                                        .saturating_sub(DUST_HANDOFF_MS)));
                         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     }
                 }
@@ -4225,8 +4254,12 @@ impl App {
         }
     }
 
-    /// Dust assemble deadline for a floating button: reveal
-    /// the real panel under the settling particles.
+    /// Dust assemble handoff for a floating button
+    /// (build-new 25): redraw just this button first (fresh
+    /// backdrop/hover), then fade the real panel in over
+    /// DUST_HANDOFF_MS while the particle overlay fades out
+    /// in the shader — no full-brightness double stack, no
+    /// full redraw_ui after revealing.
     fn finish_float_dust(&mut self) {
         for which in 0..2 {
             if let Some(at) = self.float_dust_until[which] {
@@ -4237,16 +4270,40 @@ impl App {
                     } else {
                         self.settings_btn_on_screen()
                     };
+                    if on {
+                        if let Some(glass) = &self.glass {
+                            let snap = self.snapshot();
+                            if which == 0 {
+                                if let Some(panel) = &self.panel_favorite {
+                                    glass.draw_favorite_button(
+                                        panel, self.layout.favorite_btn, &snap);
+                                }
+                            } else if let Some(panel) = &self.panel_settings_btn {
+                                glass.draw_settings_button(
+                                    panel, self.layout.settings_btn, &snap);
+                            }
+                        }
+                    }
                     let panel = if which == 0 {
                         &self.panel_favorite
                     } else {
                         &self.panel_settings_btn
                     };
                     if let Some(panel) = panel {
-                        panel.set_opacity(if on { 1.0 } else { 0.0 });
+                        if on {
+                            let log = self.paths.logs.join("app.log");
+                            glass::animate_linear(
+                                &self.dcomp_device, &panel.visual,
+                                AnimProp::Opacity, 0.0, 1.0,
+                                DUST_HANDOFF_MS as u32, &log);
+                            // Pin the exact final opacity once
+                            // the crossfade should be done.
+                            self.arm_settle(DUST_HANDOFF_MS + 60);
+                        } else {
+                            panel.set_opacity(0.0);
+                        }
                     }
                     self.commit_dcomp("float dust done");
-                    self.redraw_ui();
                 }
             }
         }
@@ -5358,6 +5415,10 @@ impl App {
                 }
                 self.fav_grab = None;
                 self.fav_dragged = false;
+                // build-new 25: final unthrottled resample so
+                // the glass matches the drop position exactly.
+                self.last_backdrop_capture = None;
+                self.render_frame_forced();
                 self.redraw_ui();
                 return true;
             }
@@ -5373,6 +5434,10 @@ impl App {
                 }
                 self.fav_grab = None;
                 self.fav_dragged = false;
+                // build-new 25: final unthrottled resample so
+                // the glass matches the drop position exactly.
+                self.last_backdrop_capture = None;
+                self.render_frame_forced();
                 self.redraw_ui();
                 return true;
             }
@@ -5517,6 +5582,9 @@ impl App {
             panel.set_opacity(1.0);
         }
         self.commit_dcomp("favorite button drag");
+        // build-new 25: glass must resample at the new spot
+        // (12 ms throttled; forced while paused).
+        self.refresh_backdrop_now();
     }
 
     fn drag_settings_btn(&mut self, x: i32, y: i32) {
@@ -5547,6 +5615,9 @@ impl App {
             panel.set_opacity(1.0);
         }
         self.commit_dcomp("settings button drag");
+        // build-new 25: glass must resample at the new spot
+        // (12 ms throttled; forced while paused).
+        self.refresh_backdrop_now();
     }
 
     fn drag_volume(&mut self, x: f32) {
@@ -6194,6 +6265,13 @@ impl App {
     /// 16ms tick: autoscroll integration + star transition.
     fn on_anim_timer(&mut self) {
         let mut active = false;
+        // build-new 25: float dust handoff on the 16 ms anim
+        // timer, not only the 120 ms TIMER_UI watchdog, so
+        // the crossfade starts on time.
+        if self.float_dust_until.iter().any(|at| at.is_some()) {
+            active = true;
+            self.finish_float_dust();
+        }
         self.settle_sidebar_layout();
         if self.sidebar_layout_pending { active = true; }
         if self.autoscroll.is_none() {
