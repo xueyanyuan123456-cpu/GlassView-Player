@@ -347,6 +347,12 @@ pub struct GlassRenderer {
     content_armed: std::cell::Cell<Option<(u32, u32)>>,
     content_target: std::cell::RefCell<Option<SharedTexture>>,
     content_only: std::cell::Cell<bool>,
+    /// build-new 44: knob circles recorded during a content
+    /// capture, replayed by PSMorph as true glass SDFs.
+    content_knobs: std::cell::RefCell<Vec<[f32; 4]>>,
+    /// Next stroke_rounded is a content-layer knob rim the
+    /// morph shader redraws itself; skip the D2D copy.
+    suppress_knob_stroke: std::cell::Cell<bool>,
     /// Glass toggle knob animation per (page,row): (on, started, from_t).
     toggle_anim: std::cell::RefCell<std::collections::HashMap<(u8, usize), (bool, std::time::Instant, f32)>>,
 }
@@ -383,6 +389,8 @@ impl GlassRenderer {
                 content_armed: std::cell::Cell::new(None),
                 content_target: std::cell::RefCell::new(None),
                 content_only: std::cell::Cell::new(false),
+                content_knobs: std::cell::RefCell::new(Vec::new()),
+                suppress_knob_stroke: std::cell::Cell::new(false),
                 capture_armed: std::cell::Cell::new(false),
                 capture_size: std::cell::Cell::new(None),
                 capture_target: std::cell::RefCell::new(None),
@@ -480,6 +488,9 @@ impl GlassRenderer {
         }
     }
     fn stroke_rounded(&self, r: Rect, radius: f32, c: D2D1_COLOR_F, width: f32) {
+        if self.suppress_knob_stroke.replace(false) {
+            return;
+        }
         if let Some(b) = self.brush(c) {
             unsafe { self.d2d.DrawRoundedRectangle(&rounded(r, radius), &b, width, None) };
         }
@@ -846,7 +857,16 @@ impl GlassRenderer {
     /// False = caller draws the D2D fallback (content capture /
     /// no backdrop / shader unavailable).
     fn glass_knob(&self, panel_client: Rect, cx: f32, cy: f32, kr: f32, scale: f32, opacity: f64) -> bool {
-        if self.content_only.get() || kr <= 0.0 {
+        if kr <= 0.0 {
+            return false;
+        }
+        if self.content_only.get() {
+            // build-new 44: no fill here; PSMorph shades this
+            // circle with the landed knob's exact parameters.
+            let mut knobs = self.content_knobs.borrow_mut();
+            if knobs.len() < 12 {
+                knobs.push([cx, cy, kr, 0.0]);
+            }
             return false;
         }
         let d = (kr * 2.0).ceil();
@@ -859,15 +879,13 @@ impl GlassRenderer {
 
     /// Knob fallback when the shader pass is unavailable.
     fn knob_fallback(&self) -> Option<D2D1_COLOR_F> {
-        // build-new 43: in the morph content layer draw NO knob
-        // fill at all. Any flat grey sat on top of the morph
-        // glass and flashed against the landed shader knob
-        // (interior colour jump at handoff). Transparent here
-        // lets the morph glass itself show through, which is
-        // the same shade() the real knob lands with; the rim
-        // stroke (drawn by callers in both layers) keeps the
-        // knob readable. Dust capture is not content_only, so
-        // particles still get the true shader knob.
+        // build-new 44: in the morph content layer draw NO knob
+        // fill or rim at all. PSMorph replays the recorded
+        // circle as a glass SDF with the landed knob's shade
+        // parameters (43's transparent hole showed panel glass,
+        // whose small-radius refraction differs and jumped at
+        // handoff). Dust capture is not content_only, so
+        // particles still get the true shader knob directly.
         if self.content_only.get() {
             None
         } else {
@@ -878,6 +896,11 @@ impl GlassRenderer {
     /// Fill a knob whose shader pass was unavailable, honouring
     /// the content-layer transparency above.
     fn fill_knob_fallback(&self, cx: f32, cy: f32, kr: f32) {
+        if self.content_only.get() {
+            // Caller strokes the rim next; the morph shader
+            // draws it at the same alpha/sharpness instead.
+            self.suppress_knob_stroke.set(true);
+        }
         if let Some(c) = self.knob_fallback() {
             self.fill_circle(cx, cy, kr, c);
         }
@@ -1164,8 +1187,15 @@ impl GlassRenderer {
     /// Arm the next draw to produce only the content layer of
     /// a w x h panel (transparent where the glass would be).
     pub fn begin_content(&self, w: u32, h: u32) {
+        self.content_knobs.borrow_mut().clear();
+        self.suppress_knob_stroke.set(false);
         self.content_target.borrow_mut().take();
         self.content_armed.set(Some((w.max(2), h.max(2))));
+    }
+
+    /// Knob circles recorded by the last content capture.
+    pub fn take_content_knobs(&self) -> Vec<[f32; 4]> {
+        std::mem::take(&mut *self.content_knobs.borrow_mut())
     }
 
     pub fn take_content(&self) -> Option<SharedTexture> {
@@ -3353,7 +3383,12 @@ mod morph_gpu_tests {
                 radii_field: [28.0, 20.0, 20.0, 10.0],
                 content_look: [0.5, 2.0, 1.0, 1.0],
                 content_size: [200.0, 160.0, 2.0, 2.0],
-                fade: [1.0, 0.0, 0.0, 0.0],
+                fade: [1.0, 1.0, 0.0, 0.0],
+                knobs: {
+                    let mut k = [[0.0; 4]; 12];
+                    k[0] = [100.0, 80.0, 13.0, 0.0];
+                    k
+                },
             };
             // Draw, then again, as the tick loop does.
             for _ in 0..3 {

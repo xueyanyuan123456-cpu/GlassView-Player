@@ -23,6 +23,8 @@ pub(super) struct MorphRun {
     visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
     content: SharedTexture,
+    /// Knob circles in content px (build-new 44).
+    knobs: Vec<[f32; 4]>,
     icon: SharedTexture,
     icon_size: (f32, f32),
     last: Instant,
@@ -121,10 +123,12 @@ impl App {
         let Some(glass) = &self.glass else { return false };
         glass.begin_content(rect.w as u32, rect.h as u32);
         self.draw_morph_real(kind, rect);
+        let knobs = self.glass.as_ref()
+            .map(|g| g.take_content_knobs()).unwrap_or_default();
         let Some(content) = self.glass.as_ref().and_then(|g| g.take_content())
         else { return false };
         match self.morph.as_mut() {
-            Some(m) if m.kind == kind => { m.content = content; true }
+            Some(m) if m.kind == kind => { m.content = content; m.knobs = knobs; true }
             _ => false,
         }
     }
@@ -175,6 +179,8 @@ impl App {
         let Some(glass) = &self.glass else { return false };
         glass.begin_content(rect.w as u32, rect.h as u32);
         self.draw_morph_real(kind, rect);
+        let knobs = self.glass.as_ref()
+            .map(|g| g.take_content_knobs()).unwrap_or_default();
         let Some(content) = self.glass.as_ref().and_then(|g| g.take_content()) else {
             self.log("morph: content layer failed, normal animation");
             return false;
@@ -239,6 +245,7 @@ impl App {
             visual,
             swap_chain,
             content,
+            knobs,
             icon,
             icon_size,
             last: Instant::now(),
@@ -290,13 +297,18 @@ impl App {
         let o = run.overlay;
         let local = |r: ui::Rect| [r.x - o.x, r.y - o.y, r.w, r.h];
         // Content textures include the 1px inset around the glass.
+        let mut knobs = [[0.0f32; 4]; 12];
+        for (dst, src) in knobs.iter_mut().zip(&run.knobs) {
+            *dst = *src;
+        }
         let params = MorphParams {
             pop_box: local(f.popup),
             src_box: local(f.source),
             radii_field: [f.popup_radius, f.source_radius, f.field, f.lens],
             content_look: [f.opacity, f.content_blur, f.lens_blur, f.popup_scale],
             content_size: [run.rect.w, run.rect.h, run.icon_size.0, run.icon_size.1],
-            fade: [f.alpha, 0.0, 0.0, 0.0],
+            fade: [f.alpha, run.knobs.len().min(12) as f32, 0.0, 0.0],
+            knobs,
         };
         glass.draw_morph(&run.swap_chain, o, &run.content, &run.icon, &params,
                          self.scale, self.settings.glass_opacity)

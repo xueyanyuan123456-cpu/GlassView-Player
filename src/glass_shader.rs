@@ -44,7 +44,11 @@ pub struct MorphParams {
     pub radii_field: [f32; 4],
     pub content_look: [f32; 4],
     pub content_size: [f32; 4],
+    /// Whole-shape alpha, knob count, unused.
     pub fade: [f32; 4],
+    /// Knob circles in content px: cx, cy, radius, unused
+    /// (build-new 44; settings toggles/sliders, max 8 today).
+    pub knobs: [[f32; 4]; 12],
 }
 
 /// A texture usable both by Direct2D (bitmap) and by the shader.

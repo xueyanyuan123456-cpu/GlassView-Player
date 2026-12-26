@@ -39,7 +39,7 @@ float3 sample_video(float2 window_px, float blur) {
 // The glass material for one pixel: d = signed distance, n =
 // outward normal, extent = smaller side of the shape. Shared by
 // resting panels and the morph so the handoff is pixel equal.
-float4 shade(float2 p, float d, float2 n, float extent) {
+float4 shade_look(float2 p, float d, float2 n, float extent, float look_x) {
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
     float mask = saturate(0.5 - d);
     if (mask <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
@@ -82,7 +82,7 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     // build-new 41: knob passes encode concentration as
     // -(value + 2) in look.x: same dimming/tint, but no rim
     // light (on a tiny circle it reads as a white specular dot).
-    float conc = look.x < -1.0 ? -look.x - 2.0 : look.x;
+    float conc = look_x < -1.0 ? -look_x - 2.0 : look_x;
     // Legibility dimming scales with dark-base concentration:
     // 0% = zero dimming, pure blurred backdrop + refraction
     // (build-new 9; dimming used to be unconditional, so 0%
@@ -103,7 +103,7 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     // Rounded edge darkens, then the light: brightest upper left,
     // weaker where it leaves at the lower right.
     g *= 1.0 - 0.10 * e * e;
-    if (look.x >= -1.0) { // panels only; knobs stay pure glass
+    if (look_x >= -1.0) { // panels only; knobs stay pure glass
         float f = dot(n, float2(-0.6, -0.8));
         float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
         float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));
@@ -111,6 +111,10 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     }
 
     return float4(g * mask, mask); // premultiplied alpha
+}
+
+float4 shade(float2 p, float d, float2 n, float extent) {
+    return shade_look(p, d, n, extent, look.x);
 }
 
 float4 PSMain(VSOut i) : SV_Target {
@@ -129,7 +133,8 @@ cbuffer Morph : register(b1) {
     float4 radii_field;  // popup radius, source radius, field px, lens px
     float4 content_look; // opacity, blur px, lens blur px, popup scale
     float4 content_size; // popup content w, h, source content w, h
-    float4 fade;         // whole-shape alpha, unused
+    float4 fade;         // whole-shape alpha, knob count, unused
+    float4 knobs[12];    // knob cx, cy, radius in content px
 };
 Texture2D popup_content : register(t2);  // premultiplied, no glass
 Texture2D source_content : register(t3); // button icon
@@ -192,7 +197,45 @@ float4 PSMorph(VSOut i) : SV_Target {
     }
     // Premultiplied content over premultiplied glass, clipped.
     float mask = saturate(0.5 - d);
-    return (c * mask + glass * (1.0 - c.a * mask)) * fade.x;
+    float4 out_c = c * mask + glass * (1.0 - c.a * mask);
+
+    // build-new 44: knob circles as true glass SDFs over the
+    // content, shaded exactly like the landed glass_knob pass
+    // (same concentration from look.x, rim light off via the
+    // -(conc + 2) encoding, same extent-scaled lens band), so
+    // the handoff has no interior colour jump. Centres ride
+    // the content transform (uniform scale + rim bend); the
+    // rim stroke is redrawn here at the landed alpha/width
+    // because the content layer no longer carries either.
+    int knob_count = (int)fade.y;
+    for (int k = 0; k < 12; k++) {
+        if (k >= knob_count) break;
+        float2 kc = pop_box.xy + 0.5 * pop_box.zw
+            + (knobs[k].xy - 0.5 * content_size.xy) * content_look.w;
+        // Same rim bend the content sampling applies.
+        float2 kn = float2(morph_sdf(kc + float2(1, 0)) - morph_sdf(kc - float2(1, 0)),
+                           morph_sdf(kc + float2(0, 1)) - morph_sdf(kc - float2(0, 1)));
+        kn = dot(kn, kn) > 1e-8 ? normalize(kn) : float2(0.0, -1.0);
+        float krim = saturate(1.0 + min(box_sdf(kc, pop_box, radii_field.x), 0.0) / band);
+        kc += kn * radii_field.w * krim * krim;
+        float kr = max(knobs[k].z * content_look.w, 0.5);
+        float2 rel = p - kc;
+        float dist = length(rel);
+        float kd = dist - kr;
+        if (kd > 3.0) continue;
+        float2 nrm = dist > 1e-4 ? rel / dist : float2(0.0, -1.0);
+        float4 knob = shade_look(p, kd, nrm, 2.0 * kr, -(look.x + 2.0));
+        float ka = content_look.x * mask;
+        out_c = knob * ka + out_c * (1.0 - knob.a * ka);
+        // Rim stroke: white 0.55, ~1.05 unit px wide, softened
+        // by the same blur the content carries.
+        float width = 1.05 * frame_radius_unit.w * content_look.w;
+        float soft = 1.0 + radius;
+        float cover = saturate((0.5 * width + 0.5 + radius - abs(kd)) / soft);
+        float sa = 0.55 * cover * ka;
+        out_c = float4(sa, sa, sa, sa) + out_c * (1.0 - sa);
+    }
+    return out_c * fade.x;
 }
 
 // Magnifier lens (build-new 16): same SDF/rim/dispersion
