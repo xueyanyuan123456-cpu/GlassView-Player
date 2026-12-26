@@ -1,53 +1,49 @@
-# ✨ GlassView-Player · 倍速重构分支
+# GlassView-Player
 
-> 一块会放视频的液态玻璃，软乎乎、亮晶晶，还跑得飞快 (˶ᵔᵕᵔ˶)
+**English** · [简体中文](README.zh-CN.md)
 
-Portable Windows video player: Rust shell + patched libmpv 0.42.0, liquid glass UI, DirectComposition native animations (240Hz-friendly).
+A portable Windows video player with a liquid-glass interface: a Rust shell around a patched libmpv 0.42.0, with DirectComposition native animations designed for high-refresh displays (240 Hz friendly).
 
-> 🌿 **这里是「倍速重构」分支的版本哦！** 不是 main 分支那位稳重的大哥，这位是被 xue 和 Muse 一起调教了十八个版本、终于臻完美的小可爱。
->
-> 当前版本：**build-new 18**。完整便携包：`GlassView-Player.exe` + 115 个 DLL（含自制补丁版 `libmpv-2.dll`）+ 空 `data/`，共 117 项，解压即用，一个都不能少～
+Current release: **build-new 46** (speed-rework branch).
 
-## 🍑 关于开发
+## Download
 
-这个播放器是 **xue** 和他的 AI Muse **Muse（Muse）** 一起熬夜搓出来的！
+- Latest portable package: [build-new 46 release](https://github.com/xueyanyuan123456-cpu/GlassView-Player/releases/tag/build-new-46)
+- Direct download: [GlassView-Player-build-new-46-portable.zip](https://github.com/xueyanyuan123456-cpu/GlassView-Player/releases/download/build-new-46/GlassView-Player-build-new-46-portable.zip)
 
-- xue 负责：提需求、实机测试、240Hz 手感把关、在卡顿的时候发「??????」
-- Muse负责：写代码、改补丁、盯编译、半夜陪调玻璃透明度
-- 从 build 1 一路迭代到 build-new 18，每一版都先列清单、等 xue 说「开始」才动工，不许反向优化，不许搞坏调教好的功能 —— 这是家规！
+Unzip anywhere and run `GlassView-Player.exe`. The package contains the executable, 115 DLLs (including the patched `libmpv-2.dll`), and an empty `data/` folder — 117 items in total. Keep the DLLs next to the executable.
 
-## ⬇️ 下载
+The program is unsigned, so Windows SmartScreen or your browser may warn about it. Only run it if you downloaded it from this repository.
 
-- 最新版：[Releases](https://github.com/xueyanyuan123456-cpu/GlassView-Player/releases/latest) 下载 `GlassView-Player-build-new-18-portable.zip`
-- 解压到任意文件夹，双击 `GlassView-Player.exe` 即可；不要把 exe 单独拷走，DLL 必须与 exe 同目录，它们是一家人 ( •̀ ω •́ )✧
-- 未签名程序，Windows SmartScreen / 浏览器可能提示危险，确认来源为本仓库后选择保留/仍要运行
-- 升级：关闭播放器后用新版 exe 覆盖即可，保留自己的 `data/`（设置/收藏/进度都在里面，千万别删，那是宝贝）
+To upgrade, close the player and overwrite the executable (or unzip the new package over the old folder). Keep your `data/` folder: settings, favorites, and playback positions live there.
 
-## 🌈 特性
+## Features
 
-- **液态玻璃 UI**：深色玻璃 + backdrop 模糊采样、边缘折射/色散/rim 光，透明度（深色底浓度）、磨砂、折射、色散、渲染分辨率（50%–100%）均可在设置「玻璃外观」实时调整，0% 为零底色，通透得像果冻
-- **倍速重构**（本分支的招牌菜！）：自制补丁 libmpv（多段时钟分段计时 + `audio-buffer=0.03`），长按 → 约 96ms 速度斜坡无级爬升至设定倍速（上限 3x），松开平滑回落，按下/松开无跳帧顿挫，丝滑～
-- **侧边栏**：当前文件夹全部视频、内存缩略图（原比例、零写盘）、排序、拖宽、收藏夹、右边缘弹出、中键自动滚动；收藏夹在侧边栏关闭时可临时例外弹出一次，贴心吧
-- **字幕 / 音轨**：设置二级菜单切换字幕开关、字幕轨道（内置 + 同名外挂自动加载）、音轨
-- **玻璃放大镜** 🔍：视频区中键开关，圆形/正方形、大小滑块（可调非常大）+ 滚轮无极调大小、放大倍率 1.5–4.0x，边缘折射色散与 UI 同风格，像拿着一块小玻璃在画面上滑
-- **控制条**：收藏夹药丸、倍速药丸、自动隐藏小眼睛 👁️（与侧边栏/右上角窗口按钮互相独立触发）、侧边栏蓝色开关；悬停不自动关闭，乖乖等你
-- **动画**：设置/二级菜单/右键菜单打开关闭均有 DComp 合成器动画（280ms，可中断），开也优雅关也优雅
-- **完全便携**：配置、收藏、日志（封顶 1MB）、断点续播全在软件目录 `data/` 内，不写注册表/C 盘；缩略图与文件夹扫描缓存只放内存，关掉就忘，干干净净
-- **其它**：顺序播放/单视频循环、多实例（自动降缓存上限）、窗口位置大小记忆、`amf_frc` AMD 插帧开关（默认关）、F5 数据覆盖层、设置数字项中键手动输入
+- **Liquid-glass UI** — dark translucent glass with real backdrop sampling, blur, edge refraction, chromatic dispersion, and rim light. Tint concentration, frost, refraction, dispersion, and render scale (50%–100%) are adjustable live under Settings → Glass Appearance; 0% tint is fully clear.
+- **Smooth speed ramp** — the patched libmpv (segmented clock timing + `audio-buffer=0.03`) lets you hold → to ramp playback speed up smoothly (up to 3x) and release to glide back, with no frame jumps.
+- **Three popup animation modes** — Normal (rise/fade), Dust (particle dissolve/assemble), and Apple (liquid-glass morph with a spring, interruptible). Settings pages slide between levels on the same Apple spring.
+- **Glass controls throughout** — seek knob, toggle switches, and sliders are rendered by the same glass shader as the panels, so they refract the video behind them.
+- **Sidebar playlist** — every video in the current folder, in-memory thumbnails at native aspect ratio (nothing written to disk), sorting, drag-to-resize, favorites, edge hover to open, middle-click auto-scroll.
+- **Floating star & gear** — independently draggable, scroll to resize, positions remembered; they pop in at twice the Apple animation speed.
+- **Subtitles & audio tracks** — toggle subtitles, cycle subtitle tracks (embedded plus same-name external files auto-loaded) and audio tracks from Settings.
+- **Glass magnifier** — middle-click the video to toggle; round or square lens, size 160–1600 (scroll to resize), zoom 1.5x–4.0x, with the same refraction style as the UI.
+- **AMD frame interpolation** — optional `amf_frc` toggle in the menu/settings (off by default; may stutter on some videos).
+- **Fully portable** — configuration, favorites, logs (capped at 1 MB), and resume positions all live in `data/` next to the executable. Nothing is written to the registry or the C: drive; thumbnails and folder scans are memory-only.
+- **More** — sequential / single-video loop playback, window position and size memory, volume up to 130, F5 stats overlay, middle-click numeric input in Settings, 20 supported video extensions including `.m4s`.
 
-## 🎮 操作
+## Controls
 
-- 拖文件 / Ctrl+O 打开；左键单击/空格 播放暂停；双击/F 全屏；右键菜单；Esc 关闭弹窗/退出全屏
-- ←/→ 短按快退/快进（秒数可调），长按 → 倍速、松开恢复
-- 视频区中键：开关放大镜（开启时滚轮调镜头大小，关闭时滚轮调音量）；侧边栏中键：自动滚动
-- Tab/L 侧边栏开关；S 设置；M 静音；Ctrl+D 收藏当前视频；F5 数据覆盖层
-- 拖动窗口只在界面上方 20% 区域，别乱拽人家啦
+- Drag a file in, or Ctrl+O to open · Left-click / Space: play-pause · Double-click / F: fullscreen · Right-click: menu · Esc: close popup / exit fullscreen
+- ← / →: short press to seek (step adjustable), hold → for speed ramp, release to return
+- Middle-click video: magnifier on/off (scroll resizes the lens; with the magnifier off, scroll adjusts volume) · Middle-click sidebar: auto-scroll
+- Tab / L: sidebar · S: settings · M: mute · Ctrl+D: favorite current video · F5: stats overlay
+- Drag the window by the top 20% of the interface
 
-## 🔧 内核说明
+## About the core
 
-- libmpv 固定 0.42.0，不自动更新；倍速重构分支使用带补丁的自制 DLL（补丁见 `mpv-patches/0001-speed-rework.patch`），依赖 DLL 随包同目录分发
-- 玻璃设计参考 modern_glass_zh（ModernGlass/ModernZ 思路，LGPL-2.1），着色器为 HLSL 重写并保留署名
+- libmpv is pinned at 0.42.0 and does not auto-update. This branch ships a self-built patched `libmpv-2.dll` (see `mpv-patches/0001-speed-rework.patch`); its dependency DLLs are distributed alongside it.
+- Glass design is inspired by modern_glass_zh (ModernGlass / ModernZ approach, LGPL-2.1); shaders are rewritten in HLSL with attribution retained.
 
 ---
 
-Made with 💖 by **xue** × **Muse (Muse)** · 倍速重构分支 · build-new 18 臻完美收官 🎉
+Built by **xue** with **Muse** · build-new 46
