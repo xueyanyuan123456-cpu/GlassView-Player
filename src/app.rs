@@ -28,7 +28,7 @@
 //! - Title shows file + position; feedback is the glass UI only
 //!   (mpv OSD disabled: osd-level=0, osd-bar=no; subtitles unaffected)
 
-use crate::favorites::FavoritesStore;
+use crate::favorites::{same_path, FavoritesStore};
 use crate::gesture::{self, Button, Gesture, Press};
 use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
 use crate::thumbs::ThumbWorker;
