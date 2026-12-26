@@ -116,6 +116,9 @@ pub struct GlassFx {
     ps_magnifier: ID3D11PixelShader,
     /// None when it failed to build: only Apple mode is lost.
     ps_morph: Option<ID3D11PixelShader>,
+    /// Settings page transition (build-new 45); None loses
+    /// only that animation (old slide+fade fallback).
+    ps_page: Option<ID3D11PixelShader>,
     /// Why the morph shader is missing, for app.log.
     pub morph_error: Option<String>,
     morph_constants: ID3D11Buffer,
@@ -170,6 +173,7 @@ impl GlassFx {
         let ps_code = compile(s!("PSMain"), s!("ps_4_0"))?;
         let ps_mag_code = compile(s!("PSMagnifier"), s!("ps_4_0"))?;
         let ps_morph_code = compile(s!("PSMorph"), s!("ps_4_0"));
+        let ps_page_code = compile(s!("PSPage"), s!("ps_4_0"));
         let err = |e: windows::core::Error| e.to_string();
         unsafe {
             let context = device.GetImmediateContext().map_err(err)?;
@@ -210,10 +214,15 @@ impl GlassFx {
                 ByteWidth: std::mem::size_of::<MorphParams>() as u32,
                 ..buffer_desc
             };
+            let mut ps_page = None;
+            if let Ok(code) = &ps_page_code {
+                let _ = device.CreatePixelShader(bytes(code), None, Some(&mut ps_page));
+            }
             let mut morph_constants = None;
             device.CreateBuffer(&morph_desc, None, Some(&mut morph_constants)).map_err(err)?;
             Ok(Self {
                 ps_morph,
+                ps_page,
                 morph_error,
                 morph_constants: morph_constants.ok_or("morph constants")?,
                 device: device.clone(),
@@ -239,7 +248,35 @@ impl GlassFx {
         glass: &GlassParams,
         morph: &MorphParams,
     ) -> bool {
-        let Some(ps) = &self.ps_morph else { return false };
+        self.render_morph_inner(target, w, h, textures, glass, morph, false)
+    }
+
+    /// One settings page-transition frame (build-new 45).
+    /// `textures` = backdrop, sharp, old page, new page.
+    pub fn render_page(
+        &self,
+        target: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        textures: [&ID3D11ShaderResourceView; 4],
+        glass: &GlassParams,
+        morph: &MorphParams,
+    ) -> bool {
+        self.render_morph_inner(target, w, h, textures, glass, morph, true)
+    }
+
+    fn render_morph_inner(
+        &self,
+        target: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        textures: [&ID3D11ShaderResourceView; 4],
+        glass: &GlassParams,
+        morph: &MorphParams,
+        page: bool,
+    ) -> bool {
+        let ps = if page { &self.ps_page } else { &self.ps_morph };
+        let Some(ps) = ps else { return false };
         let c = &self.context;
         unsafe {
             c.UpdateSubresource(&self.constants, 0, None, glass as *const _ as *const _, 0, 0);

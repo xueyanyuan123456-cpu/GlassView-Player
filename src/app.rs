@@ -32,7 +32,8 @@ use crate::favorites::{same_path, FavoritesStore};
 use crate::gesture::{self, Button, Gesture, Press};
 use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixels, UiSnapshot};
 use crate::thumbs::ThumbWorker;
-use crate::morph::Motion as MorphMotion;
+use crate::glass_shader::{MorphParams, SharedTexture};
+use crate::morph::{Motion as MorphMotion, PageMotion};
 use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
@@ -40,6 +41,8 @@ use crate::paths::PortablePaths;
 use crate::settings::{PlaybackMode, PopupAnimMode, Settings};
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -100,6 +103,8 @@ mod app_morph;
 const WM_MPV_FRAME: u32 = WM_APP + 1;
 const WM_MPV_EVENT: u32 = WM_APP + 2;
 const WM_THUMB_READY: u32 = WM_APP + 3;
+/// build-new 45: settings page spring tick (WM_APP + 4 is morph).
+const WM_PAGE_TICK: u32 = WM_APP + 5;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -149,6 +154,28 @@ struct Autoscroll {
 /// In-flight DComp animation, tracked so interruption resumes from
 /// the current presentation value instead of jumping.
 struct FloatPop { motion: MorphMotion, last: Instant }
+
+/// build-new 45: settings page-to-page Apple spring. Both
+/// pages' content layers (no glass) are captured once; every
+/// compositor frame PSPage slides them inside the stationary
+/// glass panel. Logical page flips at click time, so hit
+/// testing already targets the destination and a back tap
+/// mid-flight reverses from the current position/speed.
+struct PageAnim {
+    from: u8,
+    to: u8,
+    /// +1 entering a sub-page, -1 returning.
+    dir: f32,
+    motion: PageMotion,
+    old: SharedTexture,
+    new: SharedTexture,
+    /// Knob circles, w = page (0 old, 1 new).
+    knobs: Vec<[f32; 4]>,
+    rect: ui::Rect,
+    last: Instant,
+    running: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+}
 #[derive(Clone, Copy)]
 struct AnimState { started: Instant, from: f32, to: f32, duration_ms: u32, linear: bool }
 impl AnimState {
@@ -356,6 +383,8 @@ struct App {
     dust_host: Option<(IDCompositionVisual, Instant)>,
     /// Apple mode stand-in layer while a popup morphs.
     morph: Option<app_morph::MorphRun>,
+    /// build-new 45: settings page transition in flight.
+    page_anim: Option<PageAnim>,
     /// Right-click point the menu grows out of.
     menu_anchor: (f32, f32),
     /// After enabling via Tab/button the sidebar reveals as
@@ -937,6 +966,7 @@ impl App {
             dust_live: None,
             dust_host: None,
             morph: None,
+            page_anim: None,
             menu_anchor: (0.0, 0.0),
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
@@ -1574,6 +1604,14 @@ impl App {
     }
 
     fn redraw_settings(&self) {
+        // build-new 45: while the page spring runs, PSPage owns
+        // the panel pixels (240 Hz tick, latest backdrop); a
+        // normal redraw (backdrop tick, hover) would stomp the
+        // sliding frame with the landed page. Settle/cancel
+        // redraws the real page.
+        if self.page_anim.is_some() {
+            return;
+        }
         if let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) {
             if self.settings_open {
                 let r = self.popup_rect(PopupKind::Settings);
@@ -3207,6 +3245,12 @@ impl App {
             return;
         }
         self.closing_popup = Some(kind);
+        if kind == PopupKind::Settings {
+            // Page spring owns the panel pixels; end it so the
+            // morph/dust capture below redraws the logical page
+            // (build-new 45; stale-page flash class, cf. 43).
+            self.stop_page_anim(false);
+        }
         if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
         }
@@ -5235,6 +5279,7 @@ impl App {
                 self.log(&format!("settings {before} -> {before} ({reason}: popup unavailable)"));
                 return;
             }
+            self.stop_page_anim(false);
             self.settings_open = true;
             self.settings_page = 0;
             self.settings_edit = None;
@@ -5606,8 +5651,9 @@ impl App {
     }
     fn cancel_settings_edit(&mut self){ self.settings_edit=None; self.redraw_settings(); }
 
-    /// build-new 17: sub-page slide+fade on compositor.
-    /// dir>0 entering sub-page (from right), dir<0 back.
+    /// build-new 17 fallback: sub-page slide+fade on the
+    /// compositor, used only when the page spring cannot run
+    /// (no backdrop / shader unavailable).
     fn animate_settings_page(&self, dir: f32) {
         if let Some(popup) = self.popup_ref(PopupKind::Settings) {
             let log = self.paths.logs.join("app.log");
@@ -5621,6 +5667,198 @@ impl App {
         }
     }
 
+    /// Capture one settings page's content layer (no glass,
+    /// knobs recorded for the shader) exactly as the morph
+    /// content capture does. Hover is cleared so neither page
+    /// carries a frozen highlight into the slide.
+    fn capture_settings_content(
+        &mut self,
+        page: u8,
+        rect: ui::Rect,
+    ) -> Option<(SharedTexture, Vec<[f32; 4]>)> {
+        let glass = self.glass.as_ref()?;
+        let (saved_page, saved_hover) = (self.settings_page, self.hover);
+        self.settings_page = page;
+        self.hover = Hit::None;
+        glass.begin_content(rect.w.round() as u32, rect.h.round() as u32);
+        self.redraw_settings();
+        let knobs = self.glass.as_ref()
+            .map(|g| g.take_content_knobs()).unwrap_or_default();
+        let content = self.glass.as_ref().and_then(|g| g.take_content());
+        self.settings_page = saved_page;
+        self.hover = saved_hover;
+        content.map(|c| (c, knobs))
+    }
+
+    /// build-new 45: navigate settings pages on the Apple
+    /// spring (response = Apple slider, damping 0.75 enter /
+    /// 0.8 back) in every popup animation mode — the mode
+    /// slider governs popup open/close, page navigation is
+    /// always this slide. The glass panel never moves; both
+    /// content layers slide inside it, old page blurring and
+    /// fading as it leaves. False = caller uses the fallback.
+    fn start_settings_page_transition(&mut self, from: u8, to: u8, dir: f32) -> bool {
+        // Mid-flight reversal: same two pages, swap endpoints
+        // and carry position + velocity through.
+        if matches!(&self.page_anim, Some(a) if a.from == to && a.to == from) {
+            if let Some(a) = self.page_anim.as_mut() {
+                std::mem::swap(&mut a.old, &mut a.new);
+                std::mem::swap(&mut a.from, &mut a.to);
+                a.dir = dir;
+                for knob in &mut a.knobs {
+                    knob[3] = 1.0 - knob[3];
+                }
+                a.motion.reverse();
+                a.last = Instant::now();
+            }
+            self.settings_page = to;
+            if let Some(a) = &self.page_anim {
+                let _ = self.render_page_frame(a);
+            }
+            return true;
+        }
+        self.stop_page_anim(false);
+        if !self.glass.as_ref().map(|g| g.has_backdrop()).unwrap_or(false) {
+            self.log("page: no backdrop yet, slide+fade fallback");
+            return false;
+        }
+        let rect = self.popup_rect(PopupKind::Settings);
+        let Some((old, mut knobs)) = self.capture_settings_content(from, rect)
+        else {
+            self.log("page: old content capture failed, slide+fade fallback");
+            return false;
+        };
+        let Some((new, new_knobs)) = self.capture_settings_content(to, rect)
+        else {
+            self.log("page: new content capture failed, slide+fade fallback");
+            return false;
+        };
+        for knob in &mut knobs {
+            knob[3] = 0.0;
+        }
+        knobs.extend(new_knobs.into_iter().map(|mut k| { k[3] = 1.0; k }));
+        knobs.truncate(12);
+        let anim = PageAnim {
+            from,
+            to,
+            dir,
+            motion: PageMotion::new(dir > 0.0, self.settings.apple_anim_duration as f32),
+            old,
+            new,
+            knobs,
+            rect,
+            last: Instant::now(),
+            running: Arc::new(AtomicBool::new(true)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        // First frame before the logical flip is visible: at
+        // progress 0 it is the old page, pixel-equal content.
+        if let Err(e) = self.render_page_frame(&anim) {
+            self.log(&format!("page: first frame failed ({e}), slide+fade fallback"));
+            return false;
+        }
+        self.settings_page = to;
+        // One message per compositor frame (240 Hz here),
+        // same clock as the morph tick.
+        let (running, pending, hwnd) =
+            (anim.running.clone(), anim.pending.clone(), self.hwnd.0 as usize);
+        std::thread::spawn(move || {
+            while running.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !pending.swap(true, Ordering::AcqRel)
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_PAGE_TICK,
+                                     WPARAM(0), LPARAM(0))
+                    }.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.page_anim = Some(anim);
+        // 16 ms timer only as the occlusion watchdog backstop.
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        true
+    }
+
+    fn render_page_frame(&self, anim: &PageAnim) -> Result<(), String> {
+        let glass = self.glass.as_ref().ok_or("no glass renderer")?;
+        let popup = self.settings_popup.as_ref().ok_or("no settings popup")?;
+        let rect = anim.rect;
+        let mut knobs = [[0.0f32; 4]; 12];
+        for (dst, src) in knobs.iter_mut().zip(&anim.knobs) {
+            *dst = *src;
+        }
+        let params = MorphParams {
+            pop_box: [1.0, 1.0, rect.w - 2.0, rect.h - 2.0],
+            src_box: [0.0; 4],
+            radii_field: [28.0 * self.scale, 0.0, 0.0, 0.0],
+            content_look: [anim.motion.progress(), anim.dir, 5.0 * self.scale, 0.0],
+            content_size: [rect.w.round(), rect.h.round(),
+                           rect.w.round(), rect.h.round()],
+            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w, 0.0],
+            knobs,
+        };
+        glass.draw_settings_page(&popup.panel, rect, &anim.old, &anim.new,
+                                 &params, self.scale, self.settings.glass_opacity)
+    }
+
+    pub(super) fn on_page_tick(&mut self) {
+        let Some(mut anim) = self.page_anim.take() else { return };
+        anim.pending.store(false, Ordering::Release);
+        if !self.settings_open {
+            anim.running.store(false, Ordering::Release);
+            return;
+        }
+        let now = Instant::now();
+        anim.motion.advance(now.duration_since(anim.last).as_secs_f32());
+        anim.last = now;
+        let done = anim.motion.settled();
+        if done {
+            anim.motion.finish();
+        }
+        let drawn = self.render_page_frame(&anim);
+        if let Err(e) = &drawn {
+            self.log(&format!("page: frame failed ({e}), landing"));
+        }
+        if done || drawn.is_err() {
+            anim.running.store(false, Ordering::Release);
+            // Landed page redrawn normally: same glass, same
+            // knob shade, hover highlight live again.
+            self.redraw_settings();
+        } else {
+            self.page_anim = Some(anim);
+        }
+    }
+
+    /// End the page spring now (settle instantly). With
+    /// `redraw`, the landed logical page is repainted; close
+    /// paths pass false and repaint through their own capture.
+    fn stop_page_anim(&mut self, redraw: bool) {
+        if let Some(anim) = self.page_anim.take() {
+            anim.running.store(false, Ordering::Release);
+            if redraw {
+                self.redraw_settings();
+            }
+        }
+    }
+
+    /// Navigate or fall back: the one entry settings_click
+    /// uses for every page change.
+    fn goto_settings_page(&mut self, to: u8, dir: f32) {
+        let from = self.settings_page;
+        if from == to {
+            return;
+        }
+        if !self.start_settings_page_transition(from, to, dir) {
+            self.settings_page = to;
+            self.redraw_settings();
+            self.animate_settings_page(dir);
+        }
+    }
+
     /// A click on a settings row, on whichever page is showing.
     fn settings_click(&mut self, row: usize) {
         // Glass toggle knob slide (build-new 39): keep the
@@ -5629,21 +5867,25 @@ impl App {
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         if self.settings_page == 0 {
             if row == ui::GLASS_ENTRY_ROW {
-                self.settings_page = 1;
-                self.redraw_settings();
-                self.animate_settings_page(1.0);
+                self.goto_settings_page(1, 1.0);
             } else if row == ui::MEDIA_ENTRY_ROW {
-                self.settings_page = 2;
-                self.redraw_settings();
-                self.animate_settings_page(1.0);
+                self.goto_settings_page(2, 1.0);
             } else {
+                // Acting on a row lands any page slide first,
+                // so the change paints on the real page.
+                self.stop_page_anim(true);
                 self.settings_row_activate(row);
             }
             return;
         }
         if self.settings_page == 2 {
+            if row == ui::MEDIA_BACK_ROW {
+                self.goto_settings_page(0, -1.0);
+                self.redraw_ui();
+                return;
+            }
+            self.stop_page_anim(true);
             match row {
-                ui::MEDIA_BACK_ROW => self.settings_page = 0,
                 ui::MEDIA_SUB_TOGGLE_ROW => self.toggle_subtitles(),
                 ui::MEDIA_SUB_TRACK_ROW => self.cycle_track("sub"),
                 ui::MEDIA_AUDIO_TRACK_ROW => self.cycle_track("audio"),
@@ -5655,14 +5897,17 @@ impl App {
                 }
                 _ => return,
             }
-            let back = row == ui::MEDIA_BACK_ROW;
             self.redraw_settings();
-            if back { self.animate_settings_page(-1.0); }
             self.redraw_ui();
             return;
         }
+        if row == ui::GLASS_BACK_ROW {
+            self.goto_settings_page(0, -1.0);
+            self.redraw_ui();
+            return;
+        }
+        self.stop_page_anim(true);
         match row {
-            ui::GLASS_BACK_ROW => self.settings_page = 0,
             ui::GLASS_RESET_ROW => {
                 let d = Settings::default();
                 self.settings.glass_opacity = d.glass_opacity;
@@ -5678,9 +5923,7 @@ impl App {
             ui::GLASS_ANIM_MODE_ROW => {}
             _ => return,
         }
-        let back = row == ui::GLASS_BACK_ROW;
         self.redraw_settings();
-        if back { self.animate_settings_page(-1.0); }
         self.redraw_ui();
     }
 
@@ -5713,6 +5956,7 @@ impl App {
     fn hard_dismiss_popups(&mut self, why: &str) {
         let had = self.popup_open().is_some()
             || self.popup_anims.iter().any(|a| a.is_some());
+        self.stop_page_anim(false);
         self.cancel_dust();
         self.menu_rect = None;
         self.settings_open = false;
@@ -7000,6 +7244,17 @@ impl App {
             self.log("morph: overdue (occluded?), hard dismiss");
             self.hard_dismiss_popups("morph overdue");
         }
+        // Page spring occlusion timeout: DwmFlush ticks can
+        // stall while covered; land the page instead of
+        // freezing mid-slide with redraws suppressed.
+        if matches!(&self.page_anim,
+            Some(a) if a.last.elapsed() > std::time::Duration::from_millis(2500))
+        {
+            self.log("page: overdue (occluded?), landing");
+            self.stop_page_anim(true);
+        } else if self.page_anim.is_some() {
+            active = true;
+        }
         if let Some(at) = self.favorite_anim {
             if at.elapsed().as_secs_f32() >= 0.28 {
                 self.favorite_anim = None;
@@ -7236,7 +7491,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -7351,6 +7606,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         app_morph::WM_MORPH_TICK => {
             app.on_morph_tick();
+            LRESULT(0)
+        }
+        WM_PAGE_TICK => {
+            app.on_page_tick();
             LRESULT(0)
         }
         WM_MPV_EVENT => {
@@ -7720,6 +7979,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         ui::ClickRoute::Settings(Some(row))
                             if app.settings_page == 1
                                 && row == ui::GLASS_ANIM_MODE_ROW => {
+                            app.stop_page_anim(true);
                             if let Some(mode) =
                                 ui::anim_mode_segment_at(local, x as f32, y as f32, app.scale)
                             {
@@ -7729,6 +7989,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         ui::ClickRoute::Settings(Some(row))
                             if (app.settings_page == 1 && ui::is_enabled_slider_row(row))
                                 || (app.settings_page == 2 && ui::is_media_slider_row(row)) => {
+                            app.stop_page_anim(true);
                             app.slider_drag = Some(row);
                             app.set_slider(row, local, x as f32);
                             app.redraw_settings();
@@ -7768,6 +8029,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let (x, y) = mouse_pos(lparam);
             if let ui::ClickRoute::Settings(Some(row)) =
                 ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                app.stop_page_anim(true);
                 app.begin_settings_edit(row);
             }
             LRESULT(0)

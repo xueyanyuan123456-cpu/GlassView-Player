@@ -238,6 +238,91 @@ float4 PSMorph(VSOut i) : SV_Target {
     return out_c * fade.x;
 }
 
+// ---- Settings page transition (build-new 45) ----
+// The glass panel itself never moves; the two page content
+// layers (t2 = old page, t3 = new page, both premultiplied
+// with no glass, knobs omitted) slide through it on the Apple
+// spring. Reuses the Morph cbuffer: pop_box = glass shape in
+// panel px, radii_field.x = corner radius, content_look =
+// (progress, direction +1 enter / -1 back, blur px, unused),
+// content_size.xy = panel size, fade = (unused, knob count,
+// travel px, unused), knobs[].w = page (0 old, 1 new).
+float4 page_layer(Texture2D tex, float2 p, float ox, float opacity,
+                  float blur_px, float2 size) {
+    float2 uv = (p - float2(ox, 0.0)) / size;
+    float4 c = content_tap(tex, uv);
+    if (blur_px > 0.25) {
+        for (int k = 0; k < 8; k++) {
+            float a = 0.7854 * k;
+            c += content_tap(tex, uv + float2(cos(a), sin(a)) * blur_px / size);
+        }
+        c /= 9.0;
+    }
+    return c * opacity;
+}
+
+float4 PSPage(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    float d = box_sdf(p, pop_box, radii_field.x);
+    if (d >= 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(box_sdf(p + float2(1, 0), pop_box, radii_field.x)
+                      - box_sdf(p - float2(1, 0), pop_box, radii_field.x),
+                      box_sdf(p + float2(0, 1), pop_box, radii_field.x)
+                      - box_sdf(p - float2(0, 1), pop_box, radii_field.x));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float4 glass = shade(p, d, n, min(pop_box.z, pop_box.w));
+    float mask = saturate(0.5 - d);
+
+    float prog = content_look.x;
+    float dir = content_look.y;
+    float pc = saturate(prog);
+    float travel = fade.z;
+    float old_ox = -dir * travel * prog;
+    float new_ox = dir * travel * (1.0 - prog);
+    float old_op = 1.0 - 0.85 * pc * pc;
+    float new_op = 0.45 + 0.55 * pc;
+    float old_blur = content_look.z * pc;
+    float new_blur = content_look.z * (1.0 - pc);
+    float4 old_c = page_layer(popup_content, p, old_ox, old_op,
+                              old_blur, content_size.xy);
+    float4 new_c = page_layer(source_content, p, new_ox, new_op,
+                              new_blur, content_size.xy);
+    // Entering: the new page rides over the old. Returning
+    // (iOS pop): the exiting sub-page stays on top while the
+    // page underneath slides back in.
+    float4 c = dir > 0.0 ? new_c + old_c * (1.0 - new_c.a)
+                         : old_c + new_c * (1.0 - old_c.a);
+    float4 out_c = c * mask + glass * (1.0 - c.a * mask);
+
+    // Knobs ride their own page, shaded exactly like the
+    // landed glass_knob pass (build-new 44 parameters), so
+    // settle hands over with no interior colour jump.
+    int knob_count = (int)fade.y;
+    for (int k = 0; k < 12; k++) {
+        if (k >= knob_count) break;
+        float is_new = knobs[k].w > 0.5 ? 1.0 : 0.0;
+        float ox = is_new > 0.5 ? new_ox : old_ox;
+        float kop = is_new > 0.5 ? new_op : old_op;
+        float kblur = is_new > 0.5 ? new_blur : old_blur;
+        float2 kc = knobs[k].xy + float2(ox, 0.0);
+        float kr = max(knobs[k].z, 0.5);
+        float2 rel = p - kc;
+        float dist = length(rel);
+        float kd = dist - kr;
+        if (kd > 3.0 + kblur) continue;
+        float2 nrm = dist > 1e-4 ? rel / dist : float2(0.0, -1.0);
+        float4 knob = shade_look(p, kd, nrm, 2.0 * kr, -(look.x + 2.0));
+        float ka = kop * mask;
+        out_c = knob * ka + out_c * (1.0 - knob.a * ka);
+        float width = 1.05 * frame_radius_unit.w;
+        float soft = 1.0 + kblur;
+        float cover = saturate((0.5 * width + 0.5 + kblur - abs(kd)) / soft);
+        float sa = 0.55 * cover * ka;
+        out_c = float4(sa, sa, sa, sa) + out_c * (1.0 - sa);
+    }
+    return out_c;
+}
+
 // Magnifier lens (build-new 16): same SDF/rim/dispersion
 // language as the glass panels, but the interior is a clear
 // magnified sample of the sharp texture (no blur/tint/dim).

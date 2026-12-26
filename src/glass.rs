@@ -1234,6 +1234,39 @@ impl GlassRenderer {
         scale: f32,
         opacity: f64,
     ) -> Result<(), String> {
+        self.draw_morph_inner(swap_chain, client, popup, icon, morph, scale, opacity, false)
+    }
+
+    /// build-new 45: one settings page-transition frame into
+    /// the settings panel's own swap chain. The panel (glass)
+    /// never moves; old/new content layers slide inside it.
+    /// `client` is the settings rect in window pixels.
+    pub fn draw_settings_page(
+        &self,
+        panel: &Panel,
+        client: Rect,
+        old_page: &SharedTexture,
+        new_page: &SharedTexture,
+        morph: &MorphParams,
+        scale: f32,
+        opacity: f64,
+    ) -> Result<(), String> {
+        self.draw_morph_inner(&panel.swap_chain, client, old_page, new_page,
+                              morph, scale, opacity, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_morph_inner(
+        &self,
+        swap_chain: &IDXGISwapChain1,
+        client: Rect,
+        popup: &SharedTexture,
+        icon: &SharedTexture,
+        morph: &MorphParams,
+        scale: f32,
+        opacity: f64,
+        page: bool,
+    ) -> Result<(), String> {
         let slot = self.backdrop.borrow();
         let bd = slot.as_ref().ok_or("no backdrop captured yet")?;
         let fx = self.fx.borrow();
@@ -1256,9 +1289,17 @@ impl GlassRenderer {
             self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))
                 .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
             let rtv = rtv.ok_or("no render target view")?;
-            if !fx.render_morph(&rtv, client.w as u32, client.h as u32,
-                [&bd.blurred.srv, &bd.sharp.srv, &popup.srv, &icon.srv], &glass, morph) {
-                return Err(format!("morph shader: {}",
+            let textures = [&bd.blurred.srv, &bd.sharp.srv, &popup.srv, &icon.srv];
+            let drawn = if page {
+                fx.render_page(&rtv, client.w as u32, client.h as u32,
+                               textures, &glass, morph)
+            } else {
+                fx.render_morph(&rtv, client.w as u32, client.h as u32,
+                                textures, &glass, morph)
+            };
+            if !drawn {
+                return Err(format!("{} shader: {}",
+                    if page { "page" } else { "morph" },
                     fx.morph_error.as_deref().unwrap_or("missing")));
             }
             swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
@@ -3395,6 +3436,25 @@ mod morph_gpu_tests {
                 glass.draw_morph(&chain, Rect::new(10.0, 10.0, 320.0, 240.0),
                     &content, &icon, &params, 1.0, 0.0).expect("morph frame");
             }
+            // build-new 45: PSPage compiles and renders too
+            // (old/new content layers + a knob per page).
+            let page_params = MorphParams {
+                pop_box: [1.0, 1.0, 318.0, 238.0],
+                src_box: [0.0; 4],
+                radii_field: [28.0, 0.0, 0.0, 0.0],
+                content_look: [0.5, 1.0, 4.0, 0.0],
+                content_size: [320.0, 240.0, 320.0, 240.0],
+                fade: [1.0, 2.0, 320.0, 0.0],
+                knobs: {
+                    let mut k = [[0.0; 4]; 12];
+                    k[0] = [80.0, 120.0, 13.0, 0.0];
+                    k[1] = [240.0, 120.0, 13.0, 1.0];
+                    k
+                },
+            };
+            glass.draw_morph_inner(&chain, Rect::new(10.0, 10.0, 320.0, 240.0),
+                &content, &icon, &page_params, 1.0, 0.0, true)
+                .expect("page frame");
 
             let back: ID3D11Texture2D = chain.GetBuffer(0).unwrap();
             let mut desc = D3D11_TEXTURE2D_DESC::default();

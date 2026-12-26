@@ -225,6 +225,80 @@ impl Motion {
     }
 }
 
+/// build-new 45: settings page-to-page spring. Same Apple
+/// parameters as the popup morph (response = Apple slider,
+/// damping 0.75 entering a sub-page / 0.8 returning, return
+/// response stretched by CLOSE_RATIO), but progress runs
+/// 0 (old page) -> 1 (new page) and `reverse` swaps the
+/// endpoints mid-flight keeping position and speed, so
+/// tapping back during the slide turns around seamlessly.
+pub struct PageMotion {
+    x: f32,
+    v: f32,
+    forward: bool,
+    t: f32,
+    k: f32,
+}
+
+impl PageMotion {
+    pub fn new(forward: bool, duration_s: f32) -> Self {
+        Self {
+            x: 0.0,
+            v: 0.0,
+            forward,
+            t: 0.0,
+            k: duration_s.clamp(0.10, 1.0) / BASE_RESPONSE,
+        }
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.x
+    }
+
+    #[cfg(test)]
+    pub fn forward(&self) -> bool {
+        self.forward
+    }
+
+    /// Swap old/new endpoints: the page that was leaving
+    /// becomes the destination. Visual position is unchanged
+    /// (x -> 1 - x with pages swapped) and velocity carries
+    /// through negated, never a brick-wall restart.
+    pub fn reverse(&mut self) {
+        self.forward = !self.forward;
+        self.x = 1.0 - self.x;
+        self.v = -self.v;
+        self.t = 0.0;
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.05);
+        let (response, damping) = if self.forward {
+            (BASE_RESPONSE * self.k, OPEN_DAMPING)
+        } else {
+            (BASE_RESPONSE * CLOSE_RATIO * self.k, CLOSE_DAMPING)
+        };
+        let w = TAU / response;
+        let steps = (dt / 0.001).ceil().max(1.0) as u32;
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            let a = -w * w * (self.x - 1.0) - 2.0 * damping * w * self.v;
+            self.v += a * h;
+            self.x += self.v * h;
+        }
+        self.t += dt;
+    }
+
+    pub fn settled(&self) -> bool {
+        (self.x - 1.0).abs() < 0.002 && self.v.abs() < 0.04 && self.t > 0.3 * self.k
+    }
+
+    pub fn finish(&mut self) {
+        self.x = 1.0;
+        self.v = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +380,47 @@ mod tests {
         assert!((before.field - after.field).abs() < 0.5);
         run(&mut m, 1.5);
         assert!(m.settled() && m.progress().abs() < 0.002);
+    }
+
+    #[test]
+    fn page_spring_overshoots_and_settles() {
+        let mut m = PageMotion::new(true, 0.35);
+        let mut peak = 0.0f32;
+        for _ in 0..240 {
+            m.advance(1.0 / 240.0);
+            peak = peak.max(m.progress());
+        }
+        assert!(peak > 1.02 && peak < 1.04, "peak {peak}");
+        assert!(m.settled() && (m.progress() - 1.0).abs() < 0.002);
+    }
+
+    #[test]
+    fn page_reverse_is_continuous() {
+        let mut m = PageMotion::new(true, 0.35);
+        for _ in 0..29 {
+            m.advance(1.0 / 240.0);
+        }
+        let before = m.progress();
+        assert!(before > 0.2 && before < 0.9, "mid-flight {before}");
+        m.reverse();
+        // Pages swapped: visual position identical, direction
+        // now returning with the slower close response.
+        assert!((m.progress() - (1.0 - before)).abs() < 1e-6);
+        assert!(!m.forward());
+        // It must first keep travelling the way it was going
+        // (velocity carried), i.e. progress dips before rising.
+        let mut min = m.progress();
+        for _ in 0..240 {
+            m.advance(1.0 / 240.0);
+            min = min.min(m.progress());
+        }
+        assert!(min < 1.0 - before - 0.01, "velocity carried, min {min}");
+        assert!(m.settled() && (m.progress() - 1.0).abs() < 0.002);
+        // Reverse again from rest settles back too.
+        m.reverse();
+        for _ in 0..360 {
+            m.advance(1.0 / 240.0);
+        }
+        assert!(m.forward() && m.settled());
     }
 }
