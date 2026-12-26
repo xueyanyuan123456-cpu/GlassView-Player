@@ -347,6 +347,7 @@ struct App {
     float_dust_until: [Option<Instant>; 2],
     /// build-new 37 Apple elastic pop per float button.
     float_pop: [Option<FloatPop>; 2],
+    toggle_anim_until: Option<Instant>,
     dust_live: Option<DustLive>,
     /// build-new 34 hosted dust visual in the main tree +
     /// removal deadline. Particles render on their own
@@ -932,6 +933,7 @@ impl App {
             settings_btn_revealed: false,
             float_dust_until: [None, None],
             float_pop: [None, None],
+            toggle_anim_until: None,
             dust_live: None,
             dust_host: None,
             morph: None,
@@ -3797,9 +3799,7 @@ impl App {
             self.restore_cursor();
         }
         self.stop_autoscroll();
-        if let Some(kind) = self.popup_open() {
-            self.close_popup_without_dust(kind);
-        }
+        self.hard_dismiss_popups("focus lost");
         self.cancel_seek_preview();
         self.press = None;
         self.pressed_hit = Hit::None;
@@ -5608,6 +5608,10 @@ impl App {
 
     /// A click on a settings row, on whichever page is showing.
     fn settings_click(&mut self, row: usize) {
+        // Glass toggle knob slide (build-new 39): keep the
+        // 16 ms anim timer alive while it eases.
+        self.toggle_anim_until = Some(Instant::now() + std::time::Duration::from_millis(300));
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         if self.settings_page == 0 {
             if row == ui::GLASS_ENTRY_ROW {
                 self.settings_page = 1;
@@ -5686,6 +5690,45 @@ impl App {
         self.redraw_ui();
     }
 
+    /// build-new 39: occlusion / deactivation hard dismiss.
+    /// Covered windows stop getting compositor ticks, so a
+    /// fading shell or morph can hang with capture held and
+    /// the window unclosable. Clear logic, hide every popup
+    /// HWND, release capture, cancel morph/dust at once.
+    fn hard_dismiss_popups(&mut self, why: &str) {
+        let had = self.popup_open().is_some()
+            || self.popup_anims.iter().any(|a| a.is_some());
+        self.cancel_dust();
+        self.menu_rect = None;
+        self.settings_open = false;
+        self.stats_open = false;
+        self.settings_edit = None;
+        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+            self.popup_anims[kind.index()] = None;
+            if let Some(popup) = self.popup_ref(kind) {
+                popup.panel.set_opacity(0.0);
+                unsafe { let _ = ShowWindow(popup.hwnd, SW_HIDE); }
+            }
+            self.set_popup_click_through(kind, true);
+        }
+        unsafe {
+            let cap = GetCapture();
+            if cap == self.hwnd
+                || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+                    .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap))
+            {
+                let _ = ReleaseCapture();
+            }
+        }
+        if let Some(panel) = &self.panel_settings_btn {
+            panel.set_visible(true);
+        }
+        self.commit_dcomp("hard dismiss popups");
+        if had {
+            self.log(&format!("popup hard dismiss ({why})"));
+        }
+    }
+
     /// Popups must never outlive our foreground status, and a
     /// visible popup must be a logically open one.
     fn check_popups(&mut self) {
@@ -5702,15 +5745,9 @@ impl App {
             foreground_lost = !front.is_invalid() && pid != std::process::id();
         }
         if foreground_lost {
-            self.cancel_morph();
-            if let Some(kind) = open {
-                self.log("popup watchdog: app not in foreground, closing");
-                self.close_popup_without_dust(kind);
-            }
-            // A fading shell must never hang over another app.
-            for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
-                self.finish_popup_exit(kind);
-            }
+            let _ = open;
+            self.hard_dismiss_popups("watchdog foreground lost");
+            return;
         }
         for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
             let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { continue };
@@ -5729,7 +5766,13 @@ impl App {
                 }
                 _ => {
                     self.log("popup watchdog: hiding stale popup window");
-                    unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                    unsafe {
+                        if GetCapture() == hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    self.set_popup_click_through(kind, true);
                 }
             }
         }
@@ -6925,6 +6968,23 @@ impl App {
             active = true;
             self.tick_autoscroll();
         }
+        if let Some(until) = self.toggle_anim_until {
+            if Instant::now() >= until {
+                self.toggle_anim_until = None;
+            } else {
+                active = true;
+            }
+            if self.settings_open {
+                self.redraw_settings();
+            }
+        }
+        // Morph occlusion timeout: DwmFlush ticks can stall
+        // while covered; never let a morph outlive its spring
+        // by seconds with the popup half-open.
+        if self.morph_overdue() {
+            self.log("morph: overdue (occluded?), hard dismiss");
+            self.hard_dismiss_popups("morph overdue");
+        }
         if let Some(at) = self.favorite_anim {
             if at.elapsed().as_secs_f32() >= 0.28 {
                 self.favorite_anim = None;
@@ -7200,7 +7260,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // App deactivated (Alt-Tab/taskbar): popup must
                 // not linger (was swallowed here, leaving a
                 // TOPMOST ghost over other apps + frozen input).
-                app.close_popup_without_dust(kind);
+                app.hard_dismiss_popups("popup gate deactivate");
                 app.on_focus_lost();
                 return LRESULT(0);
             }
@@ -7228,6 +7288,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_SIZE => {
+            if wparam.0 == 1 {
+                // SIZE_MINIMIZED: no compositor ticks follow.
+                app.hard_dismiss_popups("minimized");
+                app.on_focus_lost();
+            }
             let width = (lparam.0 & 0xffff) as u32;
             let height = ((lparam.0 >> 16) & 0xffff) as u32;
             app.resize(width, height);
@@ -7298,9 +7363,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_ACTIVATEAPP => {
             app.log(&format!("app active={}", wparam.0 != 0));
             if wparam.0 == 0 {
-                if let Some(kind) = app.popup_open() {
-                    app.close_popup_without_dust(kind);
-                }
+                app.hard_dismiss_popups("activateapp inactive");
                 app.on_focus_lost();
             }
             LRESULT(0)

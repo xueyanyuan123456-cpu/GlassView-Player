@@ -184,6 +184,14 @@ impl UiSnapshot<'_> {
 // Unified dark-glass palette: white text on tinted blur.
 // `ink` is the primary foreground (white); `muted` is the
 // plugin's secondary text color #AEB7C4.
+/// Glass toggle knob position 0..1 with a short ease-out.
+fn toggle_t(from: f32, on: bool, started: std::time::Instant) -> f32 {
+    let target = if on { 1.0 } else { 0.0 };
+    let p = (started.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - p).powi(3);
+    from + (target - from) * e
+}
+
 fn ink(a: f32) -> D2D1_COLOR_F {
     color(1.0, 1.0, 1.0, a)
 }
@@ -240,6 +248,7 @@ struct TextFormats {
     small_ellipsis: IDWriteTextFormat,
     title_ellipsis: IDWriteTextFormat,
     time_bold: IDWriteTextFormat,
+    settings_label: IDWriteTextFormat,
 }
 
 struct Backdrop {
@@ -337,6 +346,8 @@ pub struct GlassRenderer {
     content_armed: std::cell::Cell<Option<(u32, u32)>>,
     content_target: std::cell::RefCell<Option<SharedTexture>>,
     content_only: std::cell::Cell<bool>,
+    /// Glass toggle knob animation per (page,row): (on, started, from_t).
+    toggle_anim: std::cell::RefCell<std::collections::HashMap<(u8, usize), (bool, std::time::Instant, f32)>>,
 }
 
 impl GlassRenderer {
@@ -377,6 +388,7 @@ impl GlassRenderer {
                 captured: std::cell::RefCell::new(None),
                 live: std::cell::RefCell::new(None),
                 live_armed: std::cell::Cell::new(false),
+                toggle_anim: std::cell::RefCell::new(std::collections::HashMap::new()),
             };
             // Fail fast at startup if text formats cannot be created.
             renderer.make_formats(1.0)?;
@@ -426,6 +438,7 @@ impl GlassRenderer {
                 title_ellipsis: make(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
                 // Playback time: larger + semibold (user build #27).
                 time_bold: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false)?,
+                settings_label: make(15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
             })
         }
     }
@@ -451,6 +464,8 @@ impl GlassRenderer {
             }
         }
     }
+
+    pub fn has_backdrop(&self) -> bool { self.backdrop.borrow().is_some() }
 
     fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
         unsafe { self.d2d.CreateSolidColorBrush(&c, None).ok() }
@@ -1445,14 +1460,24 @@ impl GlassRenderer {
         let knob_x = track.x + track.w * frac;
         let kr = ui::seek_knob_radius(
             s, snap.hover == Hit::Progress, snap.seek_active);
-        self.fill_circle(knob_x, seek_cy + 1.5 * s, kr, color(0.0, 0.0, 0.0, 0.35));
-        self.fill_circle(knob_x, seek_cy, kr, white(if snap.seek_active { 0.42 } else { 0.30 }));
-        self.fill_circle(knob_x, seek_cy - kr * 0.35, kr * 0.62, white(0.28));
+        // Liquid-glass lens knob (build-new 39): soft shadow,
+        // translucent body, inner refraction offset toward the
+        // light, chromatic rim hints and a bright specular dot.
+        // Radius already grows on hover / drag (seek_knob_radius).
+        self.fill_circle(knob_x, seek_cy + 2.0 * s, kr * 1.08, color(0.0, 0.0, 0.0, 0.38));
+        self.fill_circle(knob_x, seek_cy, kr * 1.18, white(if snap.seek_active { 0.16 } else { 0.10 }));
+        self.fill_circle(knob_x, seek_cy, kr, white(if snap.seek_active { 0.46 } else { 0.32 }));
+        self.fill_circle(knob_x - kr * 0.16, seek_cy - kr * 0.30, kr * 0.66, white(0.34));
+        self.fill_circle(knob_x + kr * 0.22, seek_cy + kr * 0.34, kr * 0.42, color(0.55, 0.75, 1.0, 0.20));
         self.stroke_rounded(
             Rect::new(knob_x - kr, seek_cy - kr, kr * 2.0, kr * 2.0),
-            kr, white(0.85), 1.2 * s);
+            kr, white(0.92), 1.3 * s);
+        self.line(knob_x - kr * 0.72, seek_cy + kr * 0.62, knob_x - kr * 0.28, seek_cy + kr * 0.90,
+            color(1.0, 0.55, 0.45, 0.55), 1.1 * s);
+        self.line(knob_x + kr * 0.30, seek_cy - kr * 0.92, knob_x + kr * 0.74, seek_cy - kr * 0.60,
+            color(0.45, 0.75, 1.0, 0.55), 1.1 * s);
         self.fill_circle(
-            knob_x - kr * 0.38, seek_cy - kr * 0.42, kr * 0.20, white(0.95));
+            knob_x - kr * 0.38, seek_cy - kr * 0.44, kr * 0.22, white(0.98));
         // Button row
         let btn_cy = c.play.y + c.play.h / 2.0;
         // Volume left: speaker glyph + thin track
@@ -2069,7 +2094,7 @@ impl GlassRenderer {
         let main_rows: [(&str, String, &str); ui::SETTINGS_ROWS] = [
             ("长按→键倍速", format!("{:.2}x", snap.hold_speed), "点击切换 · 中键输入"),
             ("方向键快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换 · 中键输入"),
-            ("AMD 插帧 amf_frc", if snap.amf_frc_enabled { "开".into() } else { "关".into() }, "即时生效"),
+            ("AMD 插帧", if snap.amf_frc_enabled { "开".into() } else { "关".into() }, "即时生效"),
             ("侧边栏排序", snap.sort_label.to_string(), "点击切换"),
             ("缩略图大小", snap.thumb_size.label().to_string(), "点击切换"),
             ("显示文件名", if snap.show_filename { "开".into() } else { "关".into() }, "点击切换"),
@@ -2122,18 +2147,15 @@ impl GlassRenderer {
             if snap.hover == Hit::SettingsRow(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
             }
+            // build-new 39: no hint sub-line; larger semibold
+            // label vertically centred in the row (HIG hierarchy).
+            let _ = hint;
             self.text_shadowed(
                 label,
-                Rect::new(24.0 * s, y + 2.0 * s, 170.0 * s, 26.0 * s),
-                &fmt.normal_ellipsis,
+                Rect::new(24.0 * s, y, 170.0 * s, row_h),
+                &fmt.settings_label,
                 fg,
                 s,
-            );
-            self.text(
-                hint,
-                Rect::new(24.0 * s, y + 27.0 * s, 170.0 * s, 20.0 * s),
-                &fmt.small_ellipsis,
-                muted(0.92),
             );
             let editing = snap.settings_edit.filter(|(pg,r,_,_)| *pg==snap.settings_page && *r==i);
             let value = if let Some((_,_,txt,_))=editing { format!("{txt}|") } else { value.clone() };
@@ -2185,6 +2207,58 @@ impl GlassRenderer {
                     white(0.95));
                 self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.45), 1.0 * s);
                 self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
+                continue;
+            }
+            // build-new 39: on/off rows get an Apple-style glass
+            // toggle (left off, right on, no green track; glass
+            // knob slides with a short ease). Sub-page rows get a
+            // bold glass chevron button. Others keep the pill.
+            let toggle_on: Option<bool> = match (snap.settings_page, i) {
+                (0, 2) => Some(snap.amf_frc_enabled),
+                (0, 5) => Some(snap.show_filename),
+                (0, 6) => Some(snap.show_file_size),
+                (0, 9) => Some(snap.start_fullscreen),
+                (2, ui::MEDIA_SUB_TOGGLE_ROW) => Some(snap.subtitle_enabled),
+                (2, ui::MEDIA_MAG_TOGGLE_ROW) => Some(snap.magnifier_enabled),
+                _ => None,
+            };
+            if let Some(on) = toggle_on {
+                let tw = 58.0 * s;
+                let th = (32.0 * s).min((row_h - 8.0 * s).max(20.0 * s));
+                let track = Rect::new(rect.w - 24.0 * s - tw, y + (row_h - th) / 2.0, tw, th);
+                let target = if on { 1.0f32 } else { 0.0 };
+                let t = {
+                    let mut map = self.toggle_anim.borrow_mut();
+                    let key = (snap.settings_page, i);
+                    let entry = map.entry(key).or_insert((on, std::time::Instant::now(), target));
+                    if entry.0 != on {
+                        let cur = toggle_t(entry.2, entry.0, entry.1);
+                        *entry = (on, std::time::Instant::now(), cur);
+                    }
+                    toggle_t(entry.2, entry.0, entry.1)
+                };
+                self.fill_rounded(track, th / 2.0, white(0.10 + 0.10 * t));
+                self.stroke_rounded(track, th / 2.0, white(0.28), 1.0 * s);
+                let kr = th / 2.0 - 3.0 * s;
+                let kx = track.x + 3.0 * s + kr + (tw - 6.0 * s - kr * 2.0) * t;
+                let ky = track.y + th / 2.0;
+                self.fill_circle(kx, ky + 1.5 * s, kr, color(0.0, 0.0, 0.0, 0.35));
+                self.fill_circle(kx, ky, kr, white(0.88));
+                self.fill_circle(kx - kr * 0.30, ky - kr * 0.36, kr * 0.52, white(0.55));
+                self.stroke_rounded(Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, white(0.95), 1.1 * s);
+                self.fill_circle(kx - kr * 0.38, ky - kr * 0.46, kr * 0.20, white(0.98));
+                continue;
+            }
+            if value == "›" || value == "‹" {
+                let d = (36.0 * s).min((row_h - 6.0 * s).max(22.0 * s));
+                let btn = Rect::new(rect.w - 24.0 * s - d, y + (row_h - d) / 2.0, d, d);
+                let hov = snap.hover == Hit::SettingsRow(i);
+                self.fill_rounded(btn, d / 2.0, white(if hov { 0.20 } else { 0.12 }));
+                self.stroke_rounded(btn, d / 2.0, white(0.30), 1.0 * s);
+                let (cx, cy, a) = (btn.x + d / 2.0, btn.y + d / 2.0, d * 0.20);
+                let dir = if value == "›" { 1.0 } else { -1.0 };
+                self.line(cx - a * dir, cy - a * 1.5, cx + a * dir, cy, fg, 3.2 * s);
+                self.line(cx + a * dir, cy, cx - a * dir, cy + a * 1.5, fg, 3.2 * s);
                 continue;
             }
             // Value pill on the right
@@ -2379,15 +2453,15 @@ impl GlassRenderer {
         self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         let items: [(String, String); ui::MENU_ITEMS] = [
-            (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, "空格".into()),
-            ("打开文件…".into(), "Ctrl+O".into()),
+            (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, String::new()),
+            ("打开文件…".into(), String::new()),
             ("上一个".into(), String::new()),
             ("下一个".into(), String::new()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
-            ("AMD 插帧 amf_frc".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
+            ("AMD 插帧".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
             ("播放模式".into(), snap.playback_mode.label().into()),
-            ("设置…".into(), "S".into()),
-            (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, "F".into()),
+            ("设置…".into(), String::new()),
+            (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, String::new()),
             ("退出".into(), String::new()),
         ];
         for (i, (label, hint)) in items.iter().enumerate() {

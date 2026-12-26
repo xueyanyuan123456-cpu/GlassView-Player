@@ -104,6 +104,13 @@ impl App {
     }
 
     fn start_morph(&mut self, kind: PopupKind, rect: ui::Rect, opening: bool) -> bool {
+        // No backdrop captured yet (covered / first frames):
+        // clean fallback to normal animation, no half-open
+        // state and no repeated first-frame failures.
+        if !self.glass.as_ref().map(|g| g.has_backdrop()).unwrap_or(false) {
+            self.log("morph: no backdrop yet, normal animation");
+            return false;
+        }
         self.cancel_dust(); // also retires any previous morph
         if kind == PopupKind::Stats {
             return false;
@@ -332,6 +339,13 @@ impl App {
             panel.set_visible(true);
         }
         self.commit_dcomp("morph unmount");
+    }
+
+    /// True when a morph has had no tick for far longer than
+    /// its spring needs (window covered, DwmFlush stalled).
+    pub(super) fn morph_overdue(&self) -> bool {
+        matches!(&self.morph, Some(m)
+            if m.last.elapsed() > std::time::Duration::from_millis(2500))
     }
 
     pub(super) fn cancel_morph(&mut self) {
