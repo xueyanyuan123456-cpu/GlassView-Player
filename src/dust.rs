@@ -3,13 +3,11 @@
 //! motion in reverse so particles fly back and assemble the panel
 //! (build-new 23).
 //!
-//! Runs on its own thread with a click-through overlay window.
-//! Build-new 26: the overlay shares the player's D3D11 device
-//! (xue's choice) so assemble/dissolve particles sample a live
-//! double-buffered panel texture the UI thread re-renders on
-//! every 12 ms backdrop tick — the glass background inside the
-//! particles stays alive instead of freezing on the capture
-//! frame. Static pixel jobs remain as the fallback path.
+//! Runs on its own thread with its own D3D11 device and a click-through
+//! overlay window, so it never touches the player's render context. Close
+//! copies the panel pixels from the screen right before it is hidden;
+//! open receives offscreen-rendered panel pixels (transparent corners,
+//! no video background) from the caller.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -36,40 +34,13 @@ const HLSL: &str = include_str!("dust.hlsl");
 const BASE_DURATION: f32 = 0.55;
 const MAX_PARTICLES: f32 = 120_000.0;
 
-/// Live panel texture shared between the UI thread (writer,
-/// via Direct2D into one of two slots) and the dust thread
-/// (reader, sampling the published slot). Same D3D11 device,
-/// same immediate-context command queue, so GPU work executes
-/// in submission order and a slot is never read while written.
-pub struct LiveTexture {
-    srvs: [ID3D11ShaderResourceView; 2],
-    current: AtomicUsize,
-    pub w: u32,
-    pub h: u32,
-}
-
-// SAFETY: COM interfaces are reference-counted and the device
-// is created without SINGLETHREADED; multithread protection is
-// enabled on the shared immediate context in Gpu::new.
-unsafe impl Send for LiveTexture {}
-unsafe impl Sync for LiveTexture {}
-
-impl LiveTexture {
-    pub fn new(srvs: [ID3D11ShaderResourceView; 2], w: u32, h: u32) -> Self {
-        Self { srvs, current: AtomicUsize::new(0), w, h }
-    }
-    /// UI thread: slot `slot` now holds the newest panel frame.
-    pub fn publish(&self, slot: usize) {
-        self.current.store(slot % 2, Ordering::Release);
-    }
-    fn current_srv(&self) -> ID3D11ShaderResourceView {
-        self.srvs[self.current.load(Ordering::Acquire) % 2].clone()
-    }
-}
-
+/// build-new 27: static pixels (build-new 25) or shared
+/// textures written by the main renderer and opened on this
+/// overlay's OWN device (isolation: a particle fault cannot
+/// remove the player's GPU device like build-new 26 did).
 enum Source {
     Static(Vec<u8>),
-    Live(Arc<LiveTexture>),
+    Live { handles: [usize; 2], published: Arc<AtomicUsize> },
 }
 
 struct Job {
@@ -89,21 +60,14 @@ pub struct Dust {
     generation: Arc<AtomicU64>,
 }
 
-/// The player's D3D11 device, moved to the dust thread.
-/// SAFETY: see LiveTexture; the device is multithread-safe and
-/// protection is enabled before first use.
-struct SharedDevice(ID3D11Device);
-unsafe impl Send for SharedDevice {}
-
 impl Dust {
-    pub fn start(log: std::path::PathBuf, device: ID3D11Device) -> Self {
+    pub fn start(log: std::path::PathBuf) -> Self {
         let (jobs, inbox) = channel::<Job>();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
-        let device = SharedDevice(device);
         let _ = std::thread::Builder::new()
             .name("glassview-dust".into())
-            .spawn(move || worker(inbox, current, log, device));
+            .spawn(move || worker(inbox, current, log));
         Self { jobs, generation }
     }
 
@@ -143,19 +107,22 @@ impl Dust {
         self.submit(Source::Static(pixels), rect, scale, radius, duration, true)
     }
 
-    /// Live-texture job (build-new 26): particles sample the
-    /// panel texture the UI thread keeps re-rendering, so the
-    /// glass backdrop inside them moves with the video.
-    /// `reverse` true = assemble, false = dissolve. Returns
-    /// true once the first frame is on screen; false means the
-    /// caller should fall back to the static pixel path.
-    pub fn play_live(&self, live: Arc<LiveTexture>, rect: (i32, i32, i32, i32),
-                     scale: f32, radius: f32, duration: f32, reverse: bool) -> bool {
+
+    /// Shared-texture job. Takes ownership of both NT
+    /// handles (closed here after opening, or on failure).
+    /// False = caller falls back to static capture.
+    pub fn play_live(&self, handles: [usize; 2],
+                     published: Arc<AtomicUsize>,
+                     rect: (i32, i32, i32, i32),
+                     scale: f32, radius: f32, duration: f32,
+                     reverse: bool) -> bool {
         let (_, _, w, h) = rect;
-        if w < 1 || h < 1 || live.w != w as u32 || live.h != h as u32 {
+        if w < 1 || h < 1 {
+            close_handles(handles);
             return false;
         }
-        self.submit(Source::Live(live), rect, scale, radius, duration, reverse)
+        self.submit(Source::Live { handles, published },
+                    rect, scale, radius, duration, reverse)
     }
 
     fn submit(&self, source: Source, rect: (i32, i32, i32, i32),
@@ -167,9 +134,12 @@ impl Dust {
         };
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (shown, wait) = channel();
-        if self.jobs.send(Job {
+        if let Err(e) = self.jobs.send(Job {
             source, rect, scale, radius, duration, reverse, generation, shown,
-        }).is_err() {
+        }) {
+            if let Source::Live { handles, .. } = e.0.source {
+                close_handles(handles);
+            }
             return false;
         }
         let ok = wait.recv_timeout(Duration::from_millis(150)) == Ok(true);
@@ -177,6 +147,15 @@ impl Dust {
             self.cancel();
         }
         ok
+    }
+}
+
+fn close_handles(handles: [usize; 2]) {
+    for h in handles {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(
+                windows::Win32::Foundation::HANDLE(h as *mut _));
+        }
     }
 }
 
@@ -264,29 +243,13 @@ fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Option<
 }
 
 impl Gpu {
-    /// `shared` = the player's device (build-new 26 live path).
-    /// None = own device, static-pixel fallback only.
-    fn new(shared: Option<&ID3D11Device>) -> Option<Self> {
+    fn new() -> Option<Self> {
         unsafe {
-            let (device, context) = match shared {
-                Some(device) => {
-                    // Serialize immediate-context calls between
-                    // the UI thread (video/backdrop/panel) and
-                    // this thread (particles/Present).
-                    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                        let _ = mt.SetMultithreadProtected(true);
-                    }
-                    let context = device.GetImmediateContext().ok()?;
-                    (device.clone(), Some(context))
-                }
-                None => {
-                    let (mut device, mut context) = (None, None);
-                    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
-                        Some(&mut device), None, Some(&mut context)).ok()?;
-                    (device?, context)
-                }
-            };
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                Some(&mut device), None, Some(&mut context)).ok()?;
+            let device: ID3D11Device = device?;
             let dxgi: IDXGIDevice = device.cast().ok()?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter().ok()?.GetParent().ok()?;
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).ok()?;
@@ -351,10 +314,18 @@ impl Gpu {
             visual.SetContent(&chain).ok()?;
             target.SetRoot(&visual).ok()?;
 
-            // Static jobs upload their pixels once; live jobs
-            // sample the UI thread's double-buffered texture,
-            // re-read every frame so backdrop updates land.
-            let static_view = match &job.source {
+            // Static: upload once. Live: open the writer's
+            // shared textures on THIS device and sample the
+            // published slot under its keyed mutex each frame.
+            enum Views {
+                Static(ID3D11ShaderResourceView),
+                Live {
+                    views: [ID3D11ShaderResourceView; 2],
+                    mutexes: [IDXGIKeyedMutex; 2],
+                    published: Arc<AtomicUsize>,
+                },
+            }
+            let views = match &job.source {
                 Source::Static(pixels) => {
                     let mut texture = None;
                     self.device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
@@ -373,10 +344,32 @@ impl Gpu {
                         SysMemSlicePitch: 0,
                     }), Some(&mut texture)).ok()?;
                     let mut view = None;
-                    self.device.CreateShaderResourceView(&texture?, None, Some(&mut view)).ok()?;
-                    Some(view?)
+                    self.device.CreateShaderResourceView(
+                        &texture?, None, Some(&mut view)).ok()?;
+                    Views::Static(view?)
                 }
-                Source::Live(_) => None,
+                Source::Live { handles, published } => {
+                    let device1: ID3D11Device1 = self.device.cast().ok()?;
+                    let mut opened = Vec::new();
+                    for &h in handles {
+                        let handle = windows::Win32::Foundation::HANDLE(h as *mut _);
+                        let tex: std::result::Result<ID3D11Texture2D, _> =
+                            device1.OpenSharedResource1(handle);
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                        let tex = tex.ok()?;
+                        let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
+                        let mut view = None;
+                        self.device.CreateShaderResourceView(
+                            &tex, None, Some(&mut view)).ok()?;
+                        opened.push((view?, mutex));
+                    }
+                    let [(v0, m0), (v1, m1)] =
+                        <[_; 2]>::try_from(opened).ok()?;
+                    Views::Live {
+                        views: [v0, v1], mutexes: [m0, m1],
+                        published: published.clone(),
+                    }
+                }
             };
 
             let cell = ((w * h) as f32 / MAX_PARTICLES).sqrt().ceil().max(2.0);
@@ -406,6 +399,18 @@ impl Gpu {
                     || pid != GetCurrentProcessId() {
                     break;
                 }
+                // Live slot acquire (key 1). Busy slot: keep
+                // the previous presented frame this tick.
+                let mut live_slot: Option<usize> = None;
+                if let Views::Live { mutexes, published, .. } = &views {
+                    let slot = published.load(Ordering::Acquire) % 2;
+                    if mutexes[slot].AcquireSync(1, 4).is_err() {
+                        if start.is_none() { return None; }
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    live_slot = Some(slot);
+                }
                 params.time = time;
                 c.UpdateSubresource(&self.constants, 0, None, &params as *const _ as *const _, 0, 0);
                 let back: ID3D11Texture2D = chain.GetBuffer(0).ok()?;
@@ -427,16 +432,21 @@ impl Gpu {
                 c.PSSetShader(&self.ps, None);
                 c.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
                 c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-                let view = match (&job.source, &static_view) {
-                    (Source::Live(live), _) => live.current_srv(),
-                    (_, Some(view)) => view.clone(),
-                    _ => return None,
+                let view = match &views {
+                    Views::Static(v) => v.clone(),
+                    Views::Live { views, .. } =>
+                        views[live_slot.unwrap_or(0)].clone(),
                 };
                 c.PSSetShaderResources(0, Some(&[Some(view)]));
                 c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
                 c.Draw(count * 6, 0);
                 // Present(1) paces this thread to the display.
-                chain.Present(1, DXGI_PRESENT(0)).ok().ok()?;
+                let presented = chain.Present(1, DXGI_PRESENT(0));
+                if let (Views::Live { mutexes, .. }, Some(slot)) =
+                    (&views, live_slot) {
+                    let _ = mutexes[slot].ReleaseSync(0);
+                }
+                presented.ok().ok()?;
                 if start.is_none() {
                     self.dcomp.Commit().ok()?;
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -461,8 +471,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32,
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf,
-          shared: SharedDevice) {
+fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf) {
     let class = w!("GlassViewDust");
     let instance = unsafe { GetModuleHandleW(None) }.map(|m| m.into()).unwrap_or_default();
     unsafe {
@@ -474,22 +483,9 @@ fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf
         });
     }
     let mut gpu = None;
-    // True while `gpu` runs on the player's device; live jobs
-    // need it, static jobs also work on the fallback device.
-    let mut gpu_shared = false;
     while let Ok(job) = inbox.recv() {
         if gpu.is_none() {
-            gpu = Gpu::new(Some(&shared.0));
-            gpu_shared = gpu.is_some();
-            if gpu.is_none() {
-                crate::glass::append_log(&log,
-                    "dust: shared-device init failed, own-device static fallback");
-                gpu = Gpu::new(None);
-            }
-        }
-        if matches!(job.source, Source::Live(_)) && !gpu_shared {
-            let _ = job.shown.send(false);
-            continue;
+            gpu = Gpu::new();
         }
         let Some(g) = gpu.as_ref() else {
             crate::glass::append_log(&log, "dust failed: no GPU device or shader");
@@ -516,7 +512,6 @@ fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf
         if g.run(hwnd, &job, canvas, margin, &current).is_none() {
             crate::glass::append_log(&log, "dust failed while drawing");
             gpu = None; // device may be lost: rebuild next time
-            gpu_shared = false;
         }
         unsafe { let _ = DestroyWindow(hwnd); }
     }
