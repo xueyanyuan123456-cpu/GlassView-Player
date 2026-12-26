@@ -1,8 +1,13 @@
-//! Optional "dust" close effect for the right-click menu and settings.
+//! Optional "dust" effect for the right-click menu and settings:
+//! close dissolves into drifting particles, open plays the same
+//! motion in reverse so particles fly back and assemble the panel
+//! (build-new 23).
 //!
 //! Runs on its own thread with its own D3D11 device and a click-through
-//! overlay window, so it never touches the player's render context. The
-//! panel pixels are copied from the screen right before it is hidden.
+//! overlay window, so it never touches the player's render context. Close
+//! copies the panel pixels from the screen right before it is hidden;
+//! open receives offscreen-rendered panel pixels (transparent corners,
+//! no video background) from the caller.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -35,6 +40,8 @@ struct Job {
     scale: f32,
     radius: f32,
     duration: f32,
+    /// false = dissolve (close), true = assemble (open, reverse).
+    reverse: bool,
     generation: u64,
     shown: Sender<bool>,
 }
@@ -64,15 +71,34 @@ impl Dust {
     /// the first frame covers it, so the caller can hide the real panel
     /// without a gap. False: fall back to the normal fade.
     pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32, radius: f32, duration: f32) -> bool {
+        let Some(pixels) = capture(rect) else { return false };
+        self.submit(pixels, rect, scale, radius, duration, false)
+    }
+
+    /// Assemble (open): caller supplies premultiplied BGRA panel
+    /// pixels rendered offscreen, sized exactly to `rect`.
+    /// Returns true once the first frame is on screen.
+    pub fn play_pixels(&self, pixels: Vec<u8>, rect: (i32, i32, i32, i32),
+                       scale: f32, radius: f32, duration: f32) -> bool {
+        let (_, _, w, h) = rect;
+        if w < 1 || h < 1 || pixels.len() != (w * h * 4) as usize {
+            return false;
+        }
+        self.submit(pixels, rect, scale, radius, duration, true)
+    }
+
+    fn submit(&self, pixels: Vec<u8>, rect: (i32, i32, i32, i32),
+              scale: f32, radius: f32, duration: f32, reverse: bool) -> bool {
         let duration = if duration.is_finite() {
             duration.clamp(0.3, 2.0)
         } else {
             BASE_DURATION
         };
-        let Some(pixels) = capture(rect) else { return false };
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (shown, wait) = channel();
-        if self.jobs.send(Job { pixels, rect, scale, radius, duration, generation, shown }).is_err() {
+        if self.jobs.send(Job {
+            pixels, rect, scale, radius, duration, reverse, generation, shown,
+        }).is_err() {
             return false;
         }
         let ok = wait.recv_timeout(Duration::from_millis(150)) == Ok(true);
@@ -107,7 +133,16 @@ fn capture((x, y, w, h): (i32, i32, i32, i32)) -> Option<Vec<u8>> {
             let old = SelectObject(mem, bmp.into());
             if BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok() {
                 let _ = GdiFlush();
-                out = Some(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec());
+                let mut pixels =
+                    std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                // GDI leaves alpha undefined; the shader now
+                // multiplies by texture alpha (assemble pixels
+                // carry real premultiplied alpha), so pin the
+                // screenshot opaque and let the corner mask cut.
+                for a in pixels.iter_mut().skip(3).step_by(4) {
+                    *a = 255;
+                }
+                out = Some(pixels);
             }
             SelectObject(mem, old);
             let _ = DeleteObject(bmp.into());
@@ -128,9 +163,10 @@ struct Params {
     time: f32,
     scale: f32,
     radius: f32,
-    // Occupies the former pad slot: cbuffer stays 48 bytes,
-    // three 16-byte rows, no packing change.
     duration: f32,
+    // build-new 23: 1 = assemble (reverse playback).
+    reverse: f32,
+    _pad: [f32; 3],
 }
 
 struct Gpu {
@@ -260,6 +296,8 @@ impl Gpu {
                 scale: job.scale,
                 radius: job.radius,
                 duration: job.duration,
+                reverse: if job.reverse { 1.0 } else { 0.0 },
+                _pad: [0.0; 3],
             };
             let c = &self.context;
             let mut start: Option<Instant> = None;

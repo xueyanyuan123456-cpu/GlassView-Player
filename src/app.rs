@@ -36,7 +36,7 @@ use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
 use crate::paths::PortablePaths;
-use crate::settings::{PlaybackMode, Settings};
+use crate::settings::{PlaybackMode, PopupAnimMode, Settings};
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -203,6 +203,10 @@ impl PopupKind {
 #[derive(Clone, Copy)]
 struct PopupAnim {
     exiting: bool,
+    /// build-new 23: dust assemble in flight; panel is shown
+    /// invisible (input captured, clicks swallowed) while the
+    /// particle overlay plays, then revealed at the deadline.
+    assembling: bool,
     started: Instant,
     duration_ms: u32,
     from_offset_y: f32,
@@ -2410,13 +2414,78 @@ impl App {
         true
     }
 
+    /// Animation family actually played (Apple falls back to
+    /// Normal until build-new 24).
+    fn popup_anim_mode(&self) -> PopupAnimMode {
+        self.settings.popup_anim_mode.effective()
+    }
+
+    fn normal_anim_ms(&self) -> u32 {
+        let s = if self.settings.normal_anim_duration.is_finite() {
+            self.settings.normal_anim_duration.clamp(0.10, 0.60)
+        } else {
+            0.28
+        };
+        (s * 1000.0).round() as u32
+    }
+
+    fn dust_duration_s(&self) -> f32 {
+        if self.settings.dust_duration.is_finite() {
+            self.settings.dust_duration.clamp(0.3, 2.0) as f32
+        } else {
+            0.55
+        }
+    }
+
+    fn popup_radius(&self, kind: PopupKind) -> Option<f32> {
+        // Corner mask radius per panel: menu keeps build-new
+        // 20's 18 (the effect the user approved), settings
+        // uses its drawn 28 so corners do not capture the
+        // backdrop/sidebar behind the panel.
+        match kind {
+            PopupKind::Menu => Some(18.0 * self.scale),
+            PopupKind::Settings => Some(28.0 * self.scale),
+            PopupKind::Stats => None,
+        }
+    }
+
+    /// build-new 23 eye-mode fix: opening a popup must not wake
+    /// the control suite. Eye off keeps the seconds behaviour
+    /// (show + re-arm); eye on leaves suite visibility exactly
+    /// as the pointer position left it, only the cursor is
+    /// guaranteed visible over the popup.
+    fn wake_ui_for_popup(&mut self) {
+        if self.settings.control_autohide {
+            self.restore_cursor();
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
+        } else {
+            self.show_ui();
+        }
+    }
+
+    fn popup_assembling(&self, kind: PopupKind) -> bool {
+        matches!(self.popup_anims[kind.index()], Some(a) if a.assembling)
+    }
+
+    fn show_popup(&mut self, kind: PopupKind, rect: ui::Rect) {
+        self.show_popup_inner(kind, rect, None);
+    }
+
+    /// Dust assemble already playing on the overlay: show the
+    /// popup invisible under it, capture input, reveal the
+    /// real panel at the deadline (timer + watchdog).
+    fn show_popup_assembling(&mut self, kind: PopupKind, rect: ui::Rect, duration_s: f32) {
+        self.show_popup_inner(kind, rect, Some(duration_s));
+    }
+
     /// Show a popup over the main window at `rect` (client
     /// coords), then capture ALL mouse input to it and take
     /// keyboard focus. From here every click anywhere lands in
     /// popup_wnd_proc: control = execute, padding = swallow,
     /// outside = dismiss only. Caller sets the logical open
     /// flag first so re-entrant messages see the open state.
-    fn show_popup(&mut self, kind: PopupKind, rect: ui::Rect) {
+    fn show_popup_inner(&mut self, kind: PopupKind, rect: ui::Rect,
+                        assemble_s: Option<f32>) {
         // Cursor never idles away over a popup (build-new 22).
         self.restore_cursor();
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
@@ -2427,22 +2496,30 @@ impl App {
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let scale = self.scale;
         // build-new 18: menu + settings rise/fade in (same
-        // ease-out family as control bar/sidebar, POPOVER_MS,
-        // transform+opacity only). Reopening mid-exit resumes
-        // from the current presentation value. Stats (F5,
-        // keyboard-initiated) stays instant.
-        let animated = kind != PopupKind::Stats;
+        // ease-out family as control bar/sidebar, normal
+        // duration slider since build-new 23, transform+opacity
+        // only). Reopening mid-exit resumes from the current
+        // presentation value. Stats (F5, keyboard-initiated)
+        // stays instant. Dust assemble replaces the rise/fade:
+        // panel invisible until the particles land.
+        let animated = kind != PopupKind::Stats && assemble_s.is_none();
         let resume = if animated {
-            self.popup_anims[kind.index()].map(|a| a.current())
+            self.popup_anims[kind.index()]
+                .filter(|a| !a.assembling)
+                .map(|a| a.current())
         } else {
             None
         };
         self.popup_anims[kind.index()] = None;
-        if let Some(dust) = &self.dust {
-            dust.cancel();
+        if assemble_s.is_none() {
+            if let Some(dust) = &self.dust {
+                dust.cancel();
+            }
         }
         self.set_popup_click_through(kind, false);
-        let (start_offset, start_opacity) = if animated {
+        let (start_offset, start_opacity) = if assemble_s.is_some() {
+            (0.0, 0.0)
+        } else if animated {
             resume.unwrap_or((14.0 * scale, 0.0))
         } else {
             (0.0, 1.0)
@@ -2462,12 +2539,28 @@ impl App {
                 );
             }
         }
-        if animated {
+        if let Some(duration_s) = assemble_s {
+            // Reveal a hair before the overlay ends: particles
+            // settle over the real panel instead of a gap.
+            let duration_ms = (((duration_s * 1000.0).round() as u32)
+                .saturating_sub(8)).max(1);
+            self.popup_anims[kind.index()] = Some(PopupAnim {
+                exiting: false,
+                assembling: true,
+                started: Instant::now(),
+                duration_ms,
+                from_offset_y: 0.0,
+                from_opacity: 0.0,
+                to_offset_y: 0.0,
+                to_opacity: 1.0,
+            });
+        } else if animated {
             // Proportional duration when resuming mid-exit so
             // the remaining travel keeps the same pace.
-            let duration_ms = ((motion::POPOVER_MS as f32 * (1.0 - start_opacity))
+            let full_ms = self.normal_anim_ms();
+            let duration_ms = ((full_ms as f32 * (1.0 - start_opacity))
                 .round() as u32)
-                .clamp(90, motion::POPOVER_MS);
+                .clamp(90.min(full_ms), full_ms);
             if let Some(popup) = self.popup_ref(kind) {
                 let log = self.paths.logs.join("app.log");
                 glass::animate(&self.dcomp_device, &popup.panel.visual,
@@ -2477,6 +2570,7 @@ impl App {
             }
             self.popup_anims[kind.index()] = Some(PopupAnim {
                 exiting: false,
+                assembling: false,
                 started: Instant::now(),
                 duration_ms,
                 from_offset_y: start_offset,
@@ -2523,12 +2617,12 @@ impl App {
         }
     }
 
-    /// Arm TIMER_POPUP_EXIT for the earliest in-flight exit;
-    /// kill it when none remain. The 120 ms watchdog is the
-    /// backstop if this timer is ever lost.
+    /// Arm TIMER_POPUP_EXIT for the earliest in-flight exit or
+    /// dust assemble; kill it when none remain. The 120 ms
+    /// watchdog is the backstop if this timer is ever lost.
     fn arm_popup_exit_timer(&self) {
         let earliest = self.popup_anims.iter().flatten()
-            .filter(|a| a.exiting)
+            .filter(|a| a.exiting || a.assembling)
             .map(|a| a.deadline())
             .min();
         unsafe {
@@ -2563,6 +2657,75 @@ impl App {
         self.arm_popup_exit_timer();
     }
 
+    /// Dust assemble deadline: reveal the real panel (redrawn
+    /// fresh so hover/backdrop are current) and hand input back.
+    fn finish_popup_assemble(&mut self, kind: PopupKind) {
+        if !self.popup_assembling(kind) {
+            return;
+        }
+        self.popup_anims[kind.index()] = None;
+        if self.popup_open() == Some(kind) {
+            if let Some(popup) = self.popup_ref(kind) {
+                popup.panel.set_offset(0.0, 0.0);
+                popup.panel.set_opacity(1.0);
+                popup.panel.set_visible(true);
+            }
+            match kind {
+                PopupKind::Menu => self.redraw_menu(),
+                PopupKind::Settings => self.redraw_settings(),
+                PopupKind::Stats => {}
+            }
+            self.commit_dcomp("popup assemble done");
+        }
+        self.arm_popup_exit_timer();
+    }
+
+    /// build-new 23 dust appear: render the panel offscreen
+    /// (panel pixels only, transparent corners), start the
+    /// reverse particle overlay. Caller then shows the popup
+    /// invisible via show_popup_assembling. False = fall back
+    /// to the normal animation. Logical open state (menu_rect /
+    /// settings_open) must already be set so redraw works.
+    fn try_dust_assemble(&mut self, kind: PopupKind, rect: ui::Rect) -> Option<f32> {
+        if self.popup_anim_mode() != PopupAnimMode::Dust {
+            return None;
+        }
+        let radius = self.popup_radius(kind)?;
+        let popup_hwnd = self.popup_ref(kind).map(|p| p.hwnd)?;
+        unsafe {
+            let front = GetForegroundWindow();
+            if front != self.hwnd && front != popup_hwnd {
+                return None;
+            }
+        }
+        // Panel must be sized to the target rect before capture.
+        if let Some(popup) = self.popup_slot(kind).as_mut() {
+            let _ = popup.panel.resize(ui::Rect::new(0.0, 0.0, rect.w, rect.h));
+        }
+        let captured = {
+            let glass = self.glass.as_ref()?;
+            glass.begin_capture();
+            match kind {
+                PopupKind::Menu => self.redraw_menu(),
+                PopupKind::Settings => self.redraw_settings(),
+                PopupKind::Stats => return None,
+            }
+            glass.take_capture()
+        }?;
+        let (w, h, pixels) = captured;
+        let mut origin = windows::Win32::Foundation::POINT {
+            x: rect.x.round() as i32,
+            y: rect.y.round() as i32,
+        };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let duration = self.dust_duration_s();
+        let log = self.paths.logs.join("app.log");
+        let ok = self.dust.get_or_insert_with(|| crate::dust::Dust::start(log))
+            .play_pixels(pixels, (origin.x, origin.y, w as i32, h as i32),
+                         self.scale, radius, duration);
+        if ok { Some(duration) } else { None }
+    }
+
     /// Copy the popup's on-screen pixels into the dust overlay.
     /// False (not visible, app in background, GPU trouble) keeps
     /// the normal fade.
@@ -2577,20 +2740,8 @@ impl App {
                 return false;
             }
         }
-        // Corner mask radius per panel: menu keeps build-new
-        // 20's 18 (the effect the user approved), settings
-        // uses its drawn 28 so corners do not capture the
-        // backdrop/sidebar behind the panel.
-        let radius = match kind {
-            PopupKind::Menu => 18.0 * self.scale,
-            PopupKind::Settings => 28.0 * self.scale,
-            PopupKind::Stats => return false,
-        };
-        let duration = if self.settings.dust_duration.is_finite() {
-            self.settings.dust_duration.clamp(0.3, 2.0) as f32
-        } else {
-            0.55
-        };
+        let Some(radius) = self.popup_radius(kind) else { return false };
+        let duration = self.dust_duration_s();
         let log = self.paths.logs.join("app.log");
         self.dust.get_or_insert_with(|| crate::dust::Dust::start(log)).play(
             (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
@@ -2601,7 +2752,7 @@ impl App {
     }
 
     /// build-new 18: menu/settings close with the reverse of
-    /// their entrance (sink + fade, POPOVER_MS). Logical state
+    /// their entrance (sink + fade, normal duration). Logical state
     /// clears FIRST and capture/focus hand back immediately, so
     /// input is never modal during the exit; the HWND stays
     /// visible only as a click-through fading shell, finished
@@ -2635,11 +2786,22 @@ impl App {
         if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
         }
+        // Closing mid-assemble: cancel the overlay and hide at
+        // once; the panel was never visible, so there is
+        // nothing to fade or dissolve (clean cancel, no ghost).
+        let assembling = self.popup_assembling(kind);
+        if assembling {
+            if let Some(dust) = &self.dust {
+                dust.cancel();
+            }
+        }
         let dusted = allow_dust
+            && !assembling
             && matches!(kind, PopupKind::Menu | PopupKind::Settings)
-            && self.settings.menu_dust
+            && self.popup_anim_mode() == PopupAnimMode::Dust
             && self.play_dust(kind);
-        let animated = !dusted && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
+        let animated = !dusted && !assembling
+            && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 if GetCapture() == popup.hwnd {
@@ -2655,11 +2817,13 @@ impl App {
             // Interrupt an entrance mid-flight from its current
             // value; proportional duration keeps the pace.
             let (cur_offset, cur_opacity) = self.popup_anims[kind.index()]
+                .filter(|a| !a.assembling)
                 .map(|a| a.current())
                 .unwrap_or((0.0, 1.0));
-            let duration_ms = ((motion::POPOVER_MS as f32 * cur_opacity)
+            let full_ms = self.normal_anim_ms();
+            let duration_ms = ((full_ms as f32 * cur_opacity)
                 .round() as u32)
-                .clamp(90, motion::POPOVER_MS);
+                .clamp(90.min(full_ms), full_ms);
             self.set_popup_click_through(kind, true);
             if let Some(popup) = self.popup_ref(kind) {
                 let log = self.paths.logs.join("app.log");
@@ -2671,6 +2835,7 @@ impl App {
             }
             self.popup_anims[kind.index()] = Some(PopupAnim {
                 exiting: true,
+                assembling: false,
                 started: Instant::now(),
                 duration_ms,
                 from_offset_y: cur_offset,
@@ -2709,13 +2874,18 @@ impl App {
         if !self.ensure_popup(PopupKind::Menu) {
             return;
         }
-        self.show_ui();
+        self.wake_ui_for_popup();
         let rect = ui::menu_rect(
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
         self.menu_rect = Some(rect);
         self.hover = Hit::None;
-        self.show_popup(PopupKind::Menu, rect);
-        self.redraw_menu();
+        match self.try_dust_assemble(PopupKind::Menu, rect) {
+            Some(duration) => self.show_popup_assembling(PopupKind::Menu, rect, duration),
+            None => {
+                self.show_popup(PopupKind::Menu, rect);
+                self.redraw_menu();
+            }
+        }
         self.log(&format!("menu open at client=({x},{y})"));
     }
 
@@ -2901,10 +3071,12 @@ impl App {
             TIMER_SPEED_RAMP => self.speed_ramp_tick(),
             TIMER_POPUP_EXIT => {
                 for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
-                    if matches!(self.popup_anims[kind.index()],
-                        Some(a) if a.exiting && Instant::now() >= a.deadline())
-                    {
-                        self.finish_popup_exit(kind);
+                    match self.popup_anims[kind.index()] {
+                        Some(a) if a.exiting && Instant::now() >= a.deadline() =>
+                            self.finish_popup_exit(kind),
+                        Some(a) if a.assembling && Instant::now() >= a.deadline() =>
+                            self.finish_popup_assemble(kind),
+                        _ => {}
                     }
                 }
                 self.arm_popup_exit_timer();
@@ -3229,8 +3401,10 @@ impl App {
             glass_render_scale: self.settings.glass_render_scale,
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
-            menu_dust: self.settings.menu_dust,
+            popup_anim_mode: self.settings.popup_anim_mode,
+            normal_anim_duration: self.settings.normal_anim_duration,
             dust_duration: self.settings.dust_duration,
+            apple_anim_duration: self.settings.apple_anim_duration,
             settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt,sel)| (*pg,*r,txt.as_str(),*sel)),
             control_autohide: self.settings.control_autohide,
             glass_refraction: self.settings.glass_refraction,
@@ -4086,7 +4260,7 @@ impl App {
     /// the x button dead) even with synchronous panel hiding;
     /// the popup HWND removes that whole failure class.
     /// build-new 17/18: enter and exit animate on the
-    /// compositor (rise/sink + fade, POPOVER_MS); input state
+    /// compositor (rise/sink + fade, normal duration); input state
     /// still flips synchronously, so clicks never lag.
     /// Every transition logs.
     fn set_settings_open(&mut self, open: bool, reason: &str) {
@@ -4113,9 +4287,16 @@ impl App {
             self.settings_page = 0;
             self.settings_edit = None;
             self.hover = Hit::None;
-            self.show_ui();
-            self.show_popup(PopupKind::Settings, self.layout.settings);
-            self.redraw_settings();
+            self.wake_ui_for_popup();
+            let rect = self.layout.settings;
+            match self.try_dust_assemble(PopupKind::Settings, rect) {
+                Some(duration) =>
+                    self.show_popup_assembling(PopupKind::Settings, rect, duration),
+                None => {
+                    self.show_popup(PopupKind::Settings, rect);
+                    self.redraw_settings();
+                }
+            }
         } else if !open && before {
             self.close_popup_inner(PopupKind::Settings, allow_dust);
         }
@@ -4337,7 +4518,8 @@ impl App {
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
             (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
             (1,5)=>Some((50.0,100.0,s.glass_render_scale*100.0)),
-            (1,8)=>Some((0.3,2.0,s.dust_duration)),
+            (1,8)=>Some((0.10,0.60,s.normal_anim_duration)),
+            (1,9)=>Some((0.3,2.0,s.dust_duration)),
             (2,6)=>Some((160.0,1600.0,s.magnifier_size)),
             (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
             _=>None,
@@ -4415,7 +4597,8 @@ impl App {
                 (1,3)=>self.settings.glass_refraction=v/100.0,
                 (1,4)=>self.settings.glass_dispersion=v/100.0,
                 (1,5)=>{self.settings.glass_render_scale=v/100.0;self.refresh_backdrop_now();}
-                (1,8)=>self.settings.dust_duration=v,
+                (1,8)=>self.settings.normal_anim_duration=v,
+                (1,9)=>self.settings.dust_duration=v,
                 (2,6)=>{self.settings.magnifier_size=v;self.sync_magnifier(true);}
                 (2,7)=>{self.settings.magnifier_zoom=v;}
                 _=>{}
@@ -4432,11 +4615,12 @@ impl App {
     fn animate_settings_page(&self, dir: f32) {
         if let Some(popup) = self.popup_ref(PopupKind::Settings) {
             let log = self.paths.logs.join("app.log");
+            let ms = self.normal_anim_ms();
             glass::animate(&self.dcomp_device, &popup.panel.visual,
                 AnimProp::OffsetX, 18.0 * self.scale * dir, 0.0,
-                motion::POPOVER_MS, &log);
+                ms, &log);
             glass::animate(&self.dcomp_device, &popup.panel.visual,
-                AnimProp::Opacity, 0.35, 1.0, motion::POPOVER_MS, &log);
+                AnimProp::Opacity, 0.35, 1.0, ms, &log);
             self.commit_dcomp("settings page");
         }
     }
@@ -4489,15 +4673,29 @@ impl App {
                 self.refresh_backdrop_now();
                 self.save_settings();
             }
-            ui::GLASS_DUST_ROW => {
-                self.settings.menu_dust = !self.settings.menu_dust;
-                self.save_settings();
-            }
+            // Segment clicks are routed by popup_wnd_proc with
+            // the x coordinate; a bare row click does nothing.
+            ui::GLASS_ANIM_MODE_ROW => {}
             _ => return,
         }
         let back = row == ui::GLASS_BACK_ROW;
         self.redraw_settings();
         if back { self.animate_settings_page(-1.0); }
+        self.redraw_ui();
+    }
+
+    /// Segmented popup-animation mode (build-new 23). Apple is
+    /// a disabled placeholder until the morph lands in 24+.
+    fn set_popup_anim_mode(&mut self, mode: PopupAnimMode) {
+        if mode == PopupAnimMode::Apple {
+            return;
+        }
+        if self.settings.popup_anim_mode != mode {
+            self.settings.popup_anim_mode = mode;
+            self.save_settings();
+            self.log(&format!("popup anim mode -> {}", mode.label()));
+        }
+        self.redraw_settings();
         self.redraw_ui();
     }
 
@@ -4519,7 +4717,8 @@ impl App {
         };
         let open = self.popup_open();
         let mut foreground_lost = false;
-        if open.is_some() || self.popup_anims.iter().flatten().any(|a| a.exiting) {
+        if open.is_some()
+            || self.popup_anims.iter().flatten().any(|a| a.exiting || a.assembling) {
             let mut pid = 0u32;
             let front = unsafe { GetForegroundWindow() };
             unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
@@ -4554,6 +4753,16 @@ impl App {
                     self.log("popup watchdog: hiding stale popup window");
                     unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
                 }
+            }
+        }
+        // Dust assemble overran (timer lost): reveal the panel
+        // rather than leaving an invisible modal popup.
+        for kind in [PopupKind::Menu, PopupKind::Settings] {
+            if matches!(self.popup_anims[kind.index()],
+                Some(a) if a.assembling && Instant::now() >= a.deadline())
+            {
+                self.log("popup watchdog: finishing overrun dust assemble");
+                self.finish_popup_assemble(kind);
             }
         }
     }
@@ -4605,9 +4814,13 @@ impl App {
                 self.settings.glass_render_scale = 0.5 + 0.5 * f;
                 self.refresh_backdrop_now();
             }
+            ui::GLASS_NORMAL_DURATION_ROW => {
+                self.settings.normal_anim_duration = 0.10 + 0.50 * f;
+            }
             ui::GLASS_DUST_DURATION_ROW => {
                 self.settings.dust_duration = 0.3 + 1.7 * f;
             }
+            // Apple duration row is disabled in 23: never drags.
             _ => {}
         }
     }
@@ -6190,6 +6403,29 @@ unsafe extern "system" fn popup_wnd_proc(
         // Stale message after close: never act on a hidden popup.
         return LRESULT(0);
     }
+    // Dust assemble in flight: panel invisible, input captured
+    // but nothing inside may act. Esc / toggle key / outside
+    // click / capture-focus loss still dismiss (clean cancel);
+    // everything else is swallowed until the panel lands.
+    if app.popup_assembling(kind) {
+        let dismiss = match msg {
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                vk == VK_ESCAPE.0
+                    || (kind == PopupKind::Settings && vk == VK_S.0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = mouse_pos(lparam);
+                let r = app.popup_rect(kind);
+                !(x >= 0 && y >= 0 && (x as f32) < r.w && (y as f32) < r.h)
+            }
+            WM_CAPTURECHANGED | WM_KILLFOCUS | WM_ACTIVATEAPP => true,
+            _ => false,
+        };
+        if !dismiss {
+            return LRESULT(0);
+        }
+    }
     let rect = app.popup_rect(kind);
     let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
     match msg {
@@ -6258,7 +6494,16 @@ unsafe extern "system" fn popup_wnd_proc(
                             app.set_settings_open(false, "close button");
                         }
                         ui::ClickRoute::Settings(Some(row))
-                            if (app.settings_page == 1 && ui::is_slider_row(row))
+                            if app.settings_page == 1
+                                && row == ui::GLASS_ANIM_MODE_ROW => {
+                            if let Some(mode) =
+                                ui::anim_mode_segment_at(local, x as f32, y as f32, app.scale)
+                            {
+                                app.set_popup_anim_mode(mode);
+                            }
+                        }
+                        ui::ClickRoute::Settings(Some(row))
+                            if (app.settings_page == 1 && ui::is_enabled_slider_row(row))
                                 || (app.settings_page == 2 && ui::is_media_slider_row(row)) => {
                             app.slider_drag = Some(row);
                             app.set_slider(row, local, x as f32);

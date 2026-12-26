@@ -11,7 +11,10 @@
 
 use crate::gesture::format_time;
 use crate::glass_shader::{shared_texture, GlassFx, GlassParams, SharedTexture};
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING,
+};
 use crate::ui::{self, Hit, PlaylistItem, Rect};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -129,8 +132,10 @@ pub struct UiSnapshot<'a> {
     pub sidebar_pinned: bool,
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
-    pub menu_dust: bool,
+    pub popup_anim_mode: crate::settings::PopupAnimMode,
+    pub normal_anim_duration: f64,
     pub dust_duration: f64,
+    pub apple_anim_duration: f64,
     /// (page,row,text,select-all: first keystroke replaces).
     pub settings_edit: Option<(u8, usize, &'a str, bool)>,
     /// Control-bar auto-hide mode on (eye button active state).
@@ -273,6 +278,13 @@ pub struct GlassRenderer {
         std::collections::HashMap<std::path::PathBuf, windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
         std::collections::VecDeque<std::path::PathBuf>,
     )>,
+    /// build-new 23 dust-appear capture: next begin() draws into
+    /// an offscreen texture instead of the panel swap chain,
+    /// end() reads the pixels back (premultiplied BGRA, panel
+    /// only, transparent corners) for the particle overlay.
+    capture_armed: std::cell::Cell<bool>,
+    capture_target: std::cell::RefCell<Option<SharedTexture>>,
+    captured: std::cell::RefCell<Option<(u32, u32, Vec<u8>)>>,
 }
 
 impl GlassRenderer {
@@ -304,6 +316,9 @@ impl GlassRenderer {
                 lens: std::cell::Cell::new((1.0, 0.2, 0.6)),
                 shader_active: std::cell::Cell::new(false),
                 thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
+                capture_armed: std::cell::Cell::new(false),
+                capture_target: std::cell::RefCell::new(None),
+                captured: std::cell::RefCell::new(None),
             };
             // Fail fast at startup if text formats cannot be created.
             renderer.make_formats(1.0)?;
@@ -893,8 +908,45 @@ impl GlassRenderer {
         }
     }
 
+    /// Arm a one-shot offscreen capture: the next draw call
+    /// renders the panel into a texture and reads it back
+    /// instead of presenting. Used by dust-appear so particles
+    /// carry the panel itself, never the video behind it.
+    pub fn begin_capture(&self) {
+        *self.captured.borrow_mut() = None;
+        self.capture_armed.set(true);
+    }
+
+    /// Take the captured pixels (w, h, premultiplied BGRA).
+    pub fn take_capture(&self) -> Option<(u32, u32, Vec<u8>)> {
+        // Disarm even if the draw bailed before begin(), so a
+        // stale arm can never capture an unrelated panel later.
+        self.capture_armed.set(false);
+        self.captured.borrow_mut().take()
+    }
+
     /// Begin drawing into a panel swap chain; returns false on failure.
     fn begin(&self, panel: &Panel) -> bool {
+        if self.capture_armed.replace(false) {
+            let w = panel.rect.w.max(2.0).round() as u32;
+            let h = panel.rect.h.max(2.0).round() as u32;
+            match shared_texture(&self.device, &self.d2d, w, h,
+                                 D2D1_BITMAP_OPTIONS_TARGET) {
+                Ok(target) => {
+                    unsafe {
+                        self.d2d.SetTarget(&target.bitmap);
+                        self.d2d.BeginDraw();
+                        self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+                    }
+                    *self.capture_target.borrow_mut() = Some(target);
+                    return true;
+                }
+                Err(e) => {
+                    self.log_once(format!("glass: capture target failed: {e}"));
+                    return false;
+                }
+            }
+        }
         unsafe {
             let surface = match panel.swap_chain.GetBuffer::<IDXGISurface>(0) {
                 Ok(surface) => surface,
@@ -933,6 +985,51 @@ impl GlassRenderer {
                 self.log_once(format!("glass: EndDraw failed: {e}"));
             }
             self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
+            if let Some(target) = self.capture_target.borrow_mut().take() {
+                // Offscreen capture: flush D2D, copy to a staging
+                // texture, map and copy rows out. The panel swap
+                // chain keeps its old pixels; the caller redraws
+                // for real when the panel is revealed.
+                let size = target.bitmap.GetSize();
+                let (w, h) = (size.width.round() as u32, size.height.round() as u32);
+                let readback = (|| -> Option<Vec<u8>> {
+                    self.d2d.Flush(None, None).ok()?;
+                    let context = self.device.GetImmediateContext().ok()?;
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut staging = None;
+                    self.device.CreateTexture2D(&desc, None, Some(&mut staging)).ok()?;
+                    let staging = staging?;
+                    context.CopyResource(&staging, &target.tex);
+                    let mut mapped = Default::default();
+                    context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+                    let row_bytes = (w * 4) as usize;
+                    let mut pixels = vec![0u8; row_bytes * h as usize];
+                    for y in 0..h as usize {
+                        let src = (mapped.pData as *const u8)
+                            .add(y * mapped.RowPitch as usize);
+                        pixels[y * row_bytes..(y + 1) * row_bytes]
+                            .copy_from_slice(std::slice::from_raw_parts(src, row_bytes));
+                    }
+                    context.Unmap(&staging, 0);
+                    Some(pixels)
+                })();
+                match readback {
+                    Some(pixels) => *self.captured.borrow_mut() = Some((w, h, pixels)),
+                    None => self.log_once("glass: capture readback failed".into()),
+                }
+                return;
+            }
             let hr = panel.swap_chain.Present(0, DXGI_PRESENT(0));
             if hr.is_err() {
                 self.log_once(format!("glass: Present failed: {hr:?}"));
@@ -1544,7 +1641,7 @@ impl GlassRenderer {
             ("字幕·音轨·放大镜", "›".to_string(), "轨道切换·中键放大镜"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
-        let glass_rows: [(&str, String, &str); 9] = [
+        let glass_rows: [(&str, String, &str); ui::GLASS_PAGE_ROWS] = [
             ("返回", "‹".to_string(), "回到设置"),
             ("深色底浓度", pct(snap.glass_opacity), "0% 最通透 · 中键输入"),
             ("磨砂强度", pct(snap.glass_frost), "0% 通透"),
@@ -1552,8 +1649,10 @@ impl GlassRenderer {
             ("边缘色散", pct(snap.glass_dispersion), "拖动滑块"),
             ("渲染分辨率", pct(snap.glass_render_scale), "50% 流畅 · 100% 原生 · 中键输入"),
             ("恢复默认", "重置".to_string(), "仅玻璃外观"),
-            ("消散动画", if snap.menu_dust { "开".into() } else { "关".into() }, "右键菜单 · 设置关闭时"),
+            ("弹窗动画", String::new(), "Apple后续版本"),
+            ("普通时长", format!("{:.2}s", snap.normal_anim_duration), "拖动滑块 · 中键输入"),
             ("消散时长", format!("{:.2}s", snap.dust_duration), "拖动滑块 · 中键输入"),
+            ("Apple时长", format!("{:.2}s", snap.apple_anim_duration), "后续版本 · 暂不可调"),
         ];
         let media_rows: [(&str, String, &str); 8] = [
             ("返回", "‹".to_string(), "回到设置"),
@@ -1592,6 +1691,31 @@ impl GlassRenderer {
             let editing = snap.settings_edit.filter(|(pg,r,_,_)| *pg==snap.settings_page && *r==i);
             let value = if let Some((_,_,txt,_))=editing { format!("{txt}|") } else { value.clone() };
             let edit_selected = editing.map(|(_,_,_,sel)| sel).unwrap_or(false);
+            if snap.settings_page == 1 && i == ui::GLASS_ANIM_MODE_ROW {
+                // Three-segment mode switch (build-new 23):
+                // selected = accent fill (state visible, HIG),
+                // Apple greyed as a later-version placeholder.
+                let local_panel = Rect::new(0.0, 0.0, rect.w, rect.h);
+                let modes = [
+                    (crate::settings::PopupAnimMode::Normal, "普通"),
+                    (crate::settings::PopupAnimMode::Dust, "消散"),
+                    (crate::settings::PopupAnimMode::Apple, "Apple"),
+                ];
+                for (seg, (mode, text)) in modes.iter().enumerate() {
+                    let r = ui::anim_mode_segment_rect(local_panel, seg, s);
+                    let selected = snap.popup_anim_mode == *mode;
+                    let disabled = *mode == crate::settings::PopupAnimMode::Apple;
+                    self.fill_rounded(r, 10.0 * s,
+                        if selected { accent(0.90) }
+                        else if disabled { white(0.05) }
+                        else { white(0.14) });
+                    self.stroke_rounded(r, 10.0 * s,
+                        if selected { accent(0.95) } else { white(0.16) }, 1.0 * s);
+                    self.text(text, r, &fmt.center,
+                        if disabled { muted(0.45) } else { fg });
+                }
+                continue;
+            }
             if (snap.settings_page == 1 && ui::is_slider_row(i))
                 || (snap.settings_page == 2 && ui::is_media_slider_row(i)) {
                 // Slider instead of value pill: track + fill + knob,
@@ -1605,14 +1729,23 @@ impl GlassRenderer {
                     (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
                     (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
                     (_, ui::RENDER_SCALE_SLIDER_ROW) => (snap.glass_render_scale - 0.5) / 0.5,
+                    (_, ui::GLASS_NORMAL_DURATION_ROW) => (snap.normal_anim_duration - 0.10) / 0.50,
                     (_, ui::GLASS_DUST_DURATION_ROW) => (snap.dust_duration - 0.3) / 1.7,
+                    (_, ui::GLASS_APPLE_DURATION_ROW) => (snap.apple_anim_duration - 0.10) / 0.90,
                     _ => snap.glass_opacity / 0.95,
                 }.clamp(0.0, 1.0) as f32;
-                self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s, white(0.22));
-                self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s, accent(0.90));
-                self.fill_circle(track.x + track.w * frac, cy, 9.0 * s, white(0.95));
+                // Apple duration is a disabled placeholder in 23.
+                let disabled = snap.settings_page == 1
+                    && i == ui::GLASS_APPLE_DURATION_ROW;
+                self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s,
+                    if disabled { white(0.10) } else { white(0.22) });
+                self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
+                    if disabled { white(0.22) } else { accent(0.90) });
+                self.fill_circle(track.x + track.w * frac, cy, 9.0 * s,
+                    if disabled { white(0.35) } else { white(0.95) });
                 self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.45), 1.0 * s);
-                self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
+                self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center,
+                    if disabled { muted(0.50) } else { fg });
                 continue;
             }
             // Value pill on the right

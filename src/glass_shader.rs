@@ -40,6 +40,8 @@ pub struct GlassParams {
 pub struct SharedTexture {
     pub bitmap: ID2D1Bitmap1,
     pub srv: ID3D11ShaderResourceView,
+    /// Underlying texture, for CPU readback (dust appear capture).
+    pub tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
 }
 
@@ -83,6 +85,7 @@ pub fn shared_texture(
         let surface: IDXGISurface = tex.cast()?;
         let bitmap = d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
         Ok(SharedTexture {
+            tex,
             bitmap,
             srv: srv.ok_or_else(windows::core::Error::empty)?,
             rtv: rtv.ok_or_else(windows::core::Error::empty)?,

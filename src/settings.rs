@@ -56,6 +56,42 @@ impl PlaybackMode {
     }
 }
 
+/// Popup (menu/settings) open/close animation family
+/// (build-new 23). Apple is the liquid-glass morph with a
+/// neck, reserved for build-new 24+ via a temporary overlay;
+/// until then it is greyed out in settings and `effective`
+/// falls back to Normal so a hand-edited config cannot break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupAnimMode {
+    Normal,
+    Dust,
+    Apple,
+}
+
+impl Default for PopupAnimMode {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl PopupAnimMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "普通动画",
+            Self::Dust => "消散动画",
+            Self::Apple => "Apple动画",
+        }
+    }
+    /// Mode actually played in this build.
+    pub fn effective(self) -> Self {
+        match self {
+            Self::Apple => Self::Normal,
+            other => other,
+        }
+    }
+}
+
 impl Default for ThumbSize {
     fn default() -> Self {
         Self::Medium
@@ -171,13 +207,18 @@ pub struct Settings {
     pub glass_render_scale: f64,
     /// Sidebar stays on screen regardless of auto-hide.
     pub sidebar_pinned: bool,
-    /// Right-click menu / settings close as drifting dust instead
-    /// of fading. Field name kept from build-new 20 for config
-    /// compatibility.
-    pub menu_dust: bool,
-    /// Total dust close duration in seconds, 0.3..=2.0
-    /// (build-new 21; 0.55 reproduces build-new 20 exactly).
+    /// Popup animation family (build-new 23): normal slide/fade,
+    /// dust assemble/dissolve, or Apple morph (reserved).
+    /// No migration from the old menu_dust toggle (user
+    /// regenerates config); unknown old fields are ignored.
+    pub popup_anim_mode: PopupAnimMode,
+    /// Normal animation duration in seconds, 0.10..=0.60.
+    pub normal_anim_duration: f64,
+    /// Dust assemble/dissolve duration in seconds, 0.3..=2.0
+    /// (0.55 reproduces build-new 20/21 close exactly).
     pub dust_duration: f64,
+    /// Apple morph duration in seconds (reserved, build-new 24+).
+    pub apple_anim_duration: f64,
     /// Control-bar auto-hide mode (build-new 5): UI hides and
     /// only reappears while the pointer is at the bottom of
     /// the client area. Toggled by the eye button left of the
@@ -233,8 +274,10 @@ impl Default for Settings {
             glass_frost: 0.6,
             glass_render_scale: 0.5,
             sidebar_pinned: false,
-            menu_dust: false,
+            popup_anim_mode: PopupAnimMode::Normal,
+            normal_anim_duration: 0.28,
             dust_duration: 0.55,
+            apple_anim_duration: 0.35,
             control_autohide: false,
             window_x: 0,
             window_y: 0,
@@ -385,9 +428,15 @@ impl Settings {
         self.magnifier_zoom = if self.magnifier_zoom.is_finite() {
             self.magnifier_zoom.clamp(1.5, 4.0)
         } else { 2.0 };
+        self.normal_anim_duration = if self.normal_anim_duration.is_finite() {
+            self.normal_anim_duration.clamp(0.10, 0.60)
+        } else { 0.28 };
         self.dust_duration = if self.dust_duration.is_finite() {
             self.dust_duration.clamp(0.3, 2.0)
         } else { 0.55 };
+        self.apple_anim_duration = if self.apple_anim_duration.is_finite() {
+            self.apple_anim_duration.clamp(0.10, 1.0)
+        } else { 0.35 };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -501,15 +550,32 @@ mod tests {
     }
 
     #[test]
-    fn dust_duration_default_clamp_and_old_config() {
-        assert_eq!(Settings::default().dust_duration, 0.55);
-        assert_eq!(Settings { dust_duration: 0.1, ..Settings::default() }.sanitized().dust_duration, 0.3);
-        assert_eq!(Settings { dust_duration: 9.0, ..Settings::default() }.sanitized().dust_duration, 2.0);
-        assert_eq!(Settings { dust_duration: f64::NAN, ..Settings::default() }.sanitized().dust_duration, 0.55);
-        // Old config: menu_dust present, dust_duration absent.
+    fn popup_anim_defaults_clamp_and_old_config() {
+        let d = Settings::default();
+        assert_eq!(d.popup_anim_mode, PopupAnimMode::Normal);
+        assert_eq!((d.normal_anim_duration, d.dust_duration, d.apple_anim_duration),
+                   (0.28, 0.55, 0.35));
+        let s = Settings {
+            normal_anim_duration: 9.0,
+            dust_duration: 0.1,
+            apple_anim_duration: f64::NAN,
+            ..Settings::default()
+        }.sanitized();
+        assert_eq!((s.normal_anim_duration, s.dust_duration, s.apple_anim_duration),
+                   (0.60, 0.3, 0.35));
+        let s = Settings { normal_anim_duration: 0.0, ..Settings::default() }.sanitized();
+        assert_eq!(s.normal_anim_duration, 0.10);
+        // Old config (build-new 22): menu_dust is unknown now and
+        // ignored, new fields take defaults, loading never fails.
         let old: Settings = serde_json::from_str(r#"{"menu_dust":true}"#).unwrap();
-        assert!(old.menu_dust);
+        assert_eq!(old.popup_anim_mode, PopupAnimMode::Normal);
         assert_eq!(old.sanitized().dust_duration, 0.55);
+        // Hand-edited Apple mode loads but plays as Normal in 23.
+        let apple: Settings =
+            serde_json::from_str(r#"{"popup_anim_mode":"apple"}"#).unwrap();
+        assert_eq!(apple.popup_anim_mode, PopupAnimMode::Apple);
+        assert_eq!(apple.popup_anim_mode.effective(), PopupAnimMode::Normal);
+        assert_eq!(PopupAnimMode::Dust.effective(), PopupAnimMode::Dust);
     }
 
     #[test]

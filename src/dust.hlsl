@@ -10,6 +10,8 @@ cbuffer Params : register(b0) {
     float scale;     // UI scale
     float radius;    // panel corner radius, px
     float duration;  // total effect duration, seconds
+    float reverse;   // 1 = assemble (open), 0 = dissolve (close)
+    float3 pad;
 };
 Texture2D snap : register(t0);
 SamplerState samp : register(s0);
@@ -41,7 +43,11 @@ VsOut VSMain(uint id : SV_VertexID) {
     // drift distance and particle count never change.
     float ratio = duration / 0.55;
     float start = ((at.x / size.x) * 0.20 + c * 0.06) * ratio;
-    float t = saturate((time - start) / (0.28 * ratio));
+    // Assemble is the exact reverse playback: evaluate the
+    // dissolve at (duration - time) so particles start fully
+    // dispersed and land back on their home cells.
+    float clock = reverse > 0.5 ? duration - time : time;
+    float t = saturate((clock - start) / (0.28 * ratio));
     float ease = t * t;
     float2 drift = float2(30.0 + 90.0 * a, -70.0 + 90.0 * b) * scale;
     drift.y -= 40.0 * scale * t;
@@ -52,7 +58,11 @@ VsOut VSMain(uint id : SV_VertexID) {
     VsOut o;
     o.pos = float4(pos.x / canvas.x * 2.0 - 1.0, 1.0 - pos.y / canvas.y * 2.0, 0, 1);
     o.local = local;
-    o.alpha = 1.0 - smoothstep(0.35, 1.0, t);
+    // Dissolve fades out late; assemble fades in early so the
+    // particles are visible while they fly home.
+    o.alpha = reverse > 0.5
+        ? smoothstep(0.0, 0.4, 1.0 - t)
+        : 1.0 - smoothstep(0.35, 1.0, t);
     return o;
 }
 
@@ -60,6 +70,10 @@ float4 PSMain(VsOut i) : SV_Target {
     // Rounded-rect mask: the capture also holds the video behind the corners.
     float2 q = abs(i.local - size * 0.5) - (size * 0.5 - radius);
     float d = length(max(q, 0.0)) - radius;
-    float a = i.alpha * saturate(0.5 - d);
-    return float4(snap.Sample(samp, i.local / size).rgb * a, a);
+    // Premultiplied in, premultiplied out: assemble pixels carry
+    // real alpha (transparent corners, glass translucency);
+    // dissolve screenshots are pinned opaque, mask cuts corners.
+    float k = i.alpha * saturate(0.5 - d);
+    float4 tex = snap.Sample(samp, i.local / size);
+    return float4(tex.rgb * k, tex.a * k);
 }

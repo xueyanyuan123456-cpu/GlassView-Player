@@ -3,7 +3,7 @@
 //! No Win32 types here so everything is unit-testable on any host.
 //! Coordinates are client-area pixels (f32), origin top-left.
 
-use crate::settings::{SidebarSort, ThumbSize};
+use crate::settings::{PopupAnimMode, SidebarSort, ThumbSize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -260,17 +260,56 @@ pub const GLASS_BACK_ROW: usize = 0;
 pub const GLASS_SLIDER_ROW: usize = 1;
 pub const FROST_SLIDER_ROW: usize = 2;
 pub const GLASS_RESET_ROW: usize = 6;
-pub const GLASS_DUST_ROW: usize = 7;
-pub const GLASS_DUST_DURATION_ROW: usize = 8;
+/// build-new 23: popup animation mode segmented row, then one
+/// duration slider per mode (Apple slider disabled until 24).
+pub const GLASS_ANIM_MODE_ROW: usize = 7;
+pub const GLASS_NORMAL_DURATION_ROW: usize = 8;
+pub const GLASS_DUST_DURATION_ROW: usize = 9;
+pub const GLASS_APPLE_DURATION_ROW: usize = 10;
+pub const GLASS_PAGE_ROWS: usize = 11;
 pub const REFRACTION_SLIDER_ROW: usize = 3;
 pub const DISPERSION_SLIDER_ROW: usize = 4;
 pub const RENDER_SCALE_SLIDER_ROW: usize = 5;
 pub fn is_slider_row(row: usize) -> bool {
-    // Reset (6) and the dust toggle (7) sit between the glass
-    // sliders and the dust-duration slider (8); they are not
-    // sliders.
+    // Reset (6) and the animation-mode segmented row (7) sit
+    // between the glass sliders and the three duration
+    // sliders (8..=10); they are not sliders.
     (GLASS_SLIDER_ROW..=RENDER_SCALE_SLIDER_ROW).contains(&row)
-        || row == GLASS_DUST_DURATION_ROW
+        || (GLASS_NORMAL_DURATION_ROW..=GLASS_APPLE_DURATION_ROW).contains(&row)
+}
+
+/// Duration slider the user may actually drag in this build:
+/// the Apple row is drawn greyed and must not respond
+/// (build-new 23; enabled when the morph lands in 24+).
+pub fn is_enabled_slider_row(row: usize) -> bool {
+    is_slider_row(row) && row != GLASS_APPLE_DURATION_ROW
+}
+
+/// Segmented popup-animation mode control (build-new 23):
+/// three equal segments on the right of the mode row. Draw
+/// and hit testing share this geometry. Segment order is
+/// Normal / Dust / Apple; Apple is disabled in 23.
+pub fn anim_mode_segment_rect(settings: Rect, seg: usize, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    let row = settings_row_rect(settings, GLASS_ANIM_MODE_ROW, s);
+    let seg_w = 62.0 * s;
+    let total_w = seg_w * 3.0;
+    let x = settings.right() - 24.0 * s - total_w + seg.min(2) as f32 * seg_w;
+    let h = (32.0 * s).min((row.h - 6.0 * s).max(18.0 * s));
+    Rect::new(x, row.y + (row.h - h) / 2.0, seg_w, h)
+}
+
+/// Which mode segment a point hits, if any. The disabled
+/// Apple segment still reports itself so callers can ignore
+/// it explicitly instead of falling through to the row.
+pub fn anim_mode_segment_at(settings: Rect, px: f32, py: f32, scale: f32)
+    -> Option<PopupAnimMode>
+{
+    [PopupAnimMode::Normal, PopupAnimMode::Dust, PopupAnimMode::Apple]
+        .into_iter()
+        .enumerate()
+        .find(|(i, _)| anim_mode_segment_rect(settings, *i, scale).contains(px, py))
+        .map(|(_, mode)| mode)
 }
 /// Backdrop texture rows for a render scale (build-new 10):
 /// sharp = window height * scale (native at 100%), blurred
@@ -1894,6 +1933,33 @@ mod tests {
         assert_eq!(magnifier_diameter(360.0, 1.0, 2560.0, 1440.0), 360.0);
         assert_eq!(magnifier_diameter(1600.0, 1.0, 1280.0, 720.0), 1280.0);
         assert_eq!(magnifier_diameter(10.0, 1.0, 2560.0, 1440.0), 160.0);
+    }
+
+    #[test]
+    fn anim_mode_segments_and_duration_rows() {
+        // build-new 23: three segments inside the panel at any
+        // scale, centres hit their own mode, Apple reports but
+        // its slider is disabled.
+        for s in [0.7, 1.0, 1.5, 2.0] {
+            let settings = Rect::new(0.0, 0.0, SETTINGS_W * s, SETTINGS_H * s);
+            let modes = [PopupAnimMode::Normal, PopupAnimMode::Dust, PopupAnimMode::Apple];
+            for (i, mode) in modes.iter().enumerate() {
+                let r = anim_mode_segment_rect(settings, i, s);
+                assert!(r.x >= 0.0 && r.right() <= settings.w, "s={s} seg={i}");
+                assert_eq!(
+                    anim_mode_segment_at(settings, r.x + r.w / 2.0, r.y + r.h / 2.0, s),
+                    Some(*mode), "s={s} seg={i}");
+            }
+            assert_eq!(anim_mode_segment_at(settings, 4.0 * s, 4.0 * s, s), None);
+        }
+        assert!(is_slider_row(GLASS_NORMAL_DURATION_ROW));
+        assert!(is_slider_row(GLASS_DUST_DURATION_ROW));
+        assert!(is_slider_row(GLASS_APPLE_DURATION_ROW));
+        assert!(!is_slider_row(GLASS_ANIM_MODE_ROW));
+        assert!(is_enabled_slider_row(GLASS_NORMAL_DURATION_ROW));
+        assert!(is_enabled_slider_row(GLASS_DUST_DURATION_ROW));
+        assert!(!is_enabled_slider_row(GLASS_APPLE_DURATION_ROW));
+        assert_eq!(GLASS_PAGE_ROWS, 11);
     }
 
     fn settings_rows_fit_short_panel() {
