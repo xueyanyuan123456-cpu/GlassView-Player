@@ -204,7 +204,7 @@ impl PopupKind {
 
 /// build-new 27: surface feeding the live shared texture.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DustSurface { Menu, Settings, Float(usize) }
+enum DustSurface { Menu, Settings, Float(usize), FloatPair }
 
 struct DustLive {
     surface: DustSurface,
@@ -2497,6 +2497,17 @@ impl App {
         }
     }
 
+    /// build-new 31: paused video produces no frames, so the
+    /// backdrop can hold a stale frame (pre-pause / pre-seek)
+    /// and popup glass maps onto the wrong picture. Resample
+    /// the current frame before drawing menu/settings glass.
+    fn resample_backdrop_if_paused(&mut self) {
+        if self.current_file.is_some() && self.get_property_flag("pause") {
+            self.last_backdrop_capture = None;
+            self.render_frame_forced();
+        }
+    }
+
     /// build-new 23 eye-mode fix: opening a popup must not wake
     /// the control suite. Eye off keeps the seconds behaviour
     /// (show + re-arm); eye on leaves suite visibility exactly
@@ -2770,6 +2781,15 @@ impl App {
                 self.settings_open = true;
                 self.redraw_settings();
                 self.settings_open = saved;
+            }
+            DustSurface::FloatPair => {
+                let snap = self.snapshot();
+                if let Some(glass) = &self.glass {
+                    glass.draw_float_pair(
+                        self.panel_favorite.as_ref().map(|p| (p, self.layout.favorite_btn)),
+                        self.panel_settings_btn.as_ref().map(|p| (p, self.layout.settings_btn)),
+                        rect, &snap);
+                }
             }
             DustSurface::Float(which) => {
                 let snap = self.snapshot();
@@ -3112,6 +3132,7 @@ impl App {
             return;
         }
         self.wake_ui_for_popup();
+        self.resample_backdrop_if_paused();
         let rect = ui::menu_rect(
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
         self.menu_rect = Some(rect);
@@ -3930,13 +3951,15 @@ impl App {
         }
         if let Some(panel) = &self.panel_favorite {
             panel.set_offset(self.layout.favorite_btn.x.round(), self.layout.favorite_btn.y.round());
-            panel.set_opacity(if self.favorite_on_screen()
-                && self.float_dust_until[0].is_none() { 1.0 } else { 0.0 });
+            if self.float_dust_until[0].is_none() {
+                panel.set_opacity(if self.favorite_on_screen() { 1.0 } else { 0.0 });
+            }
         }
         if let Some(panel) = &self.panel_settings_btn {
             panel.set_offset(self.layout.settings_btn.x.round(), self.layout.settings_btn.y.round());
-            panel.set_opacity(if self.settings_btn_on_screen()
-                && self.float_dust_until[1].is_none() { 1.0 } else { 0.0 });
+            if self.float_dust_until[1].is_none() {
+                panel.set_opacity(if self.settings_btn_on_screen() { 1.0 } else { 0.0 });
+            }
         }
         if let Some(root) = &self.sidebar_root {
             let x = if self.sidebar_revealed {
@@ -3970,8 +3993,11 @@ impl App {
     /// window where pixels outlive logic).
     fn arm_settle(&mut self, ms: u64) {
         let at = Instant::now() + std::time::Duration::from_millis(ms);
+        // Latest wins (build-new 31): a long float dust/normal
+        // animation must not be pinned mid-flight by the
+        // control bar's shorter settle.
         self.settle_at = Some(match self.settle_at {
-            Some(existing) if existing < at => existing,
+            Some(existing) if existing > at => existing,
             _ => at,
         });
     }
@@ -4076,13 +4102,15 @@ impl App {
             // Already visible: still re-pin the floating buttons
             // (favorite opacity depends on current_file, which
             // may have just appeared - build #22 invisible star).
-            if self.current_file.is_some() {
+            if self.current_file.is_some() && self.float_dust_until[0].is_none() {
                 if let Some(panel) = &self.panel_favorite {
                     panel.set_opacity(1.0);
                 }
             }
-            if let Some(panel) = &self.panel_settings_btn {
-                panel.set_opacity(1.0);
+            if self.float_dust_until[1].is_none() {
+                if let Some(panel) = &self.panel_settings_btn {
+                    panel.set_opacity(1.0);
+                }
             }
             self.commit_dcomp("floating button pin");
             return;
@@ -4107,18 +4135,25 @@ impl App {
                 glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
         }
-        // Suite waking takes ownership of the floating buttons:
-        // cancel any dust assemble and fade in with the suite
-        // (unless already independently revealed = already up).
-        self.float_dust_until = [None, None];
-        if self.current_file.is_some() && !self.favorite_revealed {
-            if let Some(panel) = &self.panel_favorite {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        // Floating buttons: eye mode follows the selected
+        // popup animation (build-new 31: dust assemble /
+        // normal fade, Apple falls back to normal) instead of
+        // fading with the control bar; already independently
+        // revealed buttons are left alone. Eye-off seconds
+        // mode unchanged: fade with the suite.
+        if self.settings.control_autohide {
+            self.animate_float_suite(true);
+        } else {
+            self.float_dust_until = [None, None];
+            if self.current_file.is_some() && !self.favorite_revealed {
+                if let Some(panel) = &self.panel_favorite {
+                    glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                }
             }
-        }
-        if !self.settings_btn_revealed {
-            if let Some(panel) = &self.panel_settings_btn {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            if !self.settings_btn_revealed {
+                if let Some(panel) = &self.panel_settings_btn {
+                    glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                }
             }
         }
         if self.sidebar_revealed {
@@ -4252,6 +4287,14 @@ impl App {
         if self.ui_visible {
             return; // suite already carries it
         }
+        self.animate_float(which, revealed);
+    }
+
+    /// Animate one floating button in/out per the selected
+    /// popup animation mode (dust / normal; Apple = normal).
+    /// No ownership guard: suite wake/hide (build-new 31) and
+    /// independent apron reveal share this path.
+    fn animate_float(&mut self, which: usize, revealed: bool) {
         let rect = if which == 0 {
             self.layout.favorite_btn
         } else {
@@ -4415,6 +4458,150 @@ impl App {
         self.log(&format!("float[{which}] revealed={revealed}"));
     }
 
+
+    /// build-new 31: eye-mode suite wake/hide animates the
+    /// floating star/gear with the selected popup animation
+    /// (dust assemble/dissolve, normal fade; Apple = normal).
+    /// Buttons already independently revealed stay untouched.
+    /// Both buttons in dust mode play as ONE union overlay —
+    /// the dust layer is single, a second submit would cancel
+    /// the first button's particles mid-flight.
+    fn animate_float_suite(&mut self, revealed: bool) {
+        let mut targets: Vec<usize> = Vec::new();
+        if self.current_file.is_some() && !self.favorite_revealed {
+            targets.push(0);
+        }
+        if !self.settings_btn_revealed {
+            targets.push(1);
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let dust_mode = self.popup_anim_mode() == PopupAnimMode::Dust;
+        if !dust_mode || targets.len() == 1 {
+            for which in targets {
+                self.animate_float(which, revealed);
+            }
+            return;
+        }
+        // Dust pair over the union rect.
+        let a = self.layout.favorite_btn;
+        let b = self.layout.settings_btn;
+        let x = a.x.min(b.x).round();
+        let y = a.y.min(b.y).round();
+        let union = ui::Rect::new(x, y,
+            (a.right().max(b.right()) - x).round(),
+            (a.bottom().max(b.bottom()) - y).round());
+        // Buttons dragged far apart: a giant mostly-empty
+        // overlay wastes the particle budget; fade instead.
+        if union.w * union.h > 8.0 * (a.w * a.h + b.w * b.h) {
+            self.log("float suite dust: buttons too far apart, fade fallback");
+            for which in targets {
+                self.animate_float(which, revealed);
+            }
+            return;
+        }
+        let log = self.paths.logs.join("app.log");
+        let duration = self.dust_duration_s();
+        let radius = a.h.min(b.h) / 2.0;
+        if revealed {
+            self.restore_cursor();
+            self.resample_backdrop_if_paused();
+            let mut assembled = self.try_live_dust(
+                DustSurface::FloatPair, union, radius, duration, true);
+            if !assembled {
+                let captured = if self.glass.is_some() {
+                    if let Some(glass) = &self.glass {
+                        glass.begin_capture_sized(
+                            union.w as u32, union.h as u32);
+                    }
+                    self.draw_dust_surface(DustSurface::FloatPair, union);
+                    self.glass.as_ref().and_then(|g| g.take_capture())
+                } else {
+                    None
+                };
+                if let Some((w, h, pixels)) = captured {
+                    let mut origin = windows::Win32::Foundation::POINT {
+                        x: union.x as i32, y: union.y as i32,
+                    };
+                    unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+                    assembled = self.dust
+                        .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
+                        .play_pixels(pixels,
+                            (origin.x, origin.y, w as i32, h as i32),
+                            self.scale, radius, duration);
+                    if assembled {
+                        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                    }
+                }
+            }
+            if assembled {
+                let until = Instant::now()
+                    + std::time::Duration::from_millis((duration * 1000.0) as u64);
+                self.float_dust_until = [Some(until), Some(until)];
+                let total_ms = (duration * 1000.0) as u32;
+                for (panel, rect) in [
+                    (&self.panel_favorite, a),
+                    (&self.panel_settings_btn, b),
+                ] {
+                    if let Some(panel) = panel {
+                        panel.set_offset(rect.x.round(), rect.y.round());
+                        panel.set_opacity(0.0);
+                    }
+                }
+                self.commit_dcomp("float pair assemble transparent");
+                for panel in [&self.panel_favorite, &self.panel_settings_btn] {
+                    if let Some(panel) = panel {
+                        glass::animate_smoothstep_delayed(
+                            &self.dcomp_device, &panel.visual,
+                            AnimProp::Opacity, 0.0, 1.0,
+                            total_ms.saturating_sub(DUST_HANDOFF_MS as u32),
+                            DUST_HANDOFF_MS as u32, &log);
+                    }
+                }
+                unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                self.arm_settle(total_ms as u64 + 60);
+            } else {
+                // Live + static both failed: dust-duration fade.
+                self.float_dust_until = [None, None];
+                for panel in [&self.panel_favorite, &self.panel_settings_btn] {
+                    if let Some(panel) = panel {
+                        glass::animate(&self.dcomp_device, &panel.visual,
+                            AnimProp::Opacity, 0.0, 1.0,
+                            (duration * 1000.0) as u32, &log);
+                    }
+                }
+                self.arm_settle((duration * 1000.0) as u64 + 60);
+            }
+            self.redraw_ui();
+        } else {
+            self.float_dust_until = [None, None];
+            if matches!(self.hover, Hit::FavoriteButton | Hit::SettingsButton) {
+                self.hover = Hit::None;
+            }
+            // Live dissolve only: a screenshot of the union
+            // would particle-ize the video between the buttons.
+            let dissolved = self.try_live_dust(
+                DustSurface::FloatPair, union, radius, duration, false);
+            for panel in [&self.panel_favorite, &self.panel_settings_btn] {
+                if let Some(panel) = panel {
+                    if dissolved {
+                        panel.set_opacity(0.0);
+                    } else {
+                        glass::animate(&self.dcomp_device, &panel.visual,
+                            AnimProp::Opacity, 1.0, 0.0,
+                            (duration * 1000.0) as u32, &log);
+                    }
+                }
+            }
+            if !dissolved {
+                self.arm_settle((duration * 1000.0) as u64 + 60);
+            }
+        }
+        self.commit_dcomp("float suite");
+        self.log(&format!("float suite revealed={revealed} dust={dust_mode}"));
+    }
+
     /// Pointer-apron reveal for the floating buttons, eye
     /// mode only (window-bar model, 14 logical px hysteresis
     /// apron). Popup/drag/press freeze it; own-button drag is
@@ -4553,15 +4740,18 @@ impl App {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
-        if !(self.settings.control_autohide && self.favorite_revealed) {
-            if let Some(panel) = &self.panel_favorite {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
-            }
+        if self.settings.control_autohide {
+            // build-new 31: suite hiding dissolves/fades the
+            // floating buttons per the selected animation;
+            // independently revealed ones stay up.
+            self.animate_float_suite(false);
+            return;
         }
-        if !(self.settings.control_autohide && self.settings_btn_revealed) {
-            if let Some(panel) = &self.panel_settings_btn {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
-            }
+        if let Some(panel) = &self.panel_favorite {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        }
+        if let Some(panel) = &self.panel_settings_btn {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
     }
 
@@ -4826,6 +5016,7 @@ impl App {
             self.settings_edit = None;
             self.hover = Hit::None;
             self.wake_ui_for_popup();
+            self.resample_backdrop_if_paused();
             let rect = self.layout.settings;
             match self.try_dust_assemble(PopupKind::Settings, rect) {
                 Some(duration) =>
@@ -5342,6 +5533,17 @@ impl App {
             }
         } else {
             self.last_backdrop_capture = None;
+        }
+    }
+
+    /// build-new 31: unthrottled backdrop resample for the
+    /// render-scale slider release — the throttled drag path
+    /// can swallow the final value, leaving backdrop rows at
+    /// the previous scale (paused glass maps wrong).
+    fn refresh_backdrop_force(&mut self) {
+        self.last_backdrop_capture = None;
+        if self.current_file.is_none() || self.get_property_flag("pause") {
+            self.render_frame_forced();
         }
     }
 
@@ -7248,7 +7450,12 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if app.slider_drag.take().is_some() {
+            if let Some(row) = app.slider_drag.take() {
+                if row == ui::RENDER_SCALE_SLIDER_ROW {
+                    app.refresh_backdrop_force();
+                    app.redraw_settings();
+                    app.redraw_ui();
+                }
                 app.save_settings();
                 app.log(&format!(
                     "glass opacity={:.2} frost={:.2} refraction={:.2} dispersion={:.2} render_scale={:.2}",

@@ -324,6 +324,7 @@ pub struct GlassRenderer {
     /// end() reads the pixels back (premultiplied BGRA, panel
     /// only, transparent corners) for the particle overlay.
     capture_armed: std::cell::Cell<bool>,
+    capture_size: std::cell::Cell<Option<(u32, u32)>>,
     capture_target: std::cell::RefCell<Option<SharedTexture>>,
     captured: std::cell::RefCell<Option<(u32, u32, Vec<u8>)>>,
     /// build-new 27 live shared-texture slots for dust.
@@ -361,6 +362,7 @@ impl GlassRenderer {
                 shader_active: std::cell::Cell::new(false),
                 thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
                 capture_armed: std::cell::Cell::new(false),
+                capture_size: std::cell::Cell::new(None),
                 capture_target: std::cell::RefCell::new(None),
                 captured: std::cell::RefCell::new(None),
                 live: std::cell::RefCell::new(None),
@@ -712,7 +714,10 @@ impl GlassRenderer {
 
     /// Shader glass (refraction, rim light). False when the shader
     /// or the backdrop is unavailable.
-    fn draw_liquid_glass(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) -> bool {
+    /// build-new 31: same shader pass drawn at an offset inside
+    /// a larger target (float-pair union overlay). `r` stays
+    /// button-local for the shader; only the blit moves.
+    fn draw_liquid_glass_at(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64, dest_x: f32, dest_y: f32) -> bool {
         let slot = self.backdrop.borrow();
         let Some(bd) = slot.as_ref() else { return false };
         let mut fx = self.fx.borrow_mut();
@@ -732,7 +737,7 @@ impl GlassRenderer {
             self.log_once("glass: shader pass failed".into());
             return false;
         };
-        let dest = Rect::new(0.0, 0.0, client.w.ceil(), client.h.ceil());
+        let dest = Rect::new(dest_x, dest_y, client.w.ceil(), client.h.ceil());
         unsafe {
             self.d2d.DrawBitmap(
                 &bitmap,
@@ -760,8 +765,16 @@ impl GlassRenderer {
     /// sampling; `r` is panel-local. Single source: every layer
     /// below uses exactly `r` / `radius`.
     fn glass_panel(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64) {
+        self.glass_panel_at(client, r, radius, scale, opacity, 0.0, 0.0)
+    }
+
+    /// build-new 31: glass_panel inside a larger target; `r` is
+    /// target-local (offset included), shader shape stays
+    /// button-local, blit lands at (dest_x, dest_y).
+    fn glass_panel_at(&self, client: Rect, r: Rect, radius: f32, scale: f32, opacity: f64, dest_x: f32, dest_y: f32) {
         let s = ui::sane_scale(scale);
-        let shader = self.draw_liquid_glass(client, r, radius, s, opacity);
+        let shape = Rect::new(1.0, 1.0, r.w, r.h);
+        let shader = self.draw_liquid_glass_at(client, shape, radius, s, opacity, dest_x, dest_y);
         self.shader_active.set(shader);
         if shader {
             return;
@@ -960,6 +973,15 @@ impl GlassRenderer {
     /// carry the panel itself, never the video behind it.
     pub fn begin_capture(&self) {
         *self.captured.borrow_mut() = None;
+        self.capture_size.set(None);
+        self.capture_armed.set(true);
+    }
+
+    /// build-new 31: capture into an explicit size (float-pair
+    /// union rect, larger than either button panel).
+    pub fn begin_capture_sized(&self, w: u32, h: u32) {
+        *self.captured.borrow_mut() = None;
+        self.capture_size.set(Some((w.max(2), h.max(2))));
         self.capture_armed.set(true);
     }
 
@@ -968,6 +990,7 @@ impl GlassRenderer {
         // Disarm even if the draw bailed before begin(), so a
         // stale arm can never capture an unrelated panel later.
         self.capture_armed.set(false);
+        self.capture_size.set(None);
         self.captured.borrow_mut().take()
     }
 
@@ -1076,8 +1099,9 @@ impl GlassRenderer {
             return true;
         }
         if self.capture_armed.replace(false) {
-            let w = panel.rect.w.max(2.0).round() as u32;
-            let h = panel.rect.h.max(2.0).round() as u32;
+            let (w, h) = self.capture_size.take().unwrap_or_else(|| (
+                panel.rect.w.max(2.0).round() as u32,
+                panel.rect.h.max(2.0).round() as u32));
             match shared_texture(&self.device, &self.d2d, w, h,
                                  D2D1_BITMAP_OPTIONS_TARGET) {
                 Ok(target) => {
@@ -1762,9 +1786,16 @@ impl GlassRenderer {
         if !self.begin(panel) {
             return;
         }
+        self.favorite_content(rect, 0.0, 0.0, snap);
+        self.end(panel);
+    }
+
+    /// Star button content at (ox, oy) inside the current
+    /// target (build-new 31 float-pair union overlay).
+    fn favorite_content(&self, rect: Rect, ox: f32, oy: f32, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
-        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
+        let local = Rect::new(ox + 1.0, oy + 1.0, rect.w - 2.0, rect.h - 2.0);
+        self.glass_panel_at(rect, local, local.h / 2.0, s, snap.glass_opacity, ox, oy);
         if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
@@ -1780,8 +1811,7 @@ impl GlassRenderer {
             1.0
         };
         // Star scales with the (user-resizable) button edge.
-        self.draw_star(rect.w / 2.0, rect.h / 2.0, rect.w * (13.0 / 46.0) * pop, t);
-        self.end(panel);
+        self.draw_star(ox + rect.w / 2.0, oy + rect.h / 2.0, rect.w * (13.0 / 46.0) * pop, t);
     }
 
     /// Floating settings (gear) button (build-new 24): same
@@ -1791,13 +1821,20 @@ impl GlassRenderer {
         if !self.begin(panel) {
             return;
         }
+        self.settings_btn_content(rect, 0.0, 0.0, snap);
+        self.end(panel);
+    }
+
+    /// Gear button content at (ox, oy) inside the current
+    /// target (build-new 31 float-pair union overlay).
+    fn settings_btn_content(&self, rect: Rect, ox: f32, oy: f32, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
-        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
+        let local = Rect::new(ox + 1.0, oy + 1.0, rect.w - 2.0, rect.h - 2.0);
+        self.glass_panel_at(rect, local, local.h / 2.0, s, snap.glass_opacity, ox, oy);
         if snap.hover == Hit::SettingsButton || snap.pressed == Hit::SettingsButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
-        let (cx, cy) = (rect.w / 2.0, rect.h / 2.0);
+        let (cx, cy) = (ox + rect.w / 2.0, oy + rect.h / 2.0);
         let u = rect.w / 46.0;
         let fg = ink(0.92);
         self.fill_circle(cx, cy, 4.0 * u, fg);
@@ -1807,7 +1844,27 @@ impl GlassRenderer {
                       cx + a.cos() * 9.5 * u, cy + a.sin() * 9.5 * u, fg, 2.4 * u);
         }
         let _ = s;
-        self.end(panel);
+    }
+
+    /// build-new 31: both floating buttons in ONE target sized
+    /// to their union rect, for the single dust overlay. The
+    /// caller arms live/capture first; begin/end run once.
+    pub fn draw_float_pair(&self,
+        fav: Option<(&Panel, Rect)>,
+        gear: Option<(&Panel, Rect)>,
+        union: Rect, snap: &UiSnapshot) {
+        let Some(first) = fav.map(|(p, _)| p).or_else(|| gear.map(|(p, _)| p))
+            else { return };
+        if !self.begin(first) {
+            return;
+        }
+        if let Some((_, rect)) = fav {
+            self.favorite_content(rect, rect.x - union.x, rect.y - union.y, snap);
+        }
+        if let Some((_, rect)) = gear {
+            self.settings_btn_content(rect, rect.x - union.x, rect.y - union.y, snap);
+        }
+        self.end(first);
     }
 
     pub fn draw_capsule(&self, panel: &Panel, capsule: Rect, snap: &UiSnapshot) {
