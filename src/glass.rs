@@ -857,11 +857,17 @@ impl GlassRenderer {
         self.draw_liquid_glass_knob(client, Rect::new(0.0, 0.0, d, d), d / 2.0, scale, opacity, lx, ly, true)
     }
 
-    /// Knob fallback when no backdrop yet: never a white flash
-    /// on screen; content capture (morph/dust) keeps a visible
-    /// knob because it rides over the morph glass.
+    /// Knob fallback when no backdrop yet (build-new 42):
+    /// never a white flash. Content capture (morph/dust) used
+    /// white(0.88), so knobs opened white then landed dark
+    /// glass; use a low-concentration grey close to the landed
+    /// glass instead. The rim stroke keeps the knob visible.
     fn knob_fallback(&self) -> D2D1_COLOR_F {
-        if self.content_only.get() { white(0.88) } else { white(0.08) }
+        if self.content_only.get() {
+            color(0.20, 0.21, 0.24, 0.45)
+        } else {
+            white(0.08)
+        }
     }
 
     /// Magnifier lens (build-new 16): clear magnified sharp
@@ -1827,19 +1833,13 @@ impl GlassRenderer {
             let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
             if is_current {
-                // Glass frame, no blue fill (build-new 41): shader
-                // pass over the row sampling the video behind the
-                // sidebar; fallback is a translucent bright frame.
-                let client = Rect::new(
-                    sidebar.x + row.x,
-                    sidebar.y + ui::sidebar_header_h(s) + row.y - overscan,
-                    row.w, row.h);
-                if !self.draw_liquid_glass_at(
-                    client, Rect::new(0.0, 0.0, row.w, row.h),
-                    14.0 * s, s, snap.glass_opacity, row.x, row.y)
-                {
-                    self.fill_rounded(row, 14.0 * s, white(0.10));
-                }
+                // Current row frame (build-new 42): translucent
+                // bright fill + white rim, NO backdrop sampling.
+                // Rows are pre-drawn into the overscan content
+                // layer and slid by the compositor, so sampled
+                // pixels bake in and smear against the video
+                // while scrolling (41 glass frame looked stuck).
+                self.fill_rounded(row, 14.0 * s, white(0.12));
                 self.stroke_rounded(row, 14.0 * s, white(0.45), 1.0 * s);
             } else if snap.hover == Hit::SidebarItem(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));

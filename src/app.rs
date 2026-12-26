@@ -60,7 +60,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE, DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT,
 };
-use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
     ScreenToClient, UpdateWindow, ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
@@ -5250,11 +5250,19 @@ impl App {
             self.settings_rect = Some(rect);
             // Pre-draw page 0 into the real panel before any
             // show/morph/dust path, so stale sub-page pixels
-            // from last time never flash (build-new 41).
+            // from last time never flash (build-new 41). The
+            // panel swap chain is double-buffered and each draw
+            // Presents once, so draw TWICE to overwrite both
+            // buffers, then commit + wait one compositor frame
+            // before showing (build-new 42; one draw still
+            // flashed the old sub-page from the front buffer).
             if let Some(popup) = self.settings_popup.as_mut() {
                 let _ = popup.panel.resize(ui::Rect::new(0.0, 0.0, rect.w, rect.h));
             }
             self.redraw_settings();
+            self.redraw_settings();
+            self.commit_dcomp("settings pre-draw page0");
+            unsafe { let _ = DwmFlush(); }
             let morph = self.try_morph_open(PopupKind::Settings, rect);
             match morph.then_some(3.0)
                 .or_else(|| self.try_dust_assemble(PopupKind::Settings, rect)) {
