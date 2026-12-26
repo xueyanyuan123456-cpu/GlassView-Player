@@ -315,6 +315,8 @@ struct App {
     /// Settings popup (same infrastructure as the menu);
     /// `settings_open` is true exactly while it is shown.
     settings_popup: Option<PopupWindow>,
+    /// build-new 38: dynamic settings rect anchored at gear.
+    settings_rect: Option<ui::Rect>,
     /// F5 stats popup; `stats_open` likewise.
     stats_popup: Option<PopupWindow>,
     /// Reentrancy guard: hiding a popup fires capture/focus
@@ -918,6 +920,7 @@ impl App {
             menu_popup: None,
             menu_rect: None,
             settings_popup: None,
+            settings_rect: None,
             stats_popup: None,
             closing_popup: None,
             popup_anims: [None, None, None],
@@ -1571,7 +1574,7 @@ impl App {
     fn redraw_settings(&self) {
         if let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) {
             if self.settings_open {
-                let r = self.layout.settings;
+                let r = self.popup_rect(PopupKind::Settings);
                 let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
                 glass.draw_settings(&popup.panel, local, r, &self.snapshot());
             }
@@ -2417,7 +2420,7 @@ impl App {
             PopupKind::Menu => self.menu_rect.unwrap_or_else(|| {
                 ui::Rect::new(0.0, 0.0, ui::MENU_W * self.scale, ui::menu_height(self.scale))
             }),
-            PopupKind::Settings => self.layout.settings,
+            PopupKind::Settings => self.settings_rect.unwrap_or(self.layout.settings),
             PopupKind::Stats => self.layout.stats,
         }
     }
@@ -5238,7 +5241,13 @@ impl App {
             self.hover = Hit::None;
             self.wake_ui_for_popup();
             self.resample_backdrop_if_paused();
-            let rect = self.layout.settings;
+            let base = self.layout.settings;
+            let rect = ui::anchored_settings_rect(
+                self.layout.settings_btn, (base.w, base.h),
+                (self.width as f32, self.height as f32),
+                self.layout.control_bar.y - ui::PANEL_GAP * self.scale,
+                self.scale);
+            self.settings_rect = Some(rect);
             let morph = self.try_morph_open(PopupKind::Settings, rect);
             match morph.then_some(3.0)
                 .or_else(|| self.try_dust_assemble(PopupKind::Settings, rect)) {

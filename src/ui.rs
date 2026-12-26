@@ -166,6 +166,40 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
     Layout { control_bar, sidebar, capsule, settings, favorite_btn, settings_btn, window_bar, stats }
 }
 
+
+/// build-new 38: settings panel anchored beside the gear
+/// button in every animation mode. Prefers below the button,
+/// flips above near the bottom, shifts sideways when the
+/// button sits in a corner; always clamped inside the client
+/// and above the control bar top (`limit_y`).
+pub fn anchored_settings_rect(btn: Rect, size: (f32, f32), client: (f32, f32), limit_y: f32, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    let gap = 10.0 * s;
+    let margin = 12.0 * s;
+    let (w, h) = (size.0.min((client.0 - margin * 2.0).max(1.0)),
+                  size.1.min((limit_y - margin).max(1.0)));
+    // Below first, then above, then beside (right, then left).
+    let below = btn.y + btn.h + gap;
+    let above = btn.y - gap - h;
+    let y = if below + h <= limit_y { below }
+        else if above >= margin { above }
+        else { (limit_y - h).max(margin) };
+    let right = btn.x + btn.w + gap;
+    let left = btn.x - gap - w;
+    // When the panel cannot go below/above cleanly beside the
+    // button column, prefer the side with room.
+    let x = if below + h <= limit_y || above >= margin {
+        btn.x.clamp(margin, (client.0 - margin - w).max(margin))
+    } else if right + w <= client.0 - margin {
+        right
+    } else if left >= margin {
+        left
+    } else {
+        btn.x.clamp(margin, (client.0 - margin - w).max(margin))
+    };
+    Rect::new(x, y.clamp(margin, (limit_y - h).max(margin)), w, h)
+}
+
 /// Sub-rects inside the control bar (absolute client coordinates).
 /// Three-row modernz layout: filename row, seek row (time /
 /// track / time), button row (volume left, prev/play/next
@@ -2053,4 +2087,16 @@ mod tests {
         assert_eq!(glass_concentration(0.0), 0.0);
         assert_eq!(glass_concentration(9.0), 0.95);
     }
+    #[test]
+    fn settings_anchors_beside_gear() {
+        let btn = Rect::new(20.0, 130.0, 46.0, 46.0);
+        let r = anchored_settings_rect(btn, (320.0, 650.0), (1600.0, 1000.0), 880.0, 1.0);
+        assert_eq!((r.x, r.y), (20.0, 186.0));
+        // Gear near bottom: flips above.
+        let btn = Rect::new(1500.0, 800.0, 46.0, 46.0);
+        let r = anchored_settings_rect(btn, (320.0, 700.0), (1600.0, 1000.0), 880.0, 1.0);
+        assert!(r.y + r.h <= 880.0 && r.x + r.w <= 1588.0, "{r:?}");
+        assert!(r.y < btn.y);
+    }
+
 }

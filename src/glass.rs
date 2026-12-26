@@ -2044,7 +2044,7 @@ impl GlassRenderer {
         let header_h = ui::settings_header_h(s);
         let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 32.0 * s, s, snap.glass_opacity);
+        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         self.text_shadowed(
             match snap.settings_page {
@@ -2119,25 +2119,19 @@ impl GlassRenderer {
         for (i, (label, value, hint)) in rows.iter().enumerate() {
             let y = header_h + i as f32 * row_h;
             let row = ui::settings_row_rect(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
-            // iOS grouped card row (build-new 37): soft card,
-            // capsule hover, icon chip, text indented past it.
-            let hovered = snap.hover == Hit::SettingsRow(i)
-                || snap.pressed == Hit::SettingsRow(i);
-            self.fill_rounded(row, 18.0 * s, white(if hovered { 0.13 } else { 0.055 }));
-            self.stroke_rounded(row, 18.0 * s, white(0.08), 1.0 * s);
-            let chip = Rect::new(row.x + 10.0 * s, y + (row_h - 30.0 * s) / 2.0, 30.0 * s, 30.0 * s);
-            self.fill_rounded(chip, 10.0 * s, white(0.10));
-            self.fill_circle(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0, 4.0 * s, accent(0.85));
+            if snap.hover == Hit::SettingsRow(i) {
+                self.fill_rounded(row, 14.0 * s, white(0.09));
+            }
             self.text_shadowed(
                 label,
-                Rect::new(64.0 * s, y + 2.0 * s, 140.0 * s, 26.0 * s),
+                Rect::new(24.0 * s, y + 2.0 * s, 170.0 * s, 26.0 * s),
                 &fmt.normal_ellipsis,
                 fg,
                 s,
             );
             self.text(
                 hint,
-                Rect::new(64.0 * s, y + 27.0 * s, 140.0 * s, 20.0 * s),
+                Rect::new(24.0 * s, y + 27.0 * s, 170.0 * s, 20.0 * s),
                 &fmt.small_ellipsis,
                 muted(0.92),
             );
@@ -2196,10 +2190,10 @@ impl GlassRenderer {
             // Value pill on the right
             let pill_h = (32.0 * s).min((row_h - 8.0 * s).max(18.0 * s));
             let pill = Rect::new(rect.w - 116.0 * s, y + (row_h - pill_h) / 2.0, 92.0 * s, pill_h);
-            self.fill_rounded(pill, pill_h / 2.0,
+            self.fill_rounded(pill, 16.0 * s,
                 if edit_selected { accent(0.55) }
-                else if editing.is_some() { white(0.28) } else { white(0.10) });
-            self.stroke_rounded(pill, pill_h / 2.0, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
+                else if editing.is_some() { white(0.28) } else { white(0.14) });
+            self.stroke_rounded(pill, 16.0 * s, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
             self.text(&value, pill, &fmt.center, fg);
         }
         self.text(
@@ -2382,7 +2376,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 26.0 * s, s, snap.glass_opacity);
+        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
         let items: [(String, String); ui::MENU_ITEMS] = [
             (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, "空格".into()),
@@ -2400,19 +2394,14 @@ impl GlassRenderer {
             let y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s;
             let row = Rect::new(8.0 * s, y + 2.0 * s, rect.w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s);
             let hovered = snap.hover == Hit::MenuItem(i) || snap.pressed == Hit::MenuItem(i);
-            // iOS capsule hover (build-new 37), not solid accent.
             if hovered {
-                self.fill_rounded(row, row.h / 2.0, white(0.16));
-                self.stroke_rounded(row, row.h / 2.0, white(0.14), 1.0 * s);
+                self.fill_rounded(row, 10.0 * s, accent(0.85));
             }
-            let text_c = fg;
-            let hint_c = muted(0.9);
-            let chip = Rect::new(row.x + 8.0 * s, row.y + (row.h - 26.0 * s) / 2.0, 26.0 * s, 26.0 * s);
-            self.fill_rounded(chip, 9.0 * s, white(0.10));
-            self.fill_circle(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0, 3.5 * s, accent(0.85));
+            let text_c = if hovered { white(0.98) } else { fg };
+            let hint_c = if hovered { white(0.85) } else { muted(0.9) };
             self.text(
                 label,
-                Rect::new(row.x + 44.0 * s, row.y, row.w - 120.0 * s, row.h),
+                Rect::new(row.x + 14.0 * s, row.y, row.w - 90.0 * s, row.h),
                 &fmt.normal_ellipsis,
                 text_c,
             );
