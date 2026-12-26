@@ -1144,7 +1144,13 @@ pub fn scan_folder(file: &Path, sort: SidebarSort) -> Vec<PlaylistItem> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.is_file() || !is_video_file(&path) {
+            if !is_video_file(&path) {
+                return None;
+            }
+            // The directory listing already carries the type; only
+            // links need an extra open.
+            let kind = entry.file_type().ok()?;
+            if !(kind.is_file() || (kind.is_symlink() && path.is_file())) {
                 return None;
             }
             let meta = entry.metadata().ok();

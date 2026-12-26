@@ -439,7 +439,10 @@ struct App {
     /// bounded in-memory thumbnail cache.
     thumb_order: std::collections::VecDeque<PathBuf>,
     thumb_bytes: usize,
-    thumb_failed: std::collections::HashSet<PathBuf>,
+    /// Failed extractions: (attempts, last failure). Retried
+    /// after a cool-down so a slow HDD does not blank a row forever.
+    thumb_failed: std::collections::HashMap<PathBuf, (u8, Instant)>,
+    mpv_log_lines: u32,
     thumb_worker: Option<ThumbWorker>,
     /// Last submitted visible window (first, last, playlist len);
     /// identical windows are not resubmitted on every scroll tick.
@@ -926,7 +929,8 @@ impl App {
             sidebar_row_heights: Vec::new(),
             thumb_order: std::collections::VecDeque::new(),
             thumb_bytes: 0,
-            thumb_failed: std::collections::HashSet::new(),
+            thumb_failed: std::collections::HashMap::new(),
+            mpv_log_lines: 0,
             thumb_worker: None,
             thumb_window_key: None,
             fullscreen: false,
@@ -976,17 +980,6 @@ impl App {
             "watch-later-dir",
             &self.paths.watch_later.to_string_lossy(),
         );
-        set_option(
-            &api,
-            handle,
-            "log-file",
-            // Per-instance log: mpv truncates its log on start, so a
-            // shared name would clobber other instances (multi-instance).
-            &self.paths.logs.join(format!("mpv-{}.log", std::process::id())).to_string_lossy(),
-        );
-        // Keep the log quiet: default verbosity wrote >1000 lines in
-        // ~80s of playback (user ProcMon check). Warnings/errors only.
-        set_option(&api, handle, "msg-level", "all=warn");
         set_option(
             &api,
             handle,
@@ -1103,6 +1096,10 @@ impl App {
         if rc < 0 {
             return Err(format!("mpv_initialize failed: {}", error_text(&api, rc)));
         }
+
+        // build-new 19: no `log-file` (mpv forces at least -v -v on
+        // it). Ask for warnings/errors only and append them to app.log.
+        unsafe { (api.request_log_messages)(handle, c"warn".as_ptr()) };
 
         let mut init = mpv_d3d11_init_params {
             device: self.device.as_raw(),
@@ -1525,8 +1522,8 @@ impl App {
             .and_then(|d| std::fs::metadata(d).ok())
             .and_then(|m| m.modified().ok());
         if let (Some(dir), Some((cdir, cmtime, items))) = (&dir, &self.folder_cache) {
-            if cdir == dir && *cmtime == mtime
-                && items.iter().any(|i| i.path == file) {
+            if same_path(cdir, dir) && *cmtime == mtime
+                && items.iter().any(|i| same_path(&i.path, &file)) {
                 let mut items = items.clone();
                 ui::sort_items(&mut items, self.settings.sidebar_sort);
                 return items;
@@ -1556,7 +1553,7 @@ impl App {
         self.favorite_anim = None;
         if self.favorites_mode {
             self.playlist = self.favorites_items();
-            if !self.playlist.iter().any(|i| i.path == file) {
+            if !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
                 // Playing outside favorites exits favorites view.
                 self.favorites_mode = false;
                 self.playlist = self.playlist_for_file(&file);
@@ -1564,7 +1561,7 @@ impl App {
         } else {
             self.playlist = self.playlist_for_file(&file);
         }
-        self.current_index = self.playlist.iter().position(|i| i.path == file);
+        self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
         self.refresh_sidebar_row_heights();
         if let Some(idx) = self.current_index {
             self.sidebar_scroll = ui::scroll_to_visible(
@@ -1793,6 +1790,20 @@ impl App {
                                 self.redraw_ui();
                             }
                         }
+                    }
+                }
+                MPV_EVENT_LOG_MESSAGE if !data.is_null() => {
+                    // Cap per session so a broken file cannot flood.
+                    if self.mpv_log_lines < 500 {
+                        self.mpv_log_lines += 1;
+                        let m = unsafe { &*(data as *const mpv_event_log_message) };
+                        let text = |p: *const std::ffi::c_char| if p.is_null() {
+                            String::new()
+                        } else {
+                            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                        };
+                        self.log(&format!("mpv warn/error {} [{}] {}",
+                            text(m.level), text(m.prefix), text(m.text).trim_end()));
                     }
                 }
                 MPV_EVENT_SHUTDOWN => return,
@@ -4407,7 +4418,7 @@ impl App {
                 ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
                 self.refresh_sidebar_row_heights();
                 if let Some(file) = &self.current_file {
-                    self.current_index = self.playlist.iter().position(|i| &i.path == file);
+                    self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
                 }
                 self.thumb_window_key = None;
                 self.request_thumbs();
@@ -4635,7 +4646,7 @@ impl App {
                     self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
                     ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
                     if let Some(file) = &self.current_file {
-                        self.current_index = self.playlist.iter().position(|i| &i.path == file);
+                        self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
                     }
                     self.gap_index = None;
                     self.refresh_sidebar_row_heights();
@@ -5027,7 +5038,9 @@ impl App {
             .into_iter()
             .map(|i| &self.playlist[i].path)
             .filter(|path| {
-                !self.thumbs.contains_key(*path) && !self.thumb_failed.contains(*path)
+                !self.thumbs.contains_key(*path) && self.thumb_failed.get(*path).is_none_or(|(tries, at)| {
+                    *tries < 3 && at.elapsed() >= std::time::Duration::from_secs(20)
+                })
             })
             .cloned()
             .collect();
@@ -5055,6 +5068,7 @@ impl App {
         for (path, image) in results {
             match image {
                 Some(img) => {
+                    self.thumb_failed.remove(&path);
                     if let Some(old) = self.thumbs.remove(&path) {
                         self.thumb_bytes = self.thumb_bytes.saturating_sub(old.bgra.len());
                         self.thumb_order.retain(|p| p != &path);
@@ -5072,7 +5086,8 @@ impl App {
                     self.thumb_order.push_back(path);
                 }
                 None => {
-                    self.thumb_failed.insert(path);
+                    let entry = self.thumb_failed.entry(path).or_insert((0, Instant::now()));
+                    *entry = (entry.0.saturating_add(1), Instant::now());
                 }
             }
         }
@@ -5166,7 +5181,7 @@ impl App {
         if self.favorites_mode {
             let old = self.current_index.or(self.gap_index);
             self.playlist = self.favorites_items();
-            self.current_index = self.playlist.iter().position(|i| i.path == file);
+            self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
             self.gap_index = if self.current_index.is_none() { old } else { None };
             self.refresh_sidebar_row_heights();
             self.thumb_window_key = None;
@@ -5209,7 +5224,7 @@ impl App {
         }
         self.gap_index = None;
         self.current_index = self.current_file.as_ref()
-            .and_then(|f| self.playlist.iter().position(|i| &i.path == f));
+            .and_then(|f| self.playlist.iter().position(|i| same_path(&i.path, f)));
         self.sidebar_scroll = 0.0;
         self.refresh_sidebar_row_heights();
         if let Some(idx) = self.current_index {

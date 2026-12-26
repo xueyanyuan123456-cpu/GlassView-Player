@@ -7,6 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
+/// Windows paths are case-insensitive.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || normalize(a) == normalize(b)
+}
+
 #[derive(Debug, Default)]
 pub struct FavoritesStore {
     /// Insertion order, as written to disk.

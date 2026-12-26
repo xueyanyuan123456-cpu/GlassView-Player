@@ -85,6 +85,7 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 // Event ids (mpv_event_id in client.h).
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
@@ -97,6 +98,18 @@ pub struct mpv_event {
     pub reply_userdata: u64,
     pub data: *mut c_void,
 }
+
+/// `mpv_event_log_message` from client.h.
+#[repr(C)]
+pub struct mpv_event_log_message {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
+
+pub type FnMpvRequestLogMessages =
+    unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> c_int;
 
 /// `mpv_event_end_file` from client.h (reason: 0 EOF, 2 stop, 3 quit,
 /// 4 error, 5 redirect).
@@ -145,6 +158,7 @@ pub struct MpvApi {
     pub wait_event: FnMpvWaitEvent,
     pub set_wakeup_callback: FnMpvSetWakeupCallback,
     pub free: FnMpvFree,
+    pub request_log_messages: FnMpvRequestLogMessages,
 }
 
 #[cfg(windows)]
@@ -217,6 +231,7 @@ mod loader {
             wait_event: sym!("mpv_wait_event", FnMpvWaitEvent),
             set_wakeup_callback: sym!("mpv_set_wakeup_callback", FnMpvSetWakeupCallback),
             free: sym!("mpv_free", FnMpvFree),
+            request_log_messages: sym!("mpv_request_log_messages", FnMpvRequestLogMessages),
         };
         Ok(LoadedMpv {
             _module: module,

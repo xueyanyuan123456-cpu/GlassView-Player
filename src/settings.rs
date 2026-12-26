@@ -265,7 +265,8 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            // Notepad may prepend a UTF-8 BOM.
+            .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default()
     }
 
@@ -292,7 +293,19 @@ impl Settings {
     /// Write only the fields changed since `base` over what is on
     /// disk, so one instance does not revert another's changes.
     pub fn save_merged(&self, base: &Self, path: &Path) -> std::io::Result<()> {
-        let disk = if path.exists() { Self::load(path) } else { self.clone() };
+        let disk = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+                Ok(disk) => disk,
+                // Damaged file: keep a copy, then rewrite from memory.
+                Err(_) => {
+                    std::fs::copy(path, path.with_extension("json.bad"))?;
+                    self.clone()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.clone(),
+            // Unreadable right now: never overwrite with defaults.
+            Err(e) => return Err(e),
+        };
         let mut out = serde_json::to_value(&disk)?;
         let mine = serde_json::to_value(self)?;
         let base = serde_json::to_value(base)?;
@@ -384,6 +397,19 @@ mod tests {
         Settings { hold_speed: 3.0, ..base.clone() }.save_merged(&base, &file).unwrap();
         let got = Settings::load(&file);
         assert_eq!((got.volume, got.hold_speed), (40.0, 3.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_merged_backs_up_damaged_file() {
+        let dir = std::env::temp_dir().join(format!("gv-bad-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "{broken").unwrap();
+        let mine = Settings { volume: 40.0, ..Settings::default() };
+        mine.save_merged(&Settings::default(), &file).unwrap();
+        assert_eq!(std::fs::read_to_string(file.with_extension("json.bad")).unwrap(), "{broken");
+        assert_eq!(Settings::load(&file).volume, 40.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

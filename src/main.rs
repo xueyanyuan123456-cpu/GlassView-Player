@@ -25,7 +25,9 @@ fn main() {
     let _ = paths.ensure_dirs();
     paths.prune_logs();
     let settings = Settings::load(&paths.settings_file()).sanitized();
-    let file: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    let file: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from)
+        // A bare file name has an empty parent: the sidebar stayed empty.
+        .map(|p| std::path::absolute(&p).unwrap_or(p));
 
     #[cfg(windows)]
     {
