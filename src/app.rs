@@ -2820,11 +2820,42 @@ impl App {
         }
     }
 
+    /// build-new 33: draw the REAL panel(s) at the new rect,
+    /// no live/capture redirect. Assemble paths draw into the
+    /// shared texture / capture target only, so the panel
+    /// swap chain kept pixels from the previous position;
+    /// playback masked it via backdrop redraws, paused it
+    /// froze (second right-click showed the first menu's
+    /// glass). FloatPair must draw each button into its own
+    /// panel, not the union content into the first panel.
+    fn draw_real_surface(&mut self, surface: DustSurface, rect: ui::Rect) {
+        match surface {
+            DustSurface::FloatPair => {
+                let snap = self.snapshot();
+                if let Some(glass) = &self.glass {
+                    if let Some(panel) = &self.panel_favorite {
+                        glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap);
+                    }
+                    if let Some(panel) = &self.panel_settings_btn {
+                        glass.draw_settings_button(panel, self.layout.settings_btn, &snap);
+                    }
+                }
+            }
+            _ => self.draw_dust_surface(surface, rect),
+        }
+    }
+
     /// build-new 27 live shared-texture dust. False = caller
     /// falls back to build-new 25 static capture; video and
     /// buttons are never touched by a failure here.
     fn try_live_dust(&mut self, surface: DustSurface, rect: ui::Rect,
                      radius: f32, duration: f32, reverse: bool) -> bool {
+        // Appear: real panel first (build-new 33), then the
+        // same pixels into the shared texture for particles.
+        // Dissolve needs no pre-draw: panel pixels are current.
+        if reverse {
+            self.draw_real_surface(surface, rect);
+        }
         let (w, h) = (rect.w.round() as u32, rect.h.round() as u32);
         let Some(glass) = &self.glass else { return false };
         let Some(live) = glass.begin_live(w, h) else {
