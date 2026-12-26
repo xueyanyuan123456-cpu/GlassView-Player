@@ -1865,7 +1865,7 @@ impl App {
         // can starve behind frame messages at high speed, so
         // also poll the physical key on every frame.
         self.poll_hold_key("frame");
-        self.render_frame_inner(false);
+        self.render_frame_inner(false, false);
     }
 
     /// Force mpv to redraw the current frame even with no new-frame
@@ -1876,10 +1876,21 @@ impl App {
     /// mpv keeps the last frame and re-renders it at the new size
     /// when render is called explicitly.
     fn render_frame_forced(&mut self) {
-        self.render_frame_inner(true);
+        self.render_frame_inner(true, false);
     }
 
-    fn render_frame_inner(&mut self, force: bool) {
+    /// build-new 32: forced render + unconditional backdrop
+    /// capture, without the post-capture panel redraw. Used
+    /// before opening menu/settings while paused: no glass
+    /// surface is on screen yet, so the normal capture gate
+    /// skipped the capture and the popup sampled a stale
+    /// frame; and redrawing visible panels mid-open flashed.
+    /// The caller draws the popup itself right after.
+    fn render_frame_forced_capture(&mut self) {
+        self.render_frame_inner(true, true);
+    }
+
+    fn render_frame_inner(&mut self, force: bool, force_capture: bool) {
         let back_buffer: ID3D11Texture2D = match unsafe { self.swap_chain.GetBuffer(0) } {
             Ok(tex) => tex,
             Err(_) => return,
@@ -1952,14 +1963,15 @@ impl App {
         // and playback never waits on it beyond the throttle.
         let mut backdrop_captured = false;
         if (rendered || force)
-            && (self.ui_visible || self.magnifier_enabled || self.settings.sidebar_pinned
-                || self.sidebar_on_screen() || self.window_on_screen()
-                || self.favorite_on_screen() || self.settings_btn_on_screen()
-                || self.popup_open().is_some() || self.stats_open
-                || self.dust_live.is_some())
-            && self.last_backdrop_capture
-                .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
-                .unwrap_or(true)
+            && (force_capture
+                || ((self.ui_visible || self.magnifier_enabled || self.settings.sidebar_pinned
+                    || self.sidebar_on_screen() || self.window_on_screen()
+                    || self.favorite_on_screen() || self.settings_btn_on_screen()
+                    || self.popup_open().is_some() || self.stats_open
+                    || self.dust_live.is_some())
+                    && self.last_backdrop_capture
+                        .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
+                        .unwrap_or(true)))
         {
             if let Some(glass) = &self.glass {
                 backdrop_captured = glass.capture_backdrop(&back_buffer, self.width, self.height, self.settings.glass_render_scale);
@@ -1982,7 +1994,9 @@ impl App {
             unsafe { (mpv.loaded.api.render_context_report_swap)(mpv.render) };
         }
         if backdrop_captured {
-            self.redraw_backdrop_panels();
+            if !force_capture {
+                self.redraw_backdrop_panels();
+            }
             // build-new 27: 12 ms live shared-texture feed.
             self.tick_dust_live();
         }
@@ -2504,7 +2518,7 @@ impl App {
     fn resample_backdrop_if_paused(&mut self) {
         if self.current_file.is_some() && self.get_property_flag("pause") {
             self.last_backdrop_capture = None;
-            self.render_frame_forced();
+            self.render_frame_forced_capture();
         }
     }
 
