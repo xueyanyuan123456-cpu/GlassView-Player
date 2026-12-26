@@ -253,6 +253,15 @@ struct Backdrop {
 /// 720 sharp rows, Gaussian sigma 3 (scaled with blurred rows so
 /// frost strength stays constant as resolution changes).
 
+struct LiveSlots {
+    shared: std::sync::Arc<crate::dust::LiveTexture>,
+    slots: [SharedTexture; 2],
+    /// Slot the next armed draw writes (the unpublished one).
+    next: usize,
+    /// A draw is in flight into `next` (begin..end).
+    drawing: bool,
+}
+
 pub struct GlassRenderer {
     log_path: std::path::PathBuf,
     d2d_factory: ID2D1Factory1,
@@ -287,6 +296,12 @@ pub struct GlassRenderer {
     capture_armed: std::cell::Cell<bool>,
     capture_target: std::cell::RefCell<Option<SharedTexture>>,
     captured: std::cell::RefCell<Option<(u32, u32, Vec<u8>)>>,
+    /// build-new 26 live dust texture: two offscreen panel
+    /// slots on the shared device; the UI thread re-renders
+    /// the panel into the back slot on each backdrop tick and
+    /// publishes it, the dust thread samples the front slot.
+    live_slots: std::cell::RefCell<Option<LiveSlots>>,
+    live_armed: std::cell::Cell<bool>,
 }
 
 impl GlassRenderer {
@@ -321,6 +336,8 @@ impl GlassRenderer {
                 capture_armed: std::cell::Cell::new(false),
                 capture_target: std::cell::RefCell::new(None),
                 captured: std::cell::RefCell::new(None),
+                live_slots: std::cell::RefCell::new(None),
+                live_armed: std::cell::Cell::new(false),
             };
             // Fail fast at startup if text formats cannot be created.
             renderer.make_formats(1.0)?;
@@ -927,8 +944,67 @@ impl GlassRenderer {
         self.captured.borrow_mut().take()
     }
 
+    /// build-new 26: allocate the live double buffer at panel
+    /// size and arm the next draw into slot 0. Caller draws the
+    /// panel once, then take_live() hands the shared texture
+    /// to the dust overlay. None = allocation failed (caller
+    /// falls back to the static capture path).
+    pub fn begin_live(&self, w: u32, h: u32)
+        -> Option<std::sync::Arc<crate::dust::LiveTexture>> {
+        let make = || shared_texture(&self.device, &self.d2d, w.max(2), h.max(2),
+                                     D2D1_BITMAP_OPTIONS_TARGET).ok();
+        let (a, b) = (make()?, make()?);
+        let shared = std::sync::Arc::new(crate::dust::LiveTexture::new(
+            [a.srv.clone(), b.srv.clone()], w.max(2), h.max(2)));
+        *self.live_slots.borrow_mut() = Some(LiveSlots {
+            shared: shared.clone(), slots: [a, b], next: 0, drawing: false,
+        });
+        self.live_armed.set(true);
+        Some(shared)
+    }
+
+    /// Arm the next draw into the live back slot (backdrop-tick
+    /// refresh while particles play). No-op without live slots.
+    pub fn arm_live(&self) {
+        if self.live_slots.borrow().is_some() {
+            self.live_armed.set(true);
+        }
+    }
+
+    /// Disarm without drawing (draw bailed before begin), so a
+    /// stale arm can never capture an unrelated panel.
+    pub fn disarm_live(&self) {
+        self.live_armed.set(false);
+    }
+
+    /// Drop the live slots (animation done / cancelled /
+    /// resize). The dust thread keeps its Arc until its job
+    /// ends, so in-flight sampling stays valid.
+    pub fn end_live(&self) {
+        self.live_armed.set(false);
+        *self.live_slots.borrow_mut() = None;
+    }
+
     /// Begin drawing into a panel swap chain; returns false on failure.
     fn begin(&self, panel: &Panel) -> bool {
+        if self.live_armed.replace(false) {
+            let mut slot = self.live_slots.borrow_mut();
+            if let Some(live) = slot.as_mut() {
+                // Slot size was set from the same rect the
+                // caller draws with; panel.rect may lag a
+                // resize, so it is not consulted here.
+                let _ = panel;
+                unsafe {
+                    self.d2d.SetTarget(&live.slots[live.next].bitmap);
+                    self.d2d.BeginDraw();
+                    self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+                }
+                live.drawing = true;
+                return true;
+            }
+            // Slots gone: fall through to the normal panel
+            // draw; overlay keeps the last published frame.
+        }
         if self.capture_armed.replace(false) {
             let w = panel.rect.w.max(2.0).round() as u32;
             let h = panel.rect.h.max(2.0).round() as u32;
@@ -987,6 +1063,21 @@ impl GlassRenderer {
                 self.log_once(format!("glass: EndDraw failed: {e}"));
             }
             self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
+            {
+                let mut slot = self.live_slots.borrow_mut();
+                if let Some(live) = slot.as_mut() {
+                    if live.drawing {
+                        live.drawing = false;
+                        // Publish the finished slot; next draw
+                        // writes the other one. Same immediate
+                        // queue as the dust draw, so ordering
+                        // is exact — no read-while-write.
+                        live.shared.publish(live.next);
+                        live.next = 1 - live.next;
+                        return;
+                    }
+                }
+            }
             if let Some(target) = self.capture_target.borrow_mut().take() {
                 // Offscreen capture readback (build-new 24 fix).
                 // Build-new 23 called d2d.Flush AFTER EndDraw +

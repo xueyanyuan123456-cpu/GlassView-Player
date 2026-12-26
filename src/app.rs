@@ -234,6 +234,17 @@ impl PopupAnim {
     }
 }
 
+/// build-new 26: surface whose panel is being re-rendered
+/// into the live dust texture on each backdrop tick.
+#[derive(Clone, Copy, PartialEq)]
+enum LiveDustSurface { Menu, Settings, Favorite, SettingsBtn }
+
+struct LiveDust {
+    surface: LiveDustSurface,
+    rect: ui::Rect,
+    until: Instant,
+}
+
 struct PopupWindow {
     hwnd: HWND,
     _target: IDCompositionTarget,
@@ -463,6 +474,10 @@ struct App {
     mpv_log_lines: u32,
     /// Started on first use (menu dust effect).
     dust: Option<crate::dust::Dust>,
+    /// build-new 26: live dust job in flight (particles sample
+    /// the shared-device panel texture; updated per backdrop
+    /// tick until `until`).
+    live_dust: Option<LiveDust>,
     thumb_worker: Option<ThumbWorker>,
     /// Last submitted visible window (first, last, playlist len);
     /// identical windows are not resubmitted on every scroll tick.
@@ -960,6 +975,7 @@ impl App {
             thumb_failed: std::collections::HashMap::new(),
             mpv_log_lines: 0,
             dust: None,
+            live_dust: None,
             thumb_worker: None,
             thumb_window_key: None,
             fullscreen: false,
@@ -1940,7 +1956,8 @@ impl App {
             && (self.ui_visible || self.magnifier_enabled || self.settings.sidebar_pinned
                 || self.sidebar_on_screen() || self.window_on_screen()
                 || self.favorite_on_screen() || self.settings_btn_on_screen()
-                || self.popup_open().is_some() || self.stats_open)
+                || self.popup_open().is_some() || self.stats_open
+                || self.live_dust.is_some())
             && self.last_backdrop_capture
                 .map(|at| at.elapsed() >= BACKDROP_MIN_INTERVAL)
                 .unwrap_or(true)
@@ -1967,6 +1984,9 @@ impl App {
         }
         if backdrop_captured {
             self.redraw_backdrop_panels();
+            // build-new 26: live dust texture refreshes on the
+            // same tick, right after the backdrop it samples.
+            self.update_live_dust();
         }
     }
 
@@ -1978,6 +1998,9 @@ impl App {
     /// it to every panel (including window_bar). Used by WM_SIZE and
     /// WM_DPICHANGED (where the size may not change but scale does).
     fn relayout(&mut self) {
+        // Live dust texture is sized/positioned for the old
+        // geometry; cancel rather than sample stale rects.
+        self.cancel_dust();
         // Native popups dismiss on resize/DPI change; keeping
         // the old rect would misalign drawing vs hit testing.
         if let Some(kind) = self.popup_open() {
@@ -2465,6 +2488,103 @@ impl App {
         }
     }
 
+    /// Dust overlay on the player's own D3D11 device
+    /// (build-new 26 same-device sharing).
+    fn dust(&mut self) -> &crate::dust::Dust {
+        let log = self.paths.logs.join("app.log");
+        let device = self.device.clone();
+        self.dust.get_or_insert_with(|| crate::dust::Dust::start(log, device))
+    }
+
+    fn clear_live_dust(&mut self) {
+        if self.live_dust.take().is_some() {
+            if let Some(glass) = &self.glass {
+                glass.end_live();
+            }
+        }
+    }
+
+    fn cancel_dust(&mut self) {
+        if let Some(dust) = &self.dust {
+            dust.cancel();
+        }
+        self.clear_live_dust();
+    }
+
+    /// Submit a live-texture dust job after the caller drew
+    /// the panel into the live slots (glass.begin_live + draw).
+    /// On failure the slots are dropped and the caller falls
+    /// back to the static pixel path.
+    fn submit_live_dust(&mut self, surface: LiveDustSurface, rect: ui::Rect,
+                        live: std::sync::Arc<crate::dust::LiveTexture>,
+                        radius: f32, duration: f32, reverse: bool) -> bool {
+        let mut origin = windows::Win32::Foundation::POINT {
+            x: rect.x.round() as i32,
+            y: rect.y.round() as i32,
+        };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let scale = self.scale;
+        let ok = self.dust().play_live(
+            live,
+            (origin.x, origin.y, rect.w.round() as i32, rect.h.round() as i32),
+            scale, radius, duration, reverse);
+        if ok {
+            self.live_dust = Some(LiveDust {
+                surface, rect,
+                until: Instant::now()
+                    + std::time::Duration::from_secs_f32(duration),
+            });
+        } else {
+            self.log("dust live submit failed, static fallback");
+            if let Some(glass) = &self.glass {
+                glass.end_live();
+            }
+        }
+        ok
+    }
+
+    /// Backdrop-tick refresh of the live dust texture: redraw
+    /// the animating panel (fresh backdrop/hover) into the
+    /// back slot and publish. Runs right after
+    /// redraw_backdrop_panels, same 12 ms rhythm as the real
+    /// panels, so particle glass and panel glass agree.
+    fn update_live_dust(&mut self) {
+        let Some(live) = &self.live_dust else { return };
+        if Instant::now() >= live.until {
+            self.clear_live_dust();
+            return;
+        }
+        let (surface, rect) = (live.surface, live.rect);
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        glass.arm_live();
+        match surface {
+            LiveDustSurface::Menu => {
+                if let Some(popup) = &self.menu_popup {
+                    let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+                    glass.draw_menu(&popup.panel, local, rect, &snap);
+                }
+            }
+            LiveDustSurface::Settings => {
+                if let Some(popup) = &self.settings_popup {
+                    let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+                    glass.draw_settings(&popup.panel, local, rect, &snap);
+                }
+            }
+            LiveDustSurface::Favorite => {
+                if let Some(panel) = &self.panel_favorite {
+                    glass.draw_favorite_button(panel, rect, &snap);
+                }
+            }
+            LiveDustSurface::SettingsBtn => {
+                if let Some(panel) = &self.panel_settings_btn {
+                    glass.draw_settings_button(panel, rect, &snap);
+                }
+            }
+        }
+        glass.disarm_live();
+    }
+
     fn popup_radius(&self, kind: PopupKind) -> Option<f32> {
         // Corner mask radius per panel: menu keeps build-new
         // 20's 18 (the effect the user approved), settings
@@ -2540,9 +2660,7 @@ impl App {
         };
         self.popup_anims[kind.index()] = None;
         if assemble_s.is_none() {
-            if let Some(dust) = &self.dust {
-                dust.cancel();
-            }
+            self.cancel_dust();
         }
         self.set_popup_click_through(kind, false);
         let (start_offset, start_opacity) = if assemble_s.is_some() {
@@ -2737,6 +2855,32 @@ impl App {
         if let Some(popup) = self.popup_slot(kind).as_mut() {
             let _ = popup.panel.resize(ui::Rect::new(0.0, 0.0, rect.w, rect.h));
         }
+        // build-new 26 live path: render into the shared-device
+        // double buffer; particles sample it while the backdrop
+        // tick keeps it fresh. Static capture below is fallback.
+        {
+            let duration = self.dust_duration_s();
+            let live = self.glass.as_ref().and_then(|glass| {
+                let live = glass.begin_live(
+                    rect.w.round() as u32, rect.h.round() as u32)?;
+                match kind {
+                    PopupKind::Menu => self.redraw_menu(),
+                    PopupKind::Settings => self.redraw_settings(),
+                    PopupKind::Stats => {}
+                }
+                glass.disarm_live();
+                Some(live)
+            });
+            if let Some(live) = live {
+                let surface = match kind {
+                    PopupKind::Menu => LiveDustSurface::Menu,
+                    _ => LiveDustSurface::Settings,
+                };
+                if self.submit_live_dust(surface, rect, live, radius, duration, true) {
+                    return Some(duration);
+                }
+            }
+        }
         let captured = {
             let glass = self.glass.as_ref()?;
             glass.begin_capture();
@@ -2777,13 +2921,11 @@ impl App {
             }
             self.commit_dcomp("popup assemble screenshot fallback");
             let duration = self.dust_duration_s();
-            let log = self.paths.logs.join("app.log");
-            let ok = self.dust
-                .get_or_insert_with(|| crate::dust::Dust::start(log))
-                .play_reverse(
+            let scale = self.scale;
+            let ok = self.dust().play_reverse(
                     (origin.x, origin.y,
                      rect.w.round() as i32, rect.h.round() as i32),
-                    self.scale, radius, duration);
+                    scale, radius, duration);
             self.log(&format!(
                 "dust assemble screenshot fallback kind={} ok={ok}", kind.name()));
             return if ok { Some(duration) } else { None };
@@ -2794,17 +2936,17 @@ impl App {
         };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let duration = self.dust_duration_s();
-        let log = self.paths.logs.join("app.log");
-        let ok = self.dust.get_or_insert_with(|| crate::dust::Dust::start(log))
+        let scale = self.scale;
+        let ok = self.dust()
             .play_pixels(pixels, (origin.x, origin.y, w as i32, h as i32),
-                         self.scale, radius, duration);
+                         scale, radius, duration);
         if ok { Some(duration) } else { None }
     }
 
     /// Copy the popup's on-screen pixels into the dust overlay.
     /// False (not visible, app in background, GPU trouble) keeps
     /// the normal fade.
-    fn play_dust(&mut self, kind: PopupKind) -> bool {
+    fn play_dust(&mut self, kind: PopupKind, client_rect: Option<ui::Rect>) -> bool {
         let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { return false };
         let mut rect = RECT::default();
         unsafe {
@@ -2817,10 +2959,45 @@ impl App {
         }
         let Some(radius) = self.popup_radius(kind) else { return false };
         let duration = self.dust_duration_s();
-        let log = self.paths.logs.join("app.log");
-        self.dust.get_or_insert_with(|| crate::dust::Dust::start(log)).play(
+        // build-new 26 live dissolve: re-render the (about to
+        // hide) panel into the shared texture each backdrop
+        // tick, so particle glass keeps moving with the video.
+        if let Some(client) = client_rect {
+            let live = self.glass.as_ref().and_then(|glass| {
+                let live = glass.begin_live(
+                    client.w.round() as u32, client.h.round() as u32)?;
+                let snap = self.snapshot();
+                let local = ui::Rect::new(0.0, 0.0, client.w, client.h);
+                match kind {
+                    PopupKind::Menu => {
+                        if let Some(popup) = &self.menu_popup {
+                            glass.draw_menu(&popup.panel, local, client, &snap);
+                        }
+                    }
+                    PopupKind::Settings => {
+                        if let Some(popup) = &self.settings_popup {
+                            glass.draw_settings(&popup.panel, local, client, &snap);
+                        }
+                    }
+                    PopupKind::Stats => {}
+                }
+                glass.disarm_live();
+                Some(live)
+            });
+            if let Some(live) = live {
+                let surface = match kind {
+                    PopupKind::Menu => LiveDustSurface::Menu,
+                    _ => LiveDustSurface::Settings,
+                };
+                if self.submit_live_dust(surface, client, live, radius, duration, false) {
+                    return true;
+                }
+            }
+        }
+        let scale = self.scale;
+        self.dust().play(
             (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
-            self.scale,
+            scale,
             radius,
             duration,
         )
@@ -2849,6 +3026,13 @@ impl App {
     }
 
     fn close_popup_inner(&mut self, kind: PopupKind, allow_dust: bool) {
+        // Client rect for the live dissolve texture, captured
+        // before logical state clears below.
+        let dust_rect = match kind {
+            PopupKind::Menu => self.menu_rect,
+            PopupKind::Settings => Some(self.layout.settings),
+            PopupKind::Stats => None,
+        };
         let was_open = match kind {
             PopupKind::Menu => self.menu_rect.take().is_some(),
             PopupKind::Settings => std::mem::replace(&mut self.settings_open, false),
@@ -2858,23 +3042,23 @@ impl App {
             return;
         }
         self.closing_popup = Some(kind);
-        if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
-            self.hover = Hit::None;
-        }
+        // Hover clears after play_dust so the live texture's
+        // first frame matches the panel on screen.
         // Closing mid-assemble: cancel the overlay and hide at
         // once; the panel was never visible, so there is
         // nothing to fade or dissolve (clean cancel, no ghost).
         let assembling = self.popup_assembling(kind);
         if assembling {
-            if let Some(dust) = &self.dust {
-                dust.cancel();
-            }
+            self.cancel_dust();
         }
         let dusted = allow_dust
             && !assembling
             && matches!(kind, PopupKind::Menu | PopupKind::Settings)
             && self.popup_anim_mode() == PopupAnimMode::Dust
-            && self.play_dust(kind);
+            && self.play_dust(kind, dust_rect);
+        if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
+            self.hover = Hit::None;
+        }
         let animated = !dusted && !assembling
             && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
         if let Some(popup) = self.popup_ref(kind) {
@@ -3593,10 +3777,13 @@ impl App {
             if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
-        if !self.ui_visible && self.favorite_on_screen() {
+        let live_surface = self.live_dust.as_ref().map(|l| l.surface);
+        if !self.ui_visible && self.favorite_on_screen()
+            && live_surface != Some(LiveDustSurface::Favorite) {
             if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
         }
-        if !self.ui_visible && self.settings_btn_on_screen() {
+        if !self.ui_visible && self.settings_btn_on_screen()
+            && live_surface != Some(LiveDustSurface::SettingsBtn) {
             if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
         }
         if !self.ui_visible && self.window_on_screen() {
@@ -3605,11 +3792,15 @@ impl App {
         if self.sidebar_on_screen() {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
         }
-        self.redraw_settings();
+        if live_surface != Some(LiveDustSurface::Settings) {
+            self.redraw_settings();
+        }
         self.redraw_stats();
-        if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
-            let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-            glass.draw_menu(&popup.panel, local, rect, &snap);
+        if live_surface != Some(LiveDustSurface::Menu) {
+            if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
+                let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+                glass.draw_menu(&popup.panel, local, rect, &snap);
+            }
         }
     }
 
@@ -4120,8 +4311,44 @@ impl App {
                     self.hover_since =
                         Instant::now() - std::time::Duration::from_secs(1);
                 }
-                // Capture the button offscreen, particles fly in.
-                let captured = {
+                // build-new 26 live path first (final hover
+                // state above applies to every refresh too).
+                {
+                    let duration = self.dust_duration_s();
+                    let live = self.glass.as_ref().and_then(|glass| {
+                        let live = glass.begin_live(
+                            rect.w.round() as u32, rect.h.round() as u32)?;
+                        let snap = self.snapshot();
+                        if which == 0 {
+                            if let Some(panel) = &self.panel_favorite {
+                                glass.draw_favorite_button(panel, rect, &snap);
+                            }
+                        } else if let Some(panel) = &self.panel_settings_btn {
+                            glass.draw_settings_button(panel, rect, &snap);
+                        }
+                        glass.disarm_live();
+                        Some(live)
+                    });
+                    if let Some(live) = live {
+                        let surface = if which == 0 {
+                            LiveDustSurface::Favorite
+                        } else {
+                            LiveDustSurface::SettingsBtn
+                        };
+                        assembled = self.submit_live_dust(
+                            surface, rect, live, rect.h / 2.0, duration, true);
+                        if assembled {
+                            self.float_dust_until[which] = Some(
+                                Instant::now()
+                                    + std::time::Duration::from_millis(
+                                        ((duration * 1000.0) as u64)
+                                            .saturating_sub(DUST_HANDOFF_MS)));
+                            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                        }
+                    }
+                }
+                // Static capture fallback, particles fly in.
+                let captured = if assembled { None } else {
                     let snap = self.snapshot();
                     match (&self.glass, which) {
                         (Some(glass), 0) => {
@@ -4148,10 +4375,10 @@ impl App {
                     };
                     unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
                     let duration = self.dust_duration_s();
-                    assembled = self.dust
-                        .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
+                    let scale = self.scale;
+                    assembled = self.dust()
                         .play_pixels(pixels, (origin.x, origin.y, w as i32, h as i32),
-                                     self.scale, rect.h / 2.0, duration);
+                                     scale, rect.h / 2.0, duration);
                     if assembled {
                         self.float_dust_until[which] = Some(
                             Instant::now()
@@ -4188,23 +4415,51 @@ impl App {
             self.redraw_ui();
         } else {
             self.float_dust_until[which] = None;
+            let mut dissolved = false;
+            if dust_mode {
+                // build-new 26 live dissolve (hover kept for the
+                // first frame, cleared below).
+                let duration = self.dust_duration_s();
+                let live = self.glass.as_ref().and_then(|glass| {
+                    let live = glass.begin_live(
+                        rect.w.round() as u32, rect.h.round() as u32)?;
+                    let snap = self.snapshot();
+                    if which == 0 {
+                        if let Some(panel) = &self.panel_favorite {
+                            glass.draw_favorite_button(panel, rect, &snap);
+                        }
+                    } else if let Some(panel) = &self.panel_settings_btn {
+                        glass.draw_settings_button(panel, rect, &snap);
+                    }
+                    glass.disarm_live();
+                    Some(live)
+                });
+                if let Some(live) = live {
+                    let surface = if which == 0 {
+                        LiveDustSurface::Favorite
+                    } else {
+                        LiveDustSurface::SettingsBtn
+                    };
+                    dissolved = self.submit_live_dust(
+                        surface, rect, live, rect.h / 2.0, duration, false);
+                }
+            }
             if matches!(self.hover, Hit::FavoriteButton | Hit::SettingsButton) {
                 self.hover = Hit::None;
             }
-            let mut dissolved = false;
-            if dust_mode {
-                // Screenshot the on-screen button, particles fly out.
+            if dust_mode && !dissolved {
+                // Screenshot fallback, particles fly out.
                 let mut origin = windows::Win32::Foundation::POINT {
                     x: rect.x.round() as i32,
                     y: rect.y.round() as i32,
                 };
                 unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
                 let duration = self.dust_duration_s();
-                dissolved = self.dust
-                    .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
+                let scale = self.scale;
+                dissolved = self.dust()
                     .play((origin.x, origin.y,
                            rect.w.round() as i32, rect.h.round() as i32),
-                          self.scale, rect.h / 2.0, duration);
+                          scale, rect.h / 2.0, duration);
             }
             let panel = if which == 0 {
                 &self.panel_favorite
