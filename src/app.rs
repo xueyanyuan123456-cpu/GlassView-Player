@@ -488,6 +488,14 @@ struct App {
     /// fires once on release (HDD: per-mousemove exact seeks
     /// thrashed the head). None when not dragging.
     seek_preview: Option<f64>,
+    /// build-new 48: after a progress-bar seek fires on release,
+    /// mpv settles asynchronously; until it does, time-pos still
+    /// reports the OLD position and the bar visibly bounced back
+    /// (scraped/fragmented MP4s with sparse keyframes settle in
+    /// hundreds of ms, worst on large jumps). Hold the target
+    /// (target, position-at-release, fired-at) for display until
+    /// mpv confirms. Cell because snapshot() is &self.
+    pending_seek: std::cell::Cell<Option<(f64, f64, Instant)>>,
     /// mpv property names whose read error was already logged
     /// for the F5 overlay (first failure only, no log flood).
     stats_rc_logged: std::cell::RefCell<std::collections::HashSet<&'static str>>,
@@ -560,6 +568,17 @@ struct App {
     /// already handled on button-down; swallow it so it cannot
     /// pause / activate a stale control underneath.
     swallow_left_up: bool,
+}
+
+/// build-new 48: has a pending progress seek settled enough to
+/// hand the bar back to mpv's time-pos? Close to target, or
+/// seeking finished and playback left the old position (keyframe
+/// landing may sit seconds before the target), or timeout so a
+/// failed seek never freezes the bar at the target.
+fn pending_seek_settled(target: f64, old: f64, pos: f64, seeking: bool, elapsed: f64) -> bool {
+    elapsed >= 2.5
+        || (pos - target).abs() < 1.0
+        || (!seeking && elapsed > 0.15 && (pos - old).abs() > 1.0)
 }
 
 struct RightKeyState {
@@ -1009,6 +1028,7 @@ impl App {
             rate_sample: None,
             last_speed_change: None,
             seek_preview: None,
+            pending_seek: std::cell::Cell::new(None),
             stats_rc_logged: std::cell::RefCell::new(std::collections::HashSet::new()),
             sidebar_anim: None,
             settle_at: None,
@@ -1653,6 +1673,7 @@ impl App {
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
+        self.pending_seek.set(None);
         self.command(&format!("loadfile \"{escaped}\" replace"));
         self.set_property_flag("pause", false);
         self.eof_seen = false;
@@ -1745,6 +1766,7 @@ impl App {
     }
 
     fn seek_relative(&mut self, seconds: f64) {
+        self.pending_seek.set(None);
         self.eof_seen = false;
         self.command(&format!("seek {seconds} relative exact"));
         self.redraw_control();
@@ -3544,6 +3566,7 @@ impl App {
                             self.on_key_up(VK_RIGHT.0);
                         } else {
                             state.engaged = true;
+                            self.pending_seek.set(None);
                             state.prev_speed = self.base_speed;
                             let speed = self.settings.hold_speed;
                             let prev = state.prev_speed;
@@ -3853,6 +3876,28 @@ impl App {
 
     // ---- glass UI ------------------------------------------------------
 
+    /// Displayed playback position: drag preview first, then a
+    /// pending seek's target until mpv settles (build-new 48, no
+    /// bounce back to the old position), then mpv's time-pos.
+    fn display_pos(&self) -> f64 {
+        if let Some(preview) = self.seek_preview {
+            return preview;
+        }
+        let pos = self.get_property_double("time-pos").unwrap_or(0.0);
+        if let Some((target, old, fired)) = self.pending_seek.get() {
+            if pending_seek_settled(
+                target, old, pos,
+                self.get_property_flag("seeking"),
+                fired.elapsed().as_secs_f64(),
+            ) {
+                self.pending_seek.set(None);
+            } else {
+                return target;
+            }
+        }
+        pos
+    }
+
     fn snapshot(&self) -> UiSnapshot<'_> {
         // Track parsing only while the media page is showing:
         // snapshot() runs on every redraw/backdrop tick.
@@ -3866,8 +3911,7 @@ impl App {
             // While dragging the progress bar the bar/label show
             // the pointer's preview position, not mpv's (the
             // seek only fires on release).
-            pos: self.seek_preview
-                .unwrap_or_else(|| self.get_property_double("time-pos").unwrap_or(0.0)),
+            pos: self.display_pos(),
             dur: self.get_property_double("duration").unwrap_or(0.0),
             volume: self.settings.volume,
             muted: self.settings.muted,
@@ -3927,6 +3971,7 @@ impl App {
             ui_hide_seconds: self.settings.ui_hide_seconds,
             glass_opacity: self.settings.glass_opacity,
             seek_active: self.seek_preview.is_some()
+                || self.pending_seek.get().is_some()
                 || self.pressed_hit == Hit::Progress,
             has_file: self.current_file.is_some(),
             scale: self.scale,
@@ -6213,6 +6258,7 @@ impl App {
                 self.drag_mode = DragMode::SidebarResize;
             }
             Hit::Progress => {
+                self.pending_seek.set(None);
                 self.drag_mode = DragMode::Progress;
                 // Thumbnail extraction reads the same HDD;
                 // pause it for the whole drag + seek.
@@ -6364,7 +6410,11 @@ impl App {
                     Some(target) => {
                         self.eof_seen = false;
                         let cmd = format!("seek {target:.3} absolute+keyframes");
+                        let old = self.get_property_double("time-pos").unwrap_or(0.0);
                         let ok = self.command(&cmd);
+                        if ok {
+                            self.pending_seek.set(Some((target, old, Instant::now())));
+                        }
                         self.log(&format!(
                             "progress release x={x} seek '{cmd}' ok={ok}                              time-pos={:.3} (async, settles after seek)",
                             self.get_property_double("time-pos").unwrap_or(-1.0),
@@ -8292,3 +8342,24 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
 // Keep PWSTR import used on all feature combinations.
 #[allow(dead_code)]
 fn _pwstr_marker(_: PWSTR) {}
+
+#[cfg(test)]
+mod pending_seek_tests {
+    use super::pending_seek_settled;
+
+    #[test]
+    fn holds_target_while_mpv_still_at_old_position() {
+        // 2min -> 4min, mpv not settled yet: keep showing target.
+        assert!(!pending_seek_settled(240.0, 120.0, 120.2, true, 0.3));
+        assert!(!pending_seek_settled(240.0, 120.0, 120.0, false, 0.05));
+    }
+
+    #[test]
+    fn releases_when_close_or_keyframe_landed_or_timeout() {
+        assert!(pending_seek_settled(240.0, 120.0, 239.5, false, 0.3));
+        // Keyframe landing seconds before target, seeking done.
+        assert!(pending_seek_settled(240.0, 120.0, 234.0, false, 0.4));
+        // Failed seek: timeout frees the bar.
+        assert!(pending_seek_settled(240.0, 120.0, 120.0, false, 2.5));
+    }
+}
