@@ -49,6 +49,10 @@ pub struct Layout {
     /// Floating favorite (star) button, top-left under the
     /// capsule (QuickView floating favorite button equivalent).
     pub favorite_btn: Rect,
+    /// Floating settings (gear) button (build-new 24), same
+    /// drag/wheel model as the favorite star; default spot
+    /// under the star, top-left cluster.
+    pub settings_btn: Rect,
     /// Window controls (min / max / close), top-right, same height
     /// and top margin as the capsule.
     pub window_bar: Rect,
@@ -157,7 +161,9 @@ pub fn compute_layout(client_w: f32, client_h: f32, sidebar_width: f32, scale: f
         .min((control_bar.y - PANEL_GAP * s - stats_top).max(120.0 * s));
     let stats = Rect::new(margin, stats_top, stats_w, stats_h);
     let favorite_btn = Rect::new(margin, SIDEBAR_TOP * s, 46.0 * s, 46.0 * s);
-    Layout { control_bar, sidebar, capsule, settings, favorite_btn, window_bar, stats }
+    let settings_btn = Rect::new(
+        margin, (SIDEBAR_TOP + 58.0) * s, 46.0 * s, 46.0 * s);
+    Layout { control_bar, sidebar, capsule, settings, favorite_btn, settings_btn, window_bar, stats }
 }
 
 /// Sub-rects inside the control bar (absolute client coordinates).
@@ -183,7 +189,6 @@ pub struct ControlLayout {
     /// the speed pill (swapped, build-new 11).
     pub auto_hide: Rect,
     pub sidebar_toggle: Rect,
-    pub settings_btn: Rect,
     pub fullscreen: Rect,
 }
 
@@ -213,8 +218,9 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let next = btn(cx + 56.0 * s, 40.0 * s);
     let volume = Rect::new(bar.x + pad, btn_cy - 14.0 * s, 128.0 * s, 28.0 * s);
     let fullscreen = btn(bar.right() - pad - 20.0 * s, 40.0 * s);
-    let settings_btn = btn(fullscreen.x - 24.0 * s, 40.0 * s);
-    let sidebar_toggle = btn(settings_btn.x - 24.0 * s, 40.0 * s);
+    // Gear left the bar in build-new 24 (floating button);
+    // the cluster closes up with no gap left behind.
+    let sidebar_toggle = btn(fullscreen.x - 24.0 * s, 40.0 * s);
     // Right cluster: favorites pill (star+label, same 76x36
     // capsule as the sidebar entry, build-new 12), speed
     // pill, auto-hide eye, then list/gear/fullscreen.
@@ -225,7 +231,7 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let favorites = Rect::new(speed.x - 84.0 * s, btn_cy - 18.0 * s, 76.0 * s, 36.0 * s);
     ControlLayout {
         title, time_left, time_right, play, prev, next, progress,
-        volume, favorites, speed, auto_hide, sidebar_toggle, settings_btn, fullscreen,
+        volume, favorites, speed, auto_hide, sidebar_toggle, fullscreen,
     }
 }
 
@@ -783,6 +789,7 @@ pub fn control_suite_keep(
         || layout.control_bar.expanded(apron, apron).contains(px, py)
         || layout.capsule.expanded(apron, apron).contains(px, py)
         || (has_file && layout.favorite_btn.expanded(apron, apron).contains(px, py))
+        || layout.settings_btn.expanded(apron, apron).contains(px, py)
         || window_edge_reveal(px, py, layout.window_bar, scale)
 }
 
@@ -1892,6 +1899,7 @@ mod tests {
             capsule: Rect::new(20.0, 20.0, 420.0, 40.0),
             settings: Rect::new(20.0, 76.0, 320.0, 764.0),
             favorite_btn: Rect::new(20.0, 76.0, 46.0, 46.0),
+            settings_btn: Rect::new(20.0, 134.0, 46.0, 46.0),
             window_bar: Rect::new(1768.0, 20.0, 132.0, 40.0),
             stats: Rect::new(20.0, 140.0, 420.0, 520.0),
         };
@@ -1915,6 +1923,9 @@ mod tests {
         // Star keeps only when a file is loaded (it is hidden
         // otherwise, so its rect is plain video).
         assert!(!control_suite_keep(43.0, 99.0, &layout, 1.0, false));
+        // Gear keeps (never wakes) like the star.
+        assert!(control_suite_keep(43.0, 157.0, &layout, 1.0, false));
+        assert!(!control_suite_wake(43.0, 157.0, &layout, 1.0));
         // Sidebar does NOT keep the suite up.
         assert!(!control_suite_keep(1700.0, 400.0, &layout, 1.0, true));
         // Plain video keeps nothing.

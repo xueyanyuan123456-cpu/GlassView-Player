@@ -75,6 +75,17 @@ impl Dust {
         self.submit(pixels, rect, scale, radius, duration, false)
     }
 
+    /// Assemble (open) from a screen capture of the rect
+    /// (build-new 24 fallback when offscreen readback fails:
+    /// caller shows the panel for one frame, captures, hides).
+    /// Corner mask cuts the background; glass translucency
+    /// carries frozen backdrop pixels like the close path.
+    pub fn play_reverse(&self, rect: (i32, i32, i32, i32), scale: f32,
+                        radius: f32, duration: f32) -> bool {
+        let Some(pixels) = capture(rect) else { return false };
+        self.submit(pixels, rect, scale, radius, duration, true)
+    }
+
     /// Assemble (open): caller supplies premultiplied BGRA panel
     /// pixels rendered offscreen, sized exactly to `rect`.
     /// Returns true once the first frame is on screen.

@@ -182,6 +182,14 @@ pub struct Settings {
     /// use the default spot).
     pub favorite_btn_x_ratio: f32,
     pub favorite_btn_y_ratio: f32,
+    /// Floating settings (gear) button, same model as the
+    /// favorite star (build-new 24): drag to move, wheel to
+    /// resize, ratio position, < 0 = default spot under star.
+    pub settings_btn_x: f32,
+    pub settings_btn_y: f32,
+    pub settings_btn_size: f32,
+    pub settings_btn_x_ratio: f32,
+    pub settings_btn_y_ratio: f32,
     /// Start window-fullscreen (maximized into the work area,
     /// taskbar kept; QuickView option). Not true fullscreen.
     pub start_fullscreen: bool,
@@ -266,6 +274,11 @@ impl Default for Settings {
             favorite_btn_size: 46.0,
             favorite_btn_x_ratio: -1.0,
             favorite_btn_y_ratio: -1.0,
+            settings_btn_x: -1.0,
+            settings_btn_y: -1.0,
+            settings_btn_size: 46.0,
+            settings_btn_x_ratio: -1.0,
+            settings_btn_y_ratio: -1.0,
             start_fullscreen: false,
             ui_hide_seconds: 2.6,
             glass_opacity: 0.38,
@@ -394,6 +407,23 @@ impl Settings {
         for v in [&mut self.favorite_btn_x, &mut self.favorite_btn_y] {
             if !v.is_finite() {
                 *v = -1.0;
+            }
+        }
+        self.settings_btn_size = if self.settings_btn_size.is_finite() {
+            self.settings_btn_size.clamp(28.0, 120.0)
+        } else {
+            46.0
+        };
+        for v in [&mut self.settings_btn_x, &mut self.settings_btn_y] {
+            if !v.is_finite() {
+                *v = -1.0;
+            }
+        }
+        for v in [&mut self.settings_btn_x_ratio, &mut self.settings_btn_y_ratio] {
+            if !v.is_finite() || *v < 0.0 {
+                *v = -1.0;
+            } else {
+                *v = v.clamp(0.0, 1.0);
             }
         }
         for v in [&mut self.favorite_btn_x_ratio, &mut self.favorite_btn_y_ratio] {
@@ -576,6 +606,16 @@ mod tests {
         assert_eq!(apple.popup_anim_mode, PopupAnimMode::Apple);
         assert_eq!(apple.popup_anim_mode.effective(), PopupAnimMode::Normal);
         assert_eq!(PopupAnimMode::Dust.effective(), PopupAnimMode::Dust);
+        // Floating gear defaults + clamp (build-new 24).
+        assert_eq!((d.settings_btn_size, d.settings_btn_x_ratio), (46.0, -1.0));
+        let s = Settings {
+            settings_btn_size: 999.0,
+            settings_btn_x_ratio: 7.0,
+            settings_btn_y_ratio: f32::NAN,
+            ..Settings::default()
+        }.sanitized();
+        assert_eq!((s.settings_btn_size, s.settings_btn_x_ratio, s.settings_btn_y_ratio),
+                   (120.0, 1.0, -1.0));
     }
 
     #[test]

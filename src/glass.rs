@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
     ID2D1SolidColorBrush, CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW as D2D1_BMP_NO_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_MAP_OPTIONS_READ,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
@@ -986,15 +988,64 @@ impl GlassRenderer {
             }
             self.d2d.SetTarget(None::<&windows::Win32::Graphics::Direct2D::ID2D1Image>);
             if let Some(target) = self.capture_target.borrow_mut().take() {
-                // Offscreen capture: flush D2D, copy to a staging
-                // texture, map and copy rows out. The panel swap
-                // chain keeps its old pixels; the caller redraws
-                // for real when the panel is revealed.
+                // Offscreen capture readback (build-new 24 fix).
+                // Build-new 23 called d2d.Flush AFTER EndDraw +
+                // SetTarget(None): no target bound, Flush failed
+                // and the whole readback silently fell back to
+                // the normal animation (app.log: capture
+                // readback failed). EndDraw already submits, so
+                // no Flush here. Primary path: D2D CPU_READ
+                // bitmap CopyFromBitmap + Map. Fallback: D3D11
+                // staging CopyResource + Map. Every step logs
+                // its HRESULT (never log_once-swallowed).
                 let size = target.bitmap.GetSize();
                 let (w, h) = (size.width.round() as u32, size.height.round() as u32);
+                let log = |step: &str, e: &windows::core::Error| {
+                    append_log(&self.log_path,
+                        &format!("glass: capture {step} failed: {e}"));
+                };
                 let readback = (|| -> Option<Vec<u8>> {
-                    self.d2d.Flush(None, None).ok()?;
-                    let context = self.device.GetImmediateContext().ok()?;
+                    // Path 1: CPU_READ bitmap.
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BMP_NO_DRAW,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    match self.d2d.CreateBitmap(
+                        D2D_SIZE_U { width: w, height: h }, None, 0, &props) {
+                        Ok(cpu) => {
+                            match cpu.CopyFromBitmap(None, &target.bitmap, None) {
+                                Ok(()) => match cpu.Map(D2D1_MAP_OPTIONS_READ) {
+                                    Ok(mapped) => {
+                                        let row_bytes = (w * 4) as usize;
+                                        let mut pixels = vec![0u8; row_bytes * h as usize];
+                                        for y in 0..h as usize {
+                                            let src = mapped.bits
+                                                .add(y * mapped.pitch as usize);
+                                            pixels[y * row_bytes..(y + 1) * row_bytes]
+                                                .copy_from_slice(
+                                                    std::slice::from_raw_parts(src, row_bytes));
+                                        }
+                                        let _ = cpu.Unmap();
+                                        return Some(pixels);
+                                    }
+                                    Err(e) => log("cpu bitmap Map", &e),
+                                },
+                                Err(e) => log("CopyFromBitmap", &e),
+                            }
+                        }
+                        Err(e) => log("CreateBitmap CPU_READ", &e),
+                    }
+                    // Path 2: D3D11 staging texture.
+                    let context = match self.device.GetImmediateContext() {
+                        Ok(c) => c,
+                        Err(e) => { log("GetImmediateContext", &e); return None; }
+                    };
                     let desc = D3D11_TEXTURE2D_DESC {
                         Width: w,
                         Height: h,
@@ -1008,11 +1059,20 @@ impl GlassRenderer {
                         MiscFlags: 0,
                     };
                     let mut staging = None;
-                    self.device.CreateTexture2D(&desc, None, Some(&mut staging)).ok()?;
+                    if let Err(e) = self.device.CreateTexture2D(
+                        &desc, None, Some(&mut staging)) {
+                        log("CreateTexture2D staging", &e);
+                        return None;
+                    }
                     let staging = staging?;
                     context.CopyResource(&staging, &target.tex);
+                    context.Flush();
                     let mut mapped = Default::default();
-                    context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+                    if let Err(e) = context.Map(
+                        &staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+                        log("staging Map", &e);
+                        return None;
+                    }
                     let row_bytes = (w * 4) as usize;
                     let mut pixels = vec![0u8; row_bytes * h as usize];
                     for y in 0..h as usize {
@@ -1026,7 +1086,8 @@ impl GlassRenderer {
                 })();
                 match readback {
                     Some(pixels) => *self.captured.borrow_mut() = Some((w, h, pixels)),
-                    None => self.log_once("glass: capture readback failed".into()),
+                    None => append_log(&self.log_path,
+                        "glass: capture readback failed (all paths)"),
                 }
                 return;
             }
@@ -1127,7 +1188,7 @@ impl GlassRenderer {
             }
         });
         // Right cluster: favorites star, speed pill, auto-hide
-        // eye, list, gear, fullscreen (build-new 11). Star is
+        // eye, list, fullscreen (gear floated out in build-new 24). Star is
         // yellow-filled when the current file is favorited or
         // favorites mode is open (HIG: state visible); click
         // reuses the sidebar favorites entry. Eye active state
@@ -1189,15 +1250,6 @@ impl GlassRenderer {
                 let y = btn_cy + i as f32 * 6.0 * s;
                 self.fill_circle(cx - 8.0 * s, y, 1.8 * s, fg);
                 self.line(cx - 3.0 * s, y, cx + 9.0 * s, y, fg, 2.2 * s);
-            }
-        });
-        let cx = c.settings_btn.x + c.settings_btn.w / 2.0;
-        self.icon_button(c.settings_btn, Hit::SettingsButton, snap, &|fg| {
-            self.fill_circle(cx, btn_cy, 4.0 * s, fg);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                self.line(cx + a.cos() * 6.5 * s, btn_cy + a.sin() * 6.5 * s,
-                          cx + a.cos() * 9.5 * s, btn_cy + a.sin() * 9.5 * s, fg, 2.4 * s);
             }
         });
         let cx = c.fullscreen.x + c.fullscreen.w / 2.0;
@@ -1558,6 +1610,32 @@ impl GlassRenderer {
         };
         // Star scales with the (user-resizable) button edge.
         self.draw_star(rect.w / 2.0, rect.h / 2.0, rect.w * (13.0 / 46.0) * pop, t);
+        self.end(panel);
+    }
+
+    /// Floating settings (gear) button (build-new 24): same
+    /// glass circle as the favorite star, gear glyph scaled
+    /// with the (user-resizable) button edge.
+    pub fn draw_settings_button(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
+        self.glass_panel(rect, local, local.h / 2.0, s, snap.glass_opacity);
+        if snap.hover == Hit::SettingsButton || snap.pressed == Hit::SettingsButton {
+            self.fill_rounded(local, local.h / 2.0, white(0.10));
+        }
+        let (cx, cy) = (rect.w / 2.0, rect.h / 2.0);
+        let u = rect.w / 46.0;
+        let fg = ink(0.92);
+        self.fill_circle(cx, cy, 4.0 * u, fg);
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            self.line(cx + a.cos() * 6.5 * u, cy + a.sin() * 6.5 * u,
+                      cx + a.cos() * 9.5 * u, cy + a.sin() * 9.5 * u, fg, 2.4 * u);
+        }
+        let _ = s;
         self.end(panel);
     }
 

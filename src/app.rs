@@ -122,7 +122,7 @@ const SPEED_RAMP_STEPS: u32 = 12;
 const SPEED_RAMP_STEP_MS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
-enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn }
+enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn, SettingsBtn }
 
 /// Sidebar middle-click autoscroll (QuickView style): anchor
 /// fixed at press point, pointer distance drives velocity.
@@ -271,6 +271,7 @@ struct App {
     last_magnifier_draw: Option<Instant>,
     panel_capsule: Option<Panel>,
     panel_favorite: Option<Panel>,
+    panel_settings_btn: Option<Panel>,
     panel_window: Option<Panel>,
     /// Single parent visual for the window-button pill (same
     /// fix as sidebar_root): the panel lives at local (0,0)
@@ -313,6 +314,13 @@ struct App {
     /// in the top-right apron pops the window buttons out
     /// without waking the control bar.
     window_revealed: bool,
+    /// build-new 24: floating star / gear independently
+    /// revealed in eye mode (same model as window bar).
+    favorite_revealed: bool,
+    settings_btn_revealed: bool,
+    /// Dust assemble deadlines for the floating buttons
+    /// (panel invisible until particles land).
+    float_dust_until: [Option<Instant>; 2],
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -704,6 +712,9 @@ impl App {
         layout.favorite_btn = ui::favorite_btn_rect_ratio(
             layout.favorite_btn, settings.favorite_btn_x_ratio, settings.favorite_btn_y_ratio,
             settings.favorite_btn_size, init_w as f32, init_h as f32, scale);
+        layout.settings_btn = ui::favorite_btn_rect_ratio(
+            layout.settings_btn, settings.settings_btn_x_ratio, settings.settings_btn_y_ratio,
+            settings.settings_btn_size, init_w as f32, init_h as f32, scale);
         let glass = match GlassRenderer::new(&dxgi_device, log_path.clone()) {
             Ok(g) => Some(g),
             Err(e) => {
@@ -788,6 +799,7 @@ impl App {
         let panel_sidebar = make_sidebar_panel("sidebar");
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
+        let panel_settings_btn = make_panel("settings-btn", layout.settings_btn);
         // Settings/F5 are popup windows now (created lazily by
         // ensure_popup), not panels in this visual tree.
         // Created last: create_panel inserts above all siblings
@@ -865,6 +877,7 @@ impl App {
             last_backdrop_capture: None,
             panel_capsule,
             panel_favorite,
+            panel_settings_btn,
             panel_window,
             window_root,
             factory,
@@ -878,6 +891,9 @@ impl App {
             dpi_scale,
             sidebar_revealed: false,
             window_revealed: false,
+            favorite_revealed: false,
+            settings_btn_revealed: false,
+            float_dust_until: [None, None],
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
             slider_drag: None,
@@ -1974,6 +1990,10 @@ impl App {
             self.layout.favorite_btn, self.settings.favorite_btn_x_ratio,
             self.settings.favorite_btn_y_ratio, self.settings.favorite_btn_size,
             self.width as f32, self.height as f32, self.scale);
+        self.layout.settings_btn = ui::favorite_btn_rect_ratio(
+            self.layout.settings_btn, self.settings.settings_btn_x_ratio,
+            self.settings.settings_btn_y_ratio, self.settings.settings_btn_size,
+            self.width as f32, self.height as f32, self.scale);
         self.refresh_sidebar_row_heights();
         let log_path = self.paths.logs.join("app.log");
         let sidebar_local = ui::Rect::new(0.0, 0.0, self.layout.sidebar.w, self.layout.sidebar.h);
@@ -1983,6 +2003,7 @@ impl App {
             ("sidebar-backdrop", &mut self.panel_sidebar_backdrop, sidebar_local),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("favorite", &mut self.panel_favorite, self.layout.favorite_btn),
+            ("settings-btn", &mut self.panel_settings_btn, self.layout.settings_btn),
             ("window", &mut self.panel_window,
              ui::Rect::new(0.0, 0.0, self.layout.window_bar.w, self.layout.window_bar.h)),
         ] {
@@ -2020,6 +2041,7 @@ impl App {
         // re-judges eye-mode visibility against the NEW
         // layout at the last pointer position (guards inside
         // freeze it during drags/popups).
+        self.update_float_edge(self.last_mouse.0, self.last_mouse.1);
         self.update_eye_suite(self.last_mouse.0, self.last_mouse.1);
     }
 
@@ -2711,8 +2733,48 @@ impl App {
                 PopupKind::Stats => return None,
             }
             glass.take_capture()
-        }?;
-        let (w, h, pixels) = captured;
+        };
+        let Some((w, h, pixels)) = captured else {
+            // build-new 24 fallback: offscreen readback failed
+            // (logged in glass.rs). Show the popup for one
+            // frame, screenshot it like the close path, then
+            // assemble from those pixels (corner mask cuts
+            // the background). Caller hides it again via
+            // show_popup_assembling.
+            let mut origin = windows::Win32::Foundation::POINT {
+                x: rect.x.round() as i32,
+                y: rect.y.round() as i32,
+            };
+            unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+            if let Some(popup) = self.popup_slot(kind).as_mut() {
+                popup.panel.set_offset(0.0, 0.0);
+                popup.panel.set_opacity(1.0);
+                popup.panel.set_visible(true);
+                unsafe {
+                    let _ = SetWindowPos(
+                        popup.hwnd, Some(HWND_TOP), origin.x, origin.y,
+                        rect.w.round() as i32, rect.h.round() as i32,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                }
+            }
+            match kind {
+                PopupKind::Menu => self.redraw_menu(),
+                PopupKind::Settings => self.redraw_settings(),
+                PopupKind::Stats => return None,
+            }
+            self.commit_dcomp("popup assemble screenshot fallback");
+            let duration = self.dust_duration_s();
+            let log = self.paths.logs.join("app.log");
+            let ok = self.dust
+                .get_or_insert_with(|| crate::dust::Dust::start(log))
+                .play_reverse(
+                    (origin.x, origin.y,
+                     rect.w.round() as i32, rect.h.round() as i32),
+                    self.scale, radius, duration);
+            self.log(&format!(
+                "dust assemble screenshot fallback kind={} ok={ok}", kind.name()));
+            return if ok { Some(duration) } else { None };
+        };
         let mut origin = windows::Win32::Foundation::POINT {
             x: rect.x.round() as i32,
             y: rect.y.round() as i32,
@@ -3108,6 +3170,7 @@ impl App {
                 // Safety net: once a show/hide/slide animation should be
                 // done, snap panels to their exact final offset/opacity so
                 // a broken animation can never leave the UI invisible.
+                self.finish_float_dust();
                 if let Some(at) = self.settle_at {
                     if Instant::now() >= at {
                         self.settle_at = None;
@@ -3345,6 +3408,8 @@ impl App {
         unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
         self.set_sidebar_revealed(false, "focus lost");
         self.set_window_revealed(false, "focus lost");
+        self.set_float_revealed(0, false);
+        self.set_float_revealed(1, false);
         // build-new 22: eye mode suite follows pointer
         // position; focus gone means pointer gone. Eye off
         // keeps the seconds behaviour untouched.
@@ -3477,6 +3542,7 @@ impl App {
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
         if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+        if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         self.redraw_settings();
         self.redraw_stats();
@@ -3511,7 +3577,14 @@ impl App {
             if self.current_file.is_some() {
                 if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
             }
+            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
+        }
+        if !self.ui_visible && self.favorite_on_screen() {
+            if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+        }
+        if !self.ui_visible && self.settings_btn_on_screen() {
+            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
         }
         if !self.ui_visible && self.window_on_screen() {
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
@@ -3682,7 +3755,13 @@ impl App {
         }
         if let Some(panel) = &self.panel_favorite {
             panel.set_offset(self.layout.favorite_btn.x, self.layout.favorite_btn.y);
-            panel.set_opacity(if self.ui_visible && self.current_file.is_some() { 1.0 } else { 0.0 });
+            panel.set_opacity(if self.favorite_on_screen()
+                && self.float_dust_until[0].is_none() { 1.0 } else { 0.0 });
+        }
+        if let Some(panel) = &self.panel_settings_btn {
+            panel.set_offset(self.layout.settings_btn.x, self.layout.settings_btn.y);
+            panel.set_opacity(if self.settings_btn_on_screen()
+                && self.float_dust_until[1].is_none() { 1.0 } else { 0.0 });
         }
         if let Some(root) = &self.sidebar_root {
             let x = if self.sidebar_revealed {
@@ -3752,6 +3831,10 @@ impl App {
             || (self.sidebar_on_screen()
                 && self.layout.sidebar.expanded(14.0 * self.scale, 0.0).contains(x, y))
             || ui::window_edge_reveal(x, y, self.layout.window_bar, self.scale)
+            || (self.favorite_on_screen()
+                && self.layout.favorite_btn.expanded(14.0 * self.scale, 14.0 * self.scale).contains(x, y))
+            || (self.settings_btn_on_screen()
+                && self.layout.settings_btn.expanded(14.0 * self.scale, 14.0 * self.scale).contains(x, y))
     }
 
     /// build-new 22: eye-mode cursor rule. Movement shows the
@@ -3815,15 +3898,18 @@ impl App {
             }
         }
         if self.ui_visible {
-            // Already visible: still re-pin the favorite button
-            // (its opacity depends on current_file, which may
-            // have just appeared - build #22 invisible star).
+            // Already visible: still re-pin the floating buttons
+            // (favorite opacity depends on current_file, which
+            // may have just appeared - build #22 invisible star).
             if self.current_file.is_some() {
                 if let Some(panel) = &self.panel_favorite {
                     panel.set_opacity(1.0);
                 }
-                self.commit_dcomp("favorite button pin");
             }
+            if let Some(panel) = &self.panel_settings_btn {
+                panel.set_opacity(1.0);
+            }
+            self.commit_dcomp("floating button pin");
             return;
         }
         self.ui_visible = true;
@@ -3846,8 +3932,17 @@ impl App {
                 glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
         }
-        if self.current_file.is_some() {
+        // Suite waking takes ownership of the floating buttons:
+        // cancel any dust assemble and fade in with the suite
+        // (unless already independently revealed = already up).
+        self.float_dust_until = [None, None];
+        if self.current_file.is_some() && !self.favorite_revealed {
             if let Some(panel) = &self.panel_favorite {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
+        }
+        if !self.settings_btn_revealed {
+            if let Some(panel) = &self.panel_settings_btn {
                 glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
             }
         }
@@ -3875,6 +3970,7 @@ impl App {
             || self.layout.capsule.contains(x, y)
             || self.layout.window_bar.contains(x, y)
             || (self.current_file.is_some() && self.layout.favorite_btn.contains(x, y))
+            || self.layout.settings_btn.contains(x, y)
             || (self.sidebar_revealed && self.layout.sidebar.contains(x, y))
     }
     /// Sidebar counts as on screen when revealed and either
@@ -3950,6 +4046,212 @@ impl App {
             self.set_window_revealed(want, "edge");
         }
     }
+    /// build-new 24: floating star/gear on screen when the
+    /// suite is up, or independently revealed in eye mode
+    /// (window-bar model). Star also needs a current file.
+    fn favorite_on_screen(&self) -> bool {
+        self.current_file.is_some()
+            && (self.ui_visible
+                || (self.settings.control_autohide && self.favorite_revealed))
+    }
+    fn settings_btn_on_screen(&self) -> bool {
+        self.ui_visible
+            || (self.settings.control_autohide && self.settings_btn_revealed)
+    }
+
+    /// Reveal/retract one floating button (0=star, 1=gear)
+    /// with the selected animation family: normal fade (normal
+    /// duration), dust assemble/dissolve (dust duration),
+    /// Apple falls back to normal until it lands. Interruptible:
+    /// reversing cancels the overlay and animates back.
+    fn set_float_revealed(&mut self, which: usize, revealed: bool) {
+        let state = if which == 0 {
+            &mut self.favorite_revealed
+        } else {
+            &mut self.settings_btn_revealed
+        };
+        if *state == revealed {
+            return;
+        }
+        *state = revealed;
+        if self.ui_visible {
+            return; // suite already carries it
+        }
+        let rect = if which == 0 {
+            self.layout.favorite_btn
+        } else {
+            self.layout.settings_btn
+        };
+        let log = self.paths.logs.join("app.log");
+        let dust_mode = self.popup_anim_mode() == PopupAnimMode::Dust;
+        if revealed {
+            self.restore_cursor();
+            if self.current_file.is_some() && self.get_property_flag("pause") {
+                self.last_backdrop_capture = None;
+                self.render_frame_forced();
+            }
+            let mut assembled = false;
+            if dust_mode {
+                // Capture the button offscreen, particles fly in.
+                let captured = {
+                    let snap = self.snapshot();
+                    match (&self.glass, which) {
+                        (Some(glass), 0) => {
+                            glass.begin_capture();
+                            if let Some(panel) = &self.panel_favorite {
+                                glass.draw_favorite_button(panel, rect, &snap);
+                            }
+                            glass.take_capture()
+                        }
+                        (Some(glass), _) => {
+                            glass.begin_capture();
+                            if let Some(panel) = &self.panel_settings_btn {
+                                glass.draw_settings_button(panel, rect, &snap);
+                            }
+                            glass.take_capture()
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((w, h, pixels)) = captured {
+                    let mut origin = windows::Win32::Foundation::POINT {
+                        x: rect.x.round() as i32,
+                        y: rect.y.round() as i32,
+                    };
+                    unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+                    let duration = self.dust_duration_s();
+                    assembled = self.dust
+                        .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
+                        .play_pixels(pixels, (origin.x, origin.y, w as i32, h as i32),
+                                     self.scale, rect.h / 2.0, duration);
+                    if assembled {
+                        self.float_dust_until[which] = Some(
+                            Instant::now()
+                                + std::time::Duration::from_millis(
+                                    ((duration * 1000.0) as u64).saturating_sub(8)));
+                        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                    }
+                }
+            }
+            if !assembled {
+                self.float_dust_until[which] = None;
+                let panel = if which == 0 {
+                    &self.panel_favorite
+                } else {
+                    &self.panel_settings_btn
+                };
+                if let Some(panel) = panel {
+                    glass::animate(&self.dcomp_device, &panel.visual,
+                        AnimProp::Opacity, 0.0, 1.0,
+                        if dust_mode { (self.dust_duration_s() * 1000.0) as u32 }
+                        else { self.normal_anim_ms() }, &log);
+                }
+                self.arm_settle(
+                    (if dust_mode { (self.dust_duration_s() * 1000.0) as u64 }
+                     else { self.normal_anim_ms() as u64 }) + 60);
+            } else if let Some(panel) = if which == 0 {
+                &self.panel_favorite
+            } else {
+                &self.panel_settings_btn
+            } {
+                panel.set_opacity(0.0);
+            }
+            self.redraw_ui();
+        } else {
+            self.float_dust_until[which] = None;
+            if matches!(self.hover, Hit::FavoriteButton | Hit::SettingsButton) {
+                self.hover = Hit::None;
+            }
+            let mut dissolved = false;
+            if dust_mode {
+                // Screenshot the on-screen button, particles fly out.
+                let mut origin = windows::Win32::Foundation::POINT {
+                    x: rect.x.round() as i32,
+                    y: rect.y.round() as i32,
+                };
+                unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+                let duration = self.dust_duration_s();
+                dissolved = self.dust
+                    .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
+                    .play((origin.x, origin.y,
+                           rect.w.round() as i32, rect.h.round() as i32),
+                          self.scale, rect.h / 2.0, duration);
+            }
+            let panel = if which == 0 {
+                &self.panel_favorite
+            } else {
+                &self.panel_settings_btn
+            };
+            if let Some(panel) = panel {
+                if dissolved {
+                    panel.set_opacity(0.0);
+                } else {
+                    glass::animate(&self.dcomp_device, &panel.visual,
+                        AnimProp::Opacity, 1.0, 0.0,
+                        if dust_mode { (self.dust_duration_s() * 1000.0) as u32 }
+                        else { self.normal_anim_ms() }, &log);
+                    self.arm_settle(
+                        (if dust_mode { (self.dust_duration_s() * 1000.0) as u64 }
+                         else { self.normal_anim_ms() as u64 }) + 60);
+                }
+            }
+        }
+        self.commit_dcomp("float reveal");
+        self.log(&format!("float[{which}] revealed={revealed}"));
+    }
+
+    /// Pointer-apron reveal for the floating buttons, eye
+    /// mode only (window-bar model, 14 logical px hysteresis
+    /// apron). Popup/drag/press freeze it; own-button drag is
+    /// handled by the caller keeping it revealed.
+    fn update_float_edge(&mut self, x: i32, y: i32) {
+        if !self.settings.control_autohide
+            || self.popup_open().is_some()
+            || self.drag_mode != DragMode::None
+            || self.press.is_some()
+        {
+            return;
+        }
+        let apron = 14.0 * self.scale;
+        let (x, y) = (x as f32, y as f32);
+        let want_fav = self.current_file.is_some()
+            && self.layout.favorite_btn.expanded(apron, apron).contains(x, y);
+        let want_set = self.layout.settings_btn.expanded(apron, apron).contains(x, y);
+        if want_fav != self.favorite_revealed {
+            self.set_float_revealed(0, want_fav);
+        }
+        if want_set != self.settings_btn_revealed {
+            self.set_float_revealed(1, want_set);
+        }
+    }
+
+    /// Dust assemble deadline for a floating button: reveal
+    /// the real panel under the settling particles.
+    fn finish_float_dust(&mut self) {
+        for which in 0..2 {
+            if let Some(at) = self.float_dust_until[which] {
+                if Instant::now() >= at {
+                    self.float_dust_until[which] = None;
+                    let on = if which == 0 {
+                        self.favorite_on_screen()
+                    } else {
+                        self.settings_btn_on_screen()
+                    };
+                    let panel = if which == 0 {
+                        &self.panel_favorite
+                    } else {
+                        &self.panel_settings_btn
+                    };
+                    if let Some(panel) = panel {
+                        panel.set_opacity(if on { 1.0 } else { 0.0 });
+                    }
+                    self.commit_dcomp("float dust done");
+                    self.redraw_ui();
+                }
+            }
+        }
+    }
+
     /// Eye button: toggle control-bar auto-hide mode.
     /// On (build-new 22): position-driven like the sidebar —
     /// judge by the pointer's current spot (keep zone shows,
@@ -3963,6 +4265,7 @@ impl App {
         if self.settings.control_autohide {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
             self.update_window_edge(self.last_mouse.0, self.last_mouse.1);
+            self.update_float_edge(self.last_mouse.0, self.last_mouse.1);
             if ui::control_suite_keep(
                 self.last_mouse.0 as f32, self.last_mouse.1 as f32,
                 &self.layout, self.scale, self.current_file.is_some())
@@ -3976,6 +4279,9 @@ impl App {
             // Back to ui_visible ownership; drop the independent
             // state so re-enabling later starts clean.
             self.window_revealed = false;
+            self.favorite_revealed = false;
+            self.settings_btn_revealed = false;
+            self.float_dust_until = [None, None];
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
             self.show_ui();
         }
@@ -4022,8 +4328,15 @@ impl App {
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
-        if let Some(panel) = &self.panel_favorite {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        if !(self.settings.control_autohide && self.favorite_revealed) {
+            if let Some(panel) = &self.panel_favorite {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
+        }
+        if !(self.settings.control_autohide && self.settings_btn_revealed) {
+            if let Some(panel) = &self.panel_settings_btn {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
         }
     }
 
@@ -4321,7 +4634,13 @@ impl App {
         // revealed in control auto-hide mode (build-new 13).
         let window_area = self.window_on_screen()
             && self.layout.window_bar.contains(x, y);
-        if !self.ui_visible && !sidebar_area && !window_area {
+        // Floating star/gear stay hittable while independently
+        // revealed in eye mode (build-new 24).
+        let float_area = (self.favorite_on_screen()
+                && self.layout.favorite_btn.contains(x, y))
+            || (self.settings_btn_on_screen()
+                && self.layout.settings_btn.contains(x, y));
+        if !self.ui_visible && !sidebar_area && !window_area && !float_area {
             return Hit::Video;
         }
         // Sidebar left-edge drag handle (before sidebar items).
@@ -4338,7 +4657,7 @@ impl App {
         // Window buttons: exact rects from ui::window_control_layout
         // (same geometry glass draws); gaps fall through to Panel,
         // which on_left_down treats as title-strip blank area.
-        if self.layout.window_bar.contains(x, y) {
+        if self.window_on_screen() && self.layout.window_bar.contains(x, y) {
             let w = ui::window_control_layout(self.layout.window_bar, self.scale);
             if w.min.contains(x, y) {
                 return Hit::WinMin;
@@ -4351,8 +4670,20 @@ impl App {
             }
             return Hit::Panel;
         }
-        if self.current_file.is_some() && self.layout.favorite_btn.contains(x, y) {
+        if self.favorite_on_screen() && self.layout.favorite_btn.contains(x, y) {
             return Hit::FavoriteButton;
+        }
+        if self.settings_btn_on_screen() && self.layout.settings_btn.contains(x, y) {
+            return Hit::SettingsButton;
+        }
+        if !self.ui_visible {
+            // Only independently revealed surfaces own input
+            // while the suite is hidden.
+            if sidebar_area || window_area {
+                // fall through to sidebar/window handling below
+            } else {
+                return Hit::Video;
+            }
         }
         if self.sidebar_revealed && self.layout.sidebar.contains(x, y) {
             let sb = self.layout.sidebar;
@@ -4386,7 +4717,7 @@ impl App {
             for (rect, hit) in [
                 (c.play, Hit::Play), (c.prev, Hit::Prev), (c.next, Hit::Next),
                 (c.progress, Hit::Progress), (c.volume, Hit::Volume), (c.favorites, Hit::ControlFavorites), (c.speed, Hit::Speed), (c.auto_hide, Hit::AutoHideToggle),
-                (c.sidebar_toggle, Hit::SidebarToggle), (c.settings_btn, Hit::SettingsButton),
+                (c.sidebar_toggle, Hit::SidebarToggle),
                 (c.fullscreen, Hit::Fullscreen),
             ] {
                 if rect.contains(x, y) {
@@ -4895,7 +5226,12 @@ impl App {
         if hit == Hit::Video || hit == Hit::None {
             return false;
         }
-        self.show_ui();
+        // Floating star/gear in eye mode must not wake the
+        // suite (build-new 24 special case).
+        if !(self.settings.control_autohide
+            && matches!(hit, Hit::FavoriteButton | Hit::SettingsButton)) {
+            self.show_ui();
+        }
         if matches!(hit, Hit::FavoriteButton | Hit::SidebarFavorites) {
             self.log(&format!(
                 "favorite press hit={hit:?} x={x} y={y} mode={} count={}",
@@ -4955,6 +5291,14 @@ impl App {
                 self.fav_press = (x, y);
                 self.fav_dragged = false;
             }
+            Hit::SettingsButton => {
+                self.drag_mode = DragMode::SettingsBtn;
+                self.fav_grab = Some((
+                    x as f32 - self.layout.settings_btn.x,
+                    y as f32 - self.layout.settings_btn.y));
+                self.fav_press = (x, y);
+                self.fav_dragged = false;
+            }
             _ => {}
         }
         unsafe { SetCapture(self.hwnd); }
@@ -5011,6 +5355,21 @@ impl App {
                         self.settings.favorite_btn_size));
                 } else {
                     self.toggle_favorite_current();
+                }
+                self.fav_grab = None;
+                self.fav_dragged = false;
+                self.redraw_ui();
+                return true;
+            }
+            if pressed == Hit::SettingsButton {
+                if self.fav_dragged {
+                    self.save_settings();
+                    self.log(&format!(
+                        "settings button moved x={:.0} y={:.0} size={:.0}",
+                        self.settings.settings_btn_x, self.settings.settings_btn_y,
+                        self.settings.settings_btn_size));
+                } else {
+                    self.toggle_settings();
                 }
                 self.fav_grab = None;
                 self.fav_dragged = false;
@@ -5160,6 +5519,36 @@ impl App {
         self.commit_dcomp("favorite button drag");
     }
 
+    fn drag_settings_btn(&mut self, x: i32, y: i32) {
+        let tol = 4.0 * self.scale;
+        if !self.fav_dragged
+            && ((x - self.fav_press.0) as f32).hypot((y - self.fav_press.1) as f32) <= tol
+        {
+            return;
+        }
+        self.fav_dragged = true;
+        let Some((gx, gy)) = self.fav_grab else { return };
+        self.settings.settings_btn_x_ratio =
+            ((x as f32 - gx) / self.width.max(1) as f32).clamp(0.0, 1.0);
+        self.settings.settings_btn_y_ratio =
+            ((y as f32 - gy) / self.height.max(1) as f32).clamp(0.0, 1.0);
+        self.layout.settings_btn = ui::favorite_btn_rect_ratio(
+            self.layout.settings_btn, self.settings.settings_btn_x_ratio,
+            self.settings.settings_btn_y_ratio, self.settings.settings_btn_size,
+            self.width as f32, self.height as f32, self.scale);
+        self.settings.settings_btn_x_ratio =
+            self.layout.settings_btn.x / self.width.max(1) as f32;
+        self.settings.settings_btn_y_ratio =
+            self.layout.settings_btn.y / self.height.max(1) as f32;
+        self.settings.settings_btn_x = self.layout.settings_btn.x / self.scale;
+        self.settings.settings_btn_y = self.layout.settings_btn.y / self.scale;
+        if let Some(panel) = &self.panel_settings_btn {
+            panel.set_offset(self.layout.settings_btn.x, self.layout.settings_btn.y);
+            panel.set_opacity(1.0);
+        }
+        self.commit_dcomp("settings button drag");
+    }
+
     fn drag_volume(&mut self, x: f32) {
         let c = ui::control_layout(self.layout.control_bar, self.scale);
         let track = ui::Rect::new(
@@ -5205,7 +5594,12 @@ impl App {
             if self.drag_mode == DragMode::None && self.press.is_none() {
                 self.update_sidebar_edge(x, y);
                 self.update_window_edge(x, y);
+                self.update_float_edge(x, y);
                 self.update_eye_suite(x, y);
+            } else if matches!(self.drag_mode,
+                DragMode::FavoriteBtn | DragMode::SettingsBtn) {
+                // Dragging a floating button must not wake the
+                // suite; it stays revealed under the pointer.
             } else {
                 // Drag/press in progress: never yank the suite
                 // mid-interaction (existing guard behaviour).
@@ -5230,7 +5624,11 @@ impl App {
                     && self.layout.sidebar.contains(x as f32, y as f32);
                 let in_window = self.window_revealed
                     && self.layout.window_bar.contains(x as f32, y as f32);
-                if !in_sidebar && !in_window {
+                let in_float = (self.favorite_revealed
+                        && self.layout.favorite_btn.contains(x as f32, y as f32))
+                    || (self.settings_btn_revealed
+                        && self.layout.settings_btn.contains(x as f32, y as f32));
+                if !in_sidebar && !in_window && !in_float {
                     return;
                 }
             }
@@ -5251,6 +5649,7 @@ impl App {
         }
         self.update_sidebar_edge(x, y);
         self.update_window_edge(x, y);
+        self.update_float_edge(x, y);
         // Left-drag moves the window only when the press started
         // in the top 20% band (and never in fullscreen), once
         // past the click tolerance; the click never fires.
@@ -5280,6 +5679,7 @@ impl App {
             }
             DragMode::SidebarScroll => { self.drag_sidebar_scroll(y as f32); return; }
             DragMode::FavoriteBtn => { self.drag_favorite_btn(x, y); return; }
+            DragMode::SettingsBtn => { self.drag_settings_btn(x, y); return; }
             DragMode::None => {}
         }
         // Resize/scroll cursors over the sidebar edge + scrollbar.
@@ -5312,7 +5712,33 @@ impl App {
         if self.popup_open().is_some() {
             return;
         }
-        self.show_ui();
+        let over_float = (self.favorite_on_screen()
+                && self.layout.favorite_btn.contains(x as f32, y as f32))
+            || (self.settings_btn_on_screen()
+                && self.layout.settings_btn.contains(x as f32, y as f32));
+        if !(self.settings.control_autohide && over_float && !self.ui_visible) {
+            self.show_ui();
+        }
+        if self.settings_btn_on_screen()
+            && self.layout.settings_btn.contains(x as f32, y as f32) {
+            let notches = delta as f32 / 120.0;
+            let old = self.layout.settings_btn;
+            let center = (old.x + old.w / 2.0, old.y + old.h / 2.0);
+            self.settings.settings_btn_size =
+                (self.settings.settings_btn_size * 1.1f32.powf(notches)).clamp(28.0, 120.0);
+            let edge = self.settings.settings_btn_size * self.scale;
+            self.settings.settings_btn_x_ratio =
+                ((center.0 - edge / 2.0) / self.width.max(1) as f32).clamp(0.0, 1.0);
+            self.settings.settings_btn_y_ratio =
+                ((center.1 - edge / 2.0) / self.height.max(1) as f32).clamp(0.0, 1.0);
+            self.settings.settings_btn_x = (center.0 - edge / 2.0) / self.scale;
+            self.settings.settings_btn_y = (center.1 - edge / 2.0) / self.scale;
+            self.save_settings();
+            self.relayout();
+            self.log(&format!(
+                "settings button resized size={:.0}", self.settings.settings_btn_size));
+            return;
+        }
         if self.current_file.is_some() && self.layout.favorite_btn.contains(x as f32, y as f32) {
             // Wheel over the star resizes it (QuickView), center
             // pinned, persisted immediately.
@@ -6188,6 +6614,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             app.set_sidebar_revealed(false, "mouse leave");
             app.set_window_revealed(false, "mouse leave");
+            app.set_float_revealed(0, false);
+            app.set_float_revealed(1, false);
             // build-new 22: eye-mode suite is position-driven;
             // pointer gone hides it. Cursor returns for other
             // apps. Eye off keeps seconds behaviour.
