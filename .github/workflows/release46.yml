@@ -1,0 +1,22 @@
+name: release-46-pack
+on: workflow_dispatch
+permissions:
+  contents: write
+  actions: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pack and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          gh release download build-new-18 -R xueyanyuan123456-cpu/GlassView-Player -p 'GlassView-Player-build-new-18-portable.zip' -D /tmp/in
+          gh run download 52009872369 -R xueyanyuan123456-cpu/GlassView-Player -n GlassView-Player-exe -D /tmp/exe
+          cd /tmp && mkdir -p rel && unzip -q in/GlassView-Player-build-new-18-portable.zip -d rel
+          unzip -q -o exe/GlassView-Player-exe.zip GlassView-Player/GlassView-Player.exe -d rel
+          test "$(find rel/GlassView-Player -maxdepth 1 -name '*.dll' | wc -l)" = 115
+          test "$(ls rel/GlassView-Player | wc -l)" = 117
+          cd rel && zip -qr /tmp/GlassView-Player-build-new-46-portable.zip GlassView-Player
+          gh release upload build-new-46 /tmp/GlassView-Player-build-new-46-portable.zip -R xueyanyuan123456-cpu/GlassView-Player --clobber
