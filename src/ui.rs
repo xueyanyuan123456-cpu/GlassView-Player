@@ -367,7 +367,10 @@ pub fn glass_slider_track(settings: Rect, scale: f32) -> Rect {
 pub fn slider_track(settings: Rect, row: usize, scale: f32) -> Rect {
     let s = sane_scale(scale);
     let row = settings_row_rect(settings, row, s);
-    Rect::new(settings.right() - 176.0 * s, row.y + row.h / 2.0 - 14.0 * s, 152.0 * s, 28.0 * s)
+    // build-new 40: narrower track further right so the row
+    // reads label | value | track with no overlap at the larger
+    // 15.5 semibold label size. Draw + drag share this rect.
+    Rect::new(settings.right() - 140.0 * s, row.y + row.h / 2.0 - 14.0 * s, 116.0 * s, 28.0 * s)
 }
 /// Fallback tint alpha from dark-base concentration
 /// (0..=0.95, displayed 0..=95%). Build-new 9: 0% is truly

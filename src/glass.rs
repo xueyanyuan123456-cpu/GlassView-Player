@@ -249,6 +249,7 @@ struct TextFormats {
     title_ellipsis: IDWriteTextFormat,
     time_bold: IDWriteTextFormat,
     settings_label: IDWriteTextFormat,
+    menu_label: IDWriteTextFormat,
 }
 
 struct Backdrop {
@@ -439,6 +440,8 @@ impl GlassRenderer {
                 // Playback time: larger + semibold (user build #27).
                 time_bold: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false)?,
                 settings_label: make(15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
+                // build-new 40: menu labels 14.5 semibold (user).
+                menu_label: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
             })
         }
     }
@@ -827,6 +830,26 @@ impl GlassRenderer {
             r.inset(inset, inset), (radius - inset).max(0.0), white(0.20), 1.0 * s);
     }
 
+
+
+    /// build-new 40: true liquid-glass knob. A small shader pass
+    /// (only the knob's bounding square) runs shade() over the
+    /// backdrop, so the knob refracts the video like the panels
+    /// instead of being a D2D white circle. `panel_client` is the
+    /// panel rect in window px; (cx, cy, kr) are panel-local.
+    /// False = caller draws the D2D fallback (content capture /
+    /// no backdrop / shader unavailable).
+    fn glass_knob(&self, panel_client: Rect, cx: f32, cy: f32, kr: f32, scale: f32) -> bool {
+        if self.content_only.get() || kr <= 0.0 {
+            return false;
+        }
+        let d = (kr * 2.0).ceil();
+        let (lx, ly) = (cx - d / 2.0, cy - d / 2.0);
+        let client = Rect::new(panel_client.x + lx, panel_client.y + ly, d, d);
+        // Higher concentration than the panel so the knob reads
+        // as a solid lens over the track, not a hole in it.
+        self.draw_liquid_glass_at(client, Rect::new(0.0, 0.0, d, d), d / 2.0, scale, 0.62, lx, ly)
+    }
 
     /// Magnifier lens (build-new 16): clear magnified sharp
     /// backdrop inside a glass rim (refraction + dispersion,
@@ -1465,10 +1488,9 @@ impl GlassRenderer {
         // light, chromatic rim hints and a bright specular dot.
         // Radius already grows on hover / drag (seek_knob_radius).
         self.fill_circle(knob_x, seek_cy + 2.0 * s, kr * 1.08, color(0.0, 0.0, 0.0, 0.38));
-        self.fill_circle(knob_x, seek_cy, kr * 1.18, white(if snap.seek_active { 0.16 } else { 0.10 }));
-        self.fill_circle(knob_x, seek_cy, kr, white(if snap.seek_active { 0.46 } else { 0.32 }));
-        self.fill_circle(knob_x - kr * 0.16, seek_cy - kr * 0.30, kr * 0.66, white(0.34));
-        self.fill_circle(knob_x + kr * 0.22, seek_cy + kr * 0.34, kr * 0.42, color(0.55, 0.75, 1.0, 0.20));
+        if !self.glass_knob(bar, knob_x, seek_cy, kr, s) {
+            self.fill_circle(knob_x, seek_cy, kr, white(0.85));
+        }
         self.stroke_rounded(
             Rect::new(knob_x - kr, seek_cy - kr, kr * 2.0, kr * 2.0),
             kr, white(0.92), 1.3 * s);
@@ -2150,9 +2172,14 @@ impl GlassRenderer {
             // build-new 39: no hint sub-line; larger semibold
             // label vertically centred in the row (HIG hierarchy).
             let _ = hint;
+            // build-new 40: slider rows reserve label|value|track
+            // columns (no overlap); other rows get a wider label
+            // box so long names are never squeezed.
+            let is_slider = (snap.settings_page == 1 && ui::is_slider_row(i))
+                || (snap.settings_page == 2 && ui::is_media_slider_row(i));
             self.text_shadowed(
                 label,
-                Rect::new(24.0 * s, y, 170.0 * s, row_h),
+                Rect::new(24.0 * s, y, if is_slider { 100.0 * s } else { 176.0 * s }, row_h),
                 &fmt.settings_label,
                 fg,
                 s,
@@ -2203,8 +2230,9 @@ impl GlassRenderer {
                     white(0.22));
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
                     accent(0.90));
-                self.fill_circle(track.x + track.w * frac, cy, 9.0 * s,
-                    white(0.95));
+                if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s) {
+                    self.fill_circle(track.x + track.w * frac, cy, 9.0 * s, white(0.95));
+                }
                 self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.45), 1.0 * s);
                 self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
                 continue;
@@ -2243,8 +2271,9 @@ impl GlassRenderer {
                 let kx = track.x + 3.0 * s + kr + (tw - 6.0 * s - kr * 2.0) * t;
                 let ky = track.y + th / 2.0;
                 self.fill_circle(kx, ky + 1.5 * s, kr, color(0.0, 0.0, 0.0, 0.35));
-                self.fill_circle(kx, ky, kr, white(0.88));
-                self.fill_circle(kx - kr * 0.30, ky - kr * 0.36, kr * 0.52, white(0.55));
+                if !self.glass_knob(client, kx, ky, kr, s) {
+                    self.fill_circle(kx, ky, kr, white(0.88));
+                }
                 self.stroke_rounded(Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, white(0.95), 1.1 * s);
                 self.fill_circle(kx - kr * 0.38, ky - kr * 0.46, kr * 0.20, white(0.98));
                 continue;
@@ -2476,7 +2505,7 @@ impl GlassRenderer {
             self.text(
                 label,
                 Rect::new(row.x + 14.0 * s, row.y, row.w - 90.0 * s, row.h),
-                &fmt.normal_ellipsis,
+                &fmt.menu_label,
                 text_c,
             );
             if !hint.is_empty() {
