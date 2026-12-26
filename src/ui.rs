@@ -32,6 +32,9 @@ impl Rect {
     pub fn inset(&self, dx: f32, dy: f32) -> Self {
         Self::new(self.x + dx, self.y + dy, (self.w - dx * 2.0).max(0.0), (self.h - dy * 2.0).max(0.0))
     }
+    pub fn expanded(&self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x - dx, self.y - dy, self.w + dx * 2.0, self.h + dy * 2.0)
+    }
 }
 
 /// Layout of the floating glass panels for a given client size.
@@ -708,6 +711,40 @@ pub fn sidebar_edge_reveal(
 pub fn window_edge_reveal(px: f32, py: f32, window_bar: Rect, scale: f32) -> bool {
     let s = sane_scale(scale);
     px >= window_bar.x - 14.0 * s && py <= window_bar.bottom() + 14.0 * s
+}
+
+/// build-new 22: control-suite wake zone in eye (control
+/// auto-hide) mode. Only the bottom strip wakes the suite:
+/// from just above the control bar through the client bottom
+/// and into the NC bottom resize border (py past the client
+/// height still counts, so slamming the pointer to the edge
+/// works windowed, maximized and fullscreen alike).
+pub fn control_suite_wake(px: f32, py: f32, layout: &Layout, scale: f32) -> bool {
+    let _ = px;
+    let s = sane_scale(scale);
+    py >= layout.control_bar.y - 16.0 * s
+}
+
+/// build-new 22: while the suite is visible in eye mode, it
+/// stays up only while the pointer is in the wake zone or on
+/// one of its surfaces (control bar, filename capsule,
+/// favorite star, window buttons), each with the same 14
+/// logical px hysteresis apron as the sidebar/window edge
+/// reveals so grazing an edge does not flap. The capsule and
+/// star keep but never wake (wake is bottom-only); the
+/// sidebar deliberately does NOT keep the suite up — moving
+/// from the bar into the sidebar hides the suite and leaves
+/// the sidebar standing on its own logic.
+pub fn control_suite_keep(
+    px: f32, py: f32, layout: &Layout, scale: f32, has_file: bool,
+) -> bool {
+    let s = sane_scale(scale);
+    let apron = 14.0 * s;
+    control_suite_wake(px, py, layout, scale)
+        || layout.control_bar.expanded(apron, apron).contains(px, py)
+        || layout.capsule.expanded(apron, apron).contains(px, py)
+        || (has_file && layout.favorite_btn.expanded(apron, apron).contains(px, py))
+        || window_edge_reveal(px, py, layout.window_bar, scale)
 }
 
 /// Total list content height for variable row heights.
@@ -1805,6 +1842,50 @@ mod tests {
         assert!(!window_edge_reveal(1733.0, 40.0, wb, 1.0));
         assert!(!window_edge_reveal(1800.0, 75.0, wb, 1.0));
         assert!(!window_edge_reveal(960.0, 40.0, wb, 1.0));
+    }
+
+    #[test]
+    fn control_suite_position_logic() {
+        // 1920x1080-ish layout at scale 1.
+        let layout = Layout {
+            control_bar: Rect::new(20.0, 940.0, 1880.0, 120.0),
+            sidebar: Rect::new(1560.0, 76.0, 340.0, 800.0),
+            capsule: Rect::new(20.0, 20.0, 420.0, 40.0),
+            settings: Rect::new(20.0, 76.0, 320.0, 764.0),
+            favorite_btn: Rect::new(20.0, 76.0, 46.0, 46.0),
+            window_bar: Rect::new(1768.0, 20.0, 132.0, 40.0),
+            stats: Rect::new(20.0, 140.0, 420.0, 520.0),
+        };
+        // Wake: bottom strip only, including past the client
+        // bottom (NC resize border) at any x.
+        assert!(control_suite_wake(960.0, 924.0, &layout, 1.0));
+        assert!(control_suite_wake(960.0, 1079.0, &layout, 1.0));
+        assert!(control_suite_wake(1919.0, 1088.0, &layout, 1.0));
+        assert!(!control_suite_wake(960.0, 923.0, &layout, 1.0));
+        // Capsule / star / window buttons never wake.
+        assert!(!control_suite_wake(100.0, 40.0, &layout, 1.0));
+        assert!(!control_suite_wake(43.0, 99.0, &layout, 1.0));
+        assert!(!control_suite_wake(1834.0, 40.0, &layout, 1.0));
+        // Keep: every suite surface plus its 14px apron.
+        assert!(control_suite_keep(960.0, 1000.0, &layout, 1.0, true));
+        assert!(control_suite_keep(100.0, 40.0, &layout, 1.0, true));
+        assert!(control_suite_keep(100.0, 73.0, &layout, 1.0, true)); // capsule apron
+        assert!(control_suite_keep(43.0, 99.0, &layout, 1.0, true));
+        assert!(control_suite_keep(1834.0, 40.0, &layout, 1.0, true));
+        assert!(control_suite_keep(1919.0, -5.0, &layout, 1.0, true)); // NC corner
+        // Star keeps only when a file is loaded (it is hidden
+        // otherwise, so its rect is plain video).
+        assert!(!control_suite_keep(43.0, 99.0, &layout, 1.0, false));
+        // Sidebar does NOT keep the suite up.
+        assert!(!control_suite_keep(1700.0, 400.0, &layout, 1.0, true));
+        // Plain video keeps nothing.
+        assert!(!control_suite_keep(960.0, 540.0, &layout, 1.0, true));
+        assert!(!control_suite_keep(100.0, 75.0, &layout, 1.0, true));
+        // Scale multiplies zones and aprons.
+        assert!(control_suite_wake(960.0, 940.0 - 32.0, &layout, 2.0));
+        assert!(!control_suite_wake(960.0, 940.0 - 33.0, &layout, 2.0));
+        assert!(control_suite_keep(100.0, 87.0, &layout, 2.0, true));
+        assert!(!control_suite_keep(100.0, 89.0, &layout, 2.0, true));
     }
 
     #[test]

@@ -105,6 +105,7 @@ const TIMER_ANIM: usize = 6; // 16ms: autoscroll + star transition
 const TIMER_HOVER: usize = 90;
 const TIMER_SPEED_RAMP: usize = 8; // 8ms hold-speed ramp steps
 const TIMER_POPUP_EXIT: usize = 9; // build-new 18: finish popup exit animation
+const TIMER_CURSOR_HIDE: usize = 10; // build-new 22: eye-mode 0.5s idle cursor hide
 /// Hover fade durations in seconds.
 const HOVER_IN: f32 = 0.18;
 /// Backdrop capture follows rendered frames (12 ms cap, as in
@@ -2011,6 +2012,11 @@ impl App {
         self.request_thumbs();
         self.sync_magnifier(true);
         self.redraw_ui();
+        // build-new 22: resize / DPI / fullscreen switch
+        // re-judges eye-mode visibility against the NEW
+        // layout at the last pointer position (guards inside
+        // freeze it during drags/popups).
+        self.update_eye_suite(self.last_mouse.0, self.last_mouse.1);
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -2411,6 +2417,9 @@ impl App {
     /// outside = dismiss only. Caller sets the logical open
     /// flag first so re-entrant messages see the open state.
     fn show_popup(&mut self, kind: PopupKind, rect: ui::Rect) {
+        // Cursor never idles away over a popup (build-new 22).
+        self.restore_cursor();
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
         let mut origin = windows::Win32::Foundation::POINT {
             x: rect.x.round() as i32,
             y: rect.y.round() as i32,
@@ -2677,6 +2686,12 @@ impl App {
         self.closing_popup = None;
         self.log(&format!("{} popup close", kind.name()));
         self.redraw_ui();
+        // build-new 22: suite position is re-judged on the
+        // next pointer move (immediate evaluation here could
+        // flicker during popup mutual-exclusion switches);
+        // the idle-cursor rule resumes from this spot. A
+        // popup opening right after kills the timer again.
+        self.arm_cursor_hide_timer(self.last_mouse.0, self.last_mouse.1);
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
@@ -2948,21 +2963,45 @@ impl App {
             }
             TIMER_HIDE_UI => {
                 unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
-                // Hover exemption (build-new 6): pointer resting
-                // on the control bar / sidebar (or any visible
-                // glass panel) never auto-hides, in any mode.
-                // Re-arm and re-check; moving away lets the next
-                // expiry hide normally (mouse move also re-arms).
-                let hovering_panel = self.ui_visible
-                    && self.over_visible_panel(self.last_mouse.0, self.last_mouse.1);
-                if self.drag_mode == DragMode::None && self.popup_open().is_none()
-                    && !hovering_panel {
-                    self.hide_ui();
-                } else {
-                    // Menu/settings/drag in progress: check again
-                    // later instead of letting the timer die (the
-                    // UI would then never auto-hide again).
-                    unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, self.hide_ui_delay_ms(), None); }
+                // build-new 22: eye mode is position-driven; the
+                // seconds timer must never hide the suite there
+                // (a timer armed before toggling eye on lands
+                // here and dies). Eye off keeps the exact
+                // build-new 21 inactivity behaviour below.
+                if !self.settings.control_autohide {
+                    // Hover exemption (build-new 6): pointer resting
+                    // on the control bar / sidebar (or any visible
+                    // glass panel) never auto-hides. Re-arm and
+                    // re-check; moving away lets the next expiry
+                    // hide normally (mouse move also re-arms).
+                    let hovering_panel = self.ui_visible
+                        && self.over_visible_panel(self.last_mouse.0, self.last_mouse.1);
+                    if self.drag_mode == DragMode::None && self.popup_open().is_none()
+                        && !hovering_panel {
+                        self.hide_ui();
+                    } else {
+                        // Menu/settings/drag in progress: check again
+                        // later instead of letting the timer die (the
+                        // UI would then never auto-hide again).
+                        unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, self.hide_ui_delay_ms(), None); }
+                    }
+                }
+            }
+            TIMER_CURSOR_HIDE => {
+                unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
+                // build-new 22: eye mode only. Pointer rested
+                // 0.5s over video/non-chrome: hide just the
+                // cursor. Any move restores it (on_mouse_move /
+                // NC move); resting on chrome never hides it.
+                if self.settings.control_autohide
+                    && self.popup_open().is_none()
+                    && self.drag_mode == DragMode::None
+                    && self.press.is_none()
+                    && self.autoscroll.is_none()
+                    && !self.pointer_over_chrome(self.last_mouse.0, self.last_mouse.1)
+                {
+                    self.cursor_hidden = true;
+                    unsafe { SetCursor(None); }
                 }
             }
             _ => {}
@@ -3131,8 +3170,17 @@ impl App {
             panel.set_visible(false);
         }
         self.restore_cursor();
+        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
         self.set_sidebar_revealed(false, "focus lost");
         self.set_window_revealed(false, "focus lost");
+        // build-new 22: eye mode suite follows pointer
+        // position; focus gone means pointer gone. Eye off
+        // keeps the seconds behaviour untouched.
+        if self.settings.control_autohide {
+            self.hide_ui();
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
+            self.restore_cursor();
+        }
         self.stop_autoscroll();
         if let Some(kind) = self.popup_open() {
             self.close_popup_without_dust(kind);
@@ -3518,9 +3566,80 @@ impl App {
         }
     }
 
+    /// build-new 22: pointer resting on visible chrome (suite
+    /// surfaces while shown, revealed sidebar, window-button
+    /// apron). Invisible surfaces do not count: resting where
+    /// the capsule would be while the suite is hidden is
+    /// resting over video.
+    fn pointer_over_chrome(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        (self.ui_visible
+            && ui::control_suite_keep(x, y, &self.layout, self.scale, self.current_file.is_some()))
+            || (self.sidebar_on_screen()
+                && self.layout.sidebar.expanded(14.0 * self.scale, 0.0).contains(x, y))
+            || ui::window_edge_reveal(x, y, self.layout.window_bar, self.scale)
+    }
+
+    /// build-new 22: eye-mode cursor rule. Movement shows the
+    /// cursor (caller restored it); resting 0.5s over video
+    /// hides only the cursor. Over chrome / popup / drag /
+    /// press / autoscroll the cursor stays. Eye off: no-op
+    /// beyond killing any stale timer (seconds rule owns it).
+    fn arm_cursor_hide_timer(&self, x: i32, y: i32) {
+        unsafe {
+            if self.settings.control_autohide
+                && self.popup_open().is_none()
+                && self.drag_mode == DragMode::None
+                && self.press.is_none()
+                && self.autoscroll.is_none()
+                && !self.pointer_over_chrome(x, y)
+            {
+                SetTimer(Some(self.hwnd), TIMER_CURSOR_HIDE, 500, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE);
+            }
+        }
+    }
+
+    /// build-new 22: evaluate eye-mode suite visibility from
+    /// pointer position alone. Bottom wake zone shows; while
+    /// shown, leaving every keep surface hides immediately
+    /// (no grace timer, movement outside cannot postpone).
+    /// Guards (popup/drag/press/autoscroll) freeze the state.
+    fn update_eye_suite(&mut self, x: i32, y: i32) {
+        if !self.settings.control_autohide
+            || self.popup_open().is_some()
+            || self.drag_mode != DragMode::None
+            || self.press.is_some()
+            || self.autoscroll.is_some()
+        {
+            return;
+        }
+        if ui::control_suite_wake(x as f32, y as f32, &self.layout, self.scale) {
+            self.show_ui();
+        } else if self.ui_visible
+            && !ui::control_suite_keep(
+                x as f32, y as f32, &self.layout, self.scale, self.current_file.is_some())
+        {
+            self.hide_ui();
+        }
+    }
+
     fn show_ui(&mut self) {
         self.restore_cursor();
-        unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, self.hide_ui_delay_ms(), None); }
+        if self.settings.control_autohide {
+            // Position-driven: no seconds timer. Keyboard /
+            // wheel wakes stay up until the next pointer move
+            // outside the keep zone; cursor idle rule still
+            // applies from the last known position.
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
+            self.arm_cursor_hide_timer(self.last_mouse.0, self.last_mouse.1);
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE);
+                SetTimer(Some(self.hwnd), TIMER_HIDE_UI, self.hide_ui_delay_ms(), None);
+            }
+        }
         if self.ui_visible {
             // Already visible: still re-pin the favorite button
             // (its opacity depends on current_file, which may
@@ -3574,13 +3693,6 @@ impl App {
         self.redraw_ui();
     }
 
-    /// Bottom trigger zone for control-bar auto-hide mode:
-    /// from just above the control bar to the client bottom.
-    /// Derived from the live layout, so windowed, maximized
-    /// (window-fullscreen) and true fullscreen all work.
-    fn in_bottom_zone(&self, y: i32) -> bool {
-        y as f32 >= self.layout.control_bar.y - 16.0 * self.scale
-    }
     /// Pointer over a visible glass surface (auto-hide mode
     /// must not yank the UI away mid-interaction).
     fn over_visible_panel(&self, x: i32, y: i32) -> bool {
@@ -3665,25 +3777,32 @@ impl App {
         }
     }
     /// Eye button: toggle control-bar auto-hide mode.
-    /// On: UI hides, pointer to the bottom brings it back.
-    /// Off: back to normal inactivity auto-hide.
+    /// On (build-new 22): position-driven like the sidebar —
+    /// judge by the pointer's current spot (keep zone shows,
+    /// elsewhere hides at once; the eye click itself sits on
+    /// the bar, so it normally stays up until the pointer
+    /// leaves). Off: show and back to seconds inactivity.
     fn toggle_control_autohide(&mut self) {
         self.settings.control_autohide = !self.settings.control_autohide;
         self.save_settings();
         self.log(&format!("control autohide -> {}", self.settings.control_autohide));
         if self.settings.control_autohide {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_HIDE_UI); }
             self.update_window_edge(self.last_mouse.0, self.last_mouse.1);
-            if self.in_bottom_zone(self.last_mouse.1) {
-                // Pointer is on the bar (it just clicked the
-                // eye): stay up, hide once it leaves the bottom.
+            if ui::control_suite_keep(
+                self.last_mouse.0 as f32, self.last_mouse.1 as f32,
+                &self.layout, self.scale, self.current_file.is_some())
+            {
                 self.show_ui();
             } else {
                 self.hide_ui();
             }
+            self.arm_cursor_hide_timer(self.last_mouse.0, self.last_mouse.1);
         } else {
             // Back to ui_visible ownership; drop the independent
             // state so re-enabling later starts clean.
             self.window_revealed = false;
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
             self.show_ui();
         }
         self.redraw_ui();
@@ -3694,12 +3813,17 @@ impl App {
             return;
         }
         self.ui_visible = false;
-        // Cursor hides with the UI (user spec); any pointer
-        // move wakes both (show_ui restores). WM_SETCURSOR
-        // keeps it hidden until then. Exception: an
-        // independently revealed window bar needs a visible
-        // pointer to aim at (build-new 13).
-        if !(self.settings.control_autohide && self.window_revealed) {
+        if self.settings.control_autohide {
+            // build-new 22: suite hides by position while the
+            // user is still moving/aiming — never yank the
+            // cursor with it. The 0.5s idle rule owns the
+            // cursor from here (chrome exemption inside).
+            self.arm_cursor_hide_timer(self.last_mouse.0, self.last_mouse.1);
+        } else {
+            // Eye off (unchanged): cursor hides with the UI;
+            // any pointer move wakes both (show_ui restores).
+            // WM_SETCURSOR keeps it hidden until then.
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
             self.cursor_hidden = true;
             unsafe { SetCursor(None); }
         }
@@ -4843,40 +4967,43 @@ impl App {
             self.sync_magnifier(false);
         }
         // Modal popup: hover is the popup's. No UI wake, no
-        // control highlight, no drag of any kind.
+        // control highlight, no drag of any kind. Cursor
+        // stays visible over the popup (build-new 22).
         if self.popup_open().is_some() {
-            // Popup owns hover via capture; main window stays inert.
+            self.restore_cursor();
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
             return;
         }
         if let Some(auto) = &mut self.autoscroll {
             auto.cur_y = y as f32;
+            self.restore_cursor();
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
             self.show_ui();
             return;
         }
-        // Control-bar auto-hide mode: only the bottom zone
-        // wakes the UI. Elsewhere the pointer stays visible
-        // (so the user can aim) but the bar stays hidden;
-        // leaving the bottom while visible hides after a
-        // short grace instead of instantly (emil: exit must
-        // not feel like a trapdoor under the pointer).
-        let autohide_away = self.settings.control_autohide
-            && !self.in_bottom_zone(y)
-            && self.drag_mode == DragMode::None
-            && self.press.is_none();
-        if autohide_away {
+        if self.settings.control_autohide {
+            // build-new 22 position mode: movement always
+            // shows the cursor; sidebar/window-button edge
+            // logic runs first (independent surfaces), then
+            // the suite follows pointer position alone —
+            // bottom wakes, leaving every keep surface hides
+            // immediately, sidebar does not keep it up.
             self.restore_cursor();
-            if self.ui_visible && !self.over_visible_panel(x, y) {
-                unsafe { SetTimer(Some(self.hwnd), TIMER_HIDE_UI, 700, None); }
+            if self.drag_mode == DragMode::None && self.press.is_none() {
+                self.update_sidebar_edge(x, y);
+                self.update_window_edge(x, y);
+                self.update_eye_suite(x, y);
+            } else {
+                // Drag/press in progress: never yank the suite
+                // mid-interaction (existing guard behaviour).
+                self.show_ui();
             }
+            self.arm_cursor_hide_timer(x, y);
             if !self.ui_visible {
-                // Sidebar edge reveal is independent of the
-                // control bar (build-new 6): evaluate it before
-                // bailing out, so the right edge pops the
-                // sidebar without waking the bar first. Arm
-                // WM_MOUSELEAVE too, else leaving the window
-                // would strand it revealed. Pointer inside the
-                // revealed sidebar falls through to hover/cursor
-                // handling below (still no show_ui).
+                // Suite hidden: only sidebar / window buttons
+                // own hover here; plain video needs no hover
+                // work, but WM_MOUSELEAVE must stay armed so
+                // leaving the window retracts them.
                 unsafe {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -4886,8 +5013,6 @@ impl App {
                     };
                     let _ = TrackMouseEvent(&mut tme);
                 }
-                self.update_sidebar_edge(x, y);
-                self.update_window_edge(x, y);
                 let in_sidebar = self.sidebar_revealed
                     && self.layout.sidebar.contains(x as f32, y as f32);
                 let in_window = self.window_revealed
@@ -5850,6 +5975,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             app.set_sidebar_revealed(false, "mouse leave");
             app.set_window_revealed(false, "mouse leave");
+            // build-new 22: eye-mode suite is position-driven;
+            // pointer gone hides it. Cursor returns for other
+            // apps. Eye off keeps seconds behaviour.
+            if app.settings.control_autohide {
+                app.hide_ui();
+                unsafe { let _ = KillTimer(Some(hwnd), TIMER_CURSOR_HIDE); }
+                app.restore_cursor();
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -5872,22 +6005,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             };
             if ScreenToClient(hwnd, &mut pt).as_bool() {
                 app.last_mouse = (pt.x, pt.y);
-                // Bottom resize border counts as the bottom
-                // zone in auto-hide mode (windowed mode: the
-                // pointer slammed to the bottom edge lands in
-                // HTBOTTOM and no WM_MOUSEMOVE arrives).
-                if app.settings.control_autohide && app.in_bottom_zone(pt.y)
-                    && app.popup_open().is_none() {
-                    app.show_ui();
-                }
-                app.update_sidebar_edge(pt.x, pt.y);
-                // Top/right resize border (HTTOP/HTTOPRIGHT):
-                // pointer slammed to the corner lands here with
-                // no WM_MOUSEMOVE; apron includes negative y.
+                // build-new 22: NC moves are real pointer moves
+                // for position mode — bottom border wakes,
+                // top/left/right borders outside every keep
+                // surface hide, corner apron keeps. Coordinates
+                // may be negative or past the client size.
                 if app.settings.control_autohide {
                     app.restore_cursor();
                 }
+                app.update_sidebar_edge(pt.x, pt.y);
                 app.update_window_edge(pt.x, pt.y);
+                app.update_eye_suite(pt.x, pt.y);
+                app.arm_cursor_hide_timer(pt.x, pt.y);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
