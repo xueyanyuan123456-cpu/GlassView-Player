@@ -2629,8 +2629,8 @@ impl Panel {
             unsafe {
                 self.swap_chain.ResizeBuffers(
                     0,
-                    rect.w.max(2.0) as u32,
-                    rect.h.max(2.0) as u32,
+                    rect.w.round().max(2.0) as u32,
+                    rect.h.round().max(2.0) as u32,
                     DXGI_FORMAT_UNKNOWN,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
@@ -2755,19 +2755,25 @@ fn smoothstep_animation(
     dcomp: &DcompDevice,
     from: f32,
     to: f32,
+    delay_ms: u32,
     duration_ms: u32,
 ) -> Option<IDCompositionAnimation> {
     let t = duration_ms as f64 / 1000.0;
     if t <= 0.0 {
         return None;
     }
+    let delay = delay_ms as f64 / 1000.0;
     let d = (to - from) as f64;
     unsafe {
         let anim = dcomp.create_animation().ok()?;
-        anim.AddCubic(0.0, from, 0.0,
+        if delay > 0.0 {
+            // Hold `from` until the handoff instant.
+            anim.AddCubic(0.0, from, 0.0, 0.0, 0.0).ok()?;
+        }
+        anim.AddCubic(delay, from, 0.0,
             (d * 3.0 / (t * t)) as f32,
             (d * -2.0 / (t * t * t)) as f32).ok()?;
-        anim.End(t, to).ok()?;
+        anim.End(delay + t, to).ok()?;
         Some(anim)
     }
 }
@@ -2806,17 +2812,22 @@ pub fn animate_linear(
     animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, Curve::Linear);
 }
 
-/// Smoothstep compositor segment (dust handoff crossfade).
-pub fn animate_smoothstep(
+/// Smoothstep segment starting after a delay, scheduled at
+/// assemble start so the panel fade-in begins exactly when
+/// the particle shader starts its handoff fade-out — no
+/// 16 ms timer polling error at the crossfade (build-new 30).
+/// Holds `from` during the delay.
+pub fn animate_smoothstep_delayed(
     dcomp: &DcompDevice,
     visual: &IDCompositionVisual,
     prop: AnimProp,
     from: f32,
     to: f32,
+    delay_ms: u32,
     duration_ms: u32,
     log_path: &std::path::Path,
 ) {
-    animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, Curve::Smoothstep);
+    animate_inner_delayed(dcomp, visual, prop, from, to, delay_ms, duration_ms, log_path, Curve::Smoothstep);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2845,6 +2856,20 @@ fn animate_inner(
     log_path: &std::path::Path,
     curve: Curve,
 ) {
+    animate_inner_delayed(dcomp, visual, prop, from, to, 0, duration_ms, log_path, curve);
+}
+
+fn animate_inner_delayed(
+    dcomp: &DcompDevice,
+    visual: &IDCompositionVisual,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+    delay_ms: u32,
+    duration_ms: u32,
+    log_path: &std::path::Path,
+    curve: Curve,
+) {
     // Never swallow a failed animation silently: if setting the
     // animation or committing fails, pin the static final value so
     // visual state cannot diverge from logical state (the
@@ -2866,7 +2891,7 @@ fn animate_inner(
         match match curve {
             Curve::Linear => linear_animation(dcomp, from, to, duration_ms),
             Curve::EaseOut => ease_out_animation(dcomp, from, to, duration_ms),
-            Curve::Smoothstep => smoothstep_animation(dcomp, from, to, duration_ms),
+            Curve::Smoothstep => smoothstep_animation(dcomp, from, to, delay_ms, duration_ms),
         } {
             Some(anim) => {
                 let result = match prop {

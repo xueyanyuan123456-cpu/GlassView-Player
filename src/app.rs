@@ -2570,15 +2570,24 @@ impl App {
         } else {
             (0.0, 1.0)
         };
-        if let Some(popup) = self.popup_slot(kind).as_mut() {
+        let popup_hwnd = if let Some(popup) = self.popup_slot(kind).as_mut() {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
             let _ = popup.panel.resize(local);
             popup.panel.set_offset(0.0, start_offset);
             popup.panel.set_opacity(start_opacity);
+            Some(popup.hwnd)
+        } else { None };
+        if assemble_s.is_some() {
+            // Pin the transparent state in a committed frame
+            // BEFORE the window becomes visible, so DComp can
+            // never present one full-opacity frame (build-new 30).
+            self.commit_dcomp("popup assemble transparent");
+        }
+        if let (Some(popup), Some(hwnd)) = (self.popup_ref(kind), popup_hwnd) {
             popup.panel.set_visible(true);
             unsafe {
                 let _ = SetWindowPos(
-                    popup.hwnd, Some(HWND_TOP),
+                    hwnd, Some(HWND_TOP),
                     origin.x, origin.y,
                     rect.w.round() as i32, rect.h.round() as i32,
                     SWP_SHOWWINDOW | SWP_NOACTIVATE,
@@ -2590,8 +2599,19 @@ impl App {
             // before the overlay ends (panel fades in as the
             // particles fade out) instead of revealing at full
             // opacity under still-settling particles.
-            let duration_ms = (((duration_s * 1000.0).round() as u64)
-                .saturating_sub(DUST_HANDOFF_MS)).max(1) as u32;
+            let duration_ms = ((duration_s * 1000.0).round() as u64).max(1) as u32;
+            // Schedule the crossfade NOW with a compositor delay
+            // so it starts exactly at duration-handoff, the same
+            // instant the shader starts fading particles out.
+            // Timer polling started it up to 16 ms late (29 flash).
+            if let Some(popup) = self.popup_ref(kind) {
+                let log = self.paths.logs.join("app.log");
+                glass::animate_smoothstep_delayed(
+                    &self.dcomp_device, &popup.panel.visual,
+                    AnimProp::Opacity, 0.0, 1.0,
+                    duration_ms.saturating_sub(DUST_HANDOFF_MS as u32),
+                    DUST_HANDOFF_MS as u32, &log);
+            }
             self.popup_anims[kind.index()] = Some(PopupAnim {
                 exiting: false,
                 assembling: true,
@@ -2717,20 +2737,14 @@ impl App {
         }
         self.popup_anims[kind.index()] = None;
         if self.popup_open() == Some(kind) {
-            // Redraw BEFORE revealing so the first visible
-            // frame already carries current hover/backdrop,
-            // then crossfade in under the fading particles.
-            match kind {
-                PopupKind::Menu => self.redraw_menu(),
-                PopupKind::Settings => self.redraw_settings(),
-                PopupKind::Stats => {}
-            }
+            // Crossfade was scheduled at assemble start and is
+            // complete by this deadline; just pin exact final
+            // opacity. No redraw here: a fresh backdrop/hover
+            // frame at reveal was a visible jump (build-new 30).
             if let Some(popup) = self.popup_ref(kind) {
                 popup.panel.set_offset(0.0, 0.0);
                 popup.panel.set_visible(true);
-                let log = self.paths.logs.join("app.log");
-                glass::animate_smoothstep(&self.dcomp_device, &popup.panel.visual,
-                    AnimProp::Opacity, 0.0, 1.0, DUST_HANDOFF_MS as u32, &log);
+                popup.panel.set_opacity(1.0);
             }
             self.commit_dcomp("popup assemble done");
         }
@@ -3011,6 +3025,12 @@ impl App {
         let assembling = self.popup_assembling(kind);
         if assembling {
             self.cancel_dust();
+            // Cancel the scheduled handoff fade-in too, or it
+            // would fire later on a hidden/reopened panel.
+            if let Some(popup) = self.popup_ref(kind) {
+                popup.panel.set_opacity(0.0);
+            }
+            self.popup_anims[kind.index()] = None;
         }
         let dusted = allow_dust
             && !assembling
@@ -3909,12 +3929,12 @@ impl App {
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
         }
         if let Some(panel) = &self.panel_favorite {
-            panel.set_offset(self.layout.favorite_btn.x, self.layout.favorite_btn.y);
+            panel.set_offset(self.layout.favorite_btn.x.round(), self.layout.favorite_btn.y.round());
             panel.set_opacity(if self.favorite_on_screen()
                 && self.float_dust_until[0].is_none() { 1.0 } else { 0.0 });
         }
         if let Some(panel) = &self.panel_settings_btn {
-            panel.set_offset(self.layout.settings_btn.x, self.layout.settings_btn.y);
+            panel.set_offset(self.layout.settings_btn.x.round(), self.layout.settings_btn.y.round());
             panel.set_opacity(if self.settings_btn_on_screen()
                 && self.float_dust_until[1].is_none() { 1.0 } else { 0.0 });
         }
@@ -4269,8 +4289,7 @@ impl App {
                     assembled = true;
                     self.float_dust_until[which] = Some(
                         Instant::now() + std::time::Duration::from_millis(
-                            ((self.dust_duration_s() * 1000.0) as u64)
-                                .saturating_sub(DUST_HANDOFF_MS)));
+                            (self.dust_duration_s() * 1000.0) as u64));
                 }
                 // Capture the button offscreen, particles fly in.
                 let captured = if assembled { None } else {
@@ -4308,8 +4327,7 @@ impl App {
                         self.float_dust_until[which] = Some(
                             Instant::now()
                                 + std::time::Duration::from_millis(
-                                    ((duration * 1000.0) as u64)
-                                        .saturating_sub(DUST_HANDOFF_MS)));
+                                    (duration * 1000.0) as u64));
                         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     }
                 }
@@ -4335,7 +4353,18 @@ impl App {
             } else {
                 &self.panel_settings_btn
             } {
+                // Snap to the overlay's integer pixel grid so the
+                // real button lands exactly under the particles.
+                panel.set_offset(rect.x.round(), rect.y.round());
                 panel.set_opacity(0.0);
+                self.commit_dcomp("float assemble transparent");
+                let total_ms = (self.dust_duration_s() * 1000.0) as u32;
+                glass::animate_smoothstep_delayed(
+                    &self.dcomp_device, &panel.visual,
+                    AnimProp::Opacity, 0.0, 1.0,
+                    total_ms.saturating_sub(DUST_HANDOFF_MS as u32),
+                    DUST_HANDOFF_MS as u32, &log);
+                unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
             }
             self.redraw_ui();
         } else {
@@ -4427,38 +4456,20 @@ impl App {
                     } else {
                         self.settings_btn_on_screen()
                     };
-                    if on {
-                        if let Some(glass) = &self.glass {
-                            let snap = self.snapshot();
-                            if which == 0 {
-                                if let Some(panel) = &self.panel_favorite {
-                                    glass.draw_favorite_button(
-                                        panel, self.layout.favorite_btn, &snap);
-                                }
-                            } else if let Some(panel) = &self.panel_settings_btn {
-                                glass.draw_settings_button(
-                                    panel, self.layout.settings_btn, &snap);
-                            }
-                        }
-                    }
+                    // Crossfade scheduled at assemble start is
+                    // complete now; pin final opacity only. The
+                    // old code started the fade here via 16 ms
+                    // polling AND arm_settle(handoff+60) pinned
+                    // opacity=1 mid-fade via apply_panel_offsets
+                    // (float_dust_until was already cleared) —
+                    // that mid-fade jump was the flash.
                     let panel = if which == 0 {
                         &self.panel_favorite
                     } else {
                         &self.panel_settings_btn
                     };
                     if let Some(panel) = panel {
-                        if on {
-                            let log = self.paths.logs.join("app.log");
-                            glass::animate_smoothstep(
-                                &self.dcomp_device, &panel.visual,
-                                AnimProp::Opacity, 0.0, 1.0,
-                                DUST_HANDOFF_MS as u32, &log);
-                            // Pin the exact final opacity once
-                            // the crossfade should be done.
-                            self.arm_settle(DUST_HANDOFF_MS + 60);
-                        } else {
-                            panel.set_opacity(0.0);
-                        }
+                        panel.set_opacity(if on { 1.0 } else { 0.0 });
                     }
                     self.commit_dcomp("float dust done");
                 }
@@ -5737,7 +5748,7 @@ impl App {
         self.settings.favorite_btn_x = self.layout.favorite_btn.x / self.scale;
         self.settings.favorite_btn_y = self.layout.favorite_btn.y / self.scale;
         if let Some(panel) = &self.panel_favorite {
-            panel.set_offset(self.layout.favorite_btn.x, self.layout.favorite_btn.y);
+            panel.set_offset(self.layout.favorite_btn.x.round(), self.layout.favorite_btn.y.round());
             panel.set_opacity(1.0);
         }
         self.commit_dcomp("favorite button drag");
@@ -5770,7 +5781,7 @@ impl App {
         self.settings.settings_btn_x = self.layout.settings_btn.x / self.scale;
         self.settings.settings_btn_y = self.layout.settings_btn.y / self.scale;
         if let Some(panel) = &self.panel_settings_btn {
-            panel.set_offset(self.layout.settings_btn.x, self.layout.settings_btn.y);
+            panel.set_offset(self.layout.settings_btn.x.round(), self.layout.settings_btn.y.round());
             panel.set_opacity(1.0);
         }
         self.commit_dcomp("settings button drag");
