@@ -48,6 +48,15 @@ impl App {
         let same = matches!(&self.morph, Some(m)
             if m.kind == kind && whole(m.rect) == whole(rect));
         if same {
+            // build-new 43: the reused run's content texture is
+            // whatever page/state it was captured with (e.g.
+            // settings sub-page from last time); retargeting
+            // alone flashed that stale page on reopen. Redraw
+            // the content layer from the CURRENT snapshot
+            // (page 0 on open) before turning around.
+            if !self.refresh_morph_content(kind, rect) {
+                return self.start_morph(kind, rect, true);
+            }
             if let Some(m) = self.morph.as_mut() {
                 m.motion.retarget(true);
                 m.hide_popup = None;
@@ -65,6 +74,15 @@ impl App {
     pub(super) fn try_morph_close(&mut self, kind: PopupKind) -> bool {
         if self.popup_anim_mode() != PopupAnimMode::Apple || kind == PopupKind::Stats {
             return false;
+        }
+        if self.morph.as_ref().map(|m| m.kind) == Some(kind) {
+            // build-new 43: same stale-content trap on close:
+            // closing from a settings sub-page must morph the
+            // sub-page, not the page captured at open.
+            let rect = self.morph.as_ref().map(|m| m.rect);
+            if let Some(rect) = rect {
+                let _ = self.refresh_morph_content(kind, rect);
+            }
         }
         if let Some(m) = self.morph.as_mut().filter(|m| m.kind == kind) {
             m.motion.retarget(false);
@@ -93,6 +111,22 @@ impl App {
             (r.right - r.left) as f32, (r.bottom - r.top) as f32);
         self.resample_backdrop_if_paused();
         self.start_morph(kind, rect, false)
+    }
+
+    /// Redraw the live morph run's content texture from the
+    /// current snapshot (build-new 43). False = capture failed,
+    /// caller falls back to a fresh start_morph.
+    fn refresh_morph_content(&mut self, kind: PopupKind, rect: ui::Rect) -> bool {
+        let rect = whole(rect);
+        let Some(glass) = &self.glass else { return false };
+        glass.begin_content(rect.w as u32, rect.h as u32);
+        self.draw_morph_real(kind, rect);
+        let Some(content) = self.glass.as_ref().and_then(|g| g.take_content())
+        else { return false };
+        match self.morph.as_mut() {
+            Some(m) if m.kind == kind => { m.content = content; true }
+            _ => false,
+        }
     }
 
     fn draw_morph_real(&mut self, kind: PopupKind, rect: ui::Rect) {

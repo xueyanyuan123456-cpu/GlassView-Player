@@ -857,16 +857,29 @@ impl GlassRenderer {
         self.draw_liquid_glass_knob(client, Rect::new(0.0, 0.0, d, d), d / 2.0, scale, opacity, lx, ly, true)
     }
 
-    /// Knob fallback when no backdrop yet (build-new 42):
-    /// never a white flash. Content capture (morph/dust) used
-    /// white(0.88), so knobs opened white then landed dark
-    /// glass; use a low-concentration grey close to the landed
-    /// glass instead. The rim stroke keeps the knob visible.
-    fn knob_fallback(&self) -> D2D1_COLOR_F {
+    /// Knob fallback when the shader pass is unavailable.
+    fn knob_fallback(&self) -> Option<D2D1_COLOR_F> {
+        // build-new 43: in the morph content layer draw NO knob
+        // fill at all. Any flat grey sat on top of the morph
+        // glass and flashed against the landed shader knob
+        // (interior colour jump at handoff). Transparent here
+        // lets the morph glass itself show through, which is
+        // the same shade() the real knob lands with; the rim
+        // stroke (drawn by callers in both layers) keeps the
+        // knob readable. Dust capture is not content_only, so
+        // particles still get the true shader knob.
         if self.content_only.get() {
-            color(0.20, 0.21, 0.24, 0.45)
+            None
         } else {
-            white(0.08)
+            Some(white(0.08))
+        }
+    }
+
+    /// Fill a knob whose shader pass was unavailable, honouring
+    /// the content-layer transparency above.
+    fn fill_knob_fallback(&self, cx: f32, cy: f32, kr: f32) {
+        if let Some(c) = self.knob_fallback() {
+            self.fill_circle(cx, cy, kr, c);
         }
     }
 
@@ -1508,11 +1521,11 @@ impl GlassRenderer {
         // Radius already grows on hover / drag (seek_knob_radius).
         self.fill_circle(knob_x, seek_cy + 2.0 * s, kr * 1.08, color(0.0, 0.0, 0.0, 0.38));
         if !self.glass_knob(bar, knob_x, seek_cy, kr, s, snap.glass_opacity) {
-            self.fill_circle(knob_x, seek_cy, kr, self.knob_fallback());
+            self.fill_knob_fallback(knob_x, seek_cy, kr);
         }
         self.stroke_rounded(
             Rect::new(knob_x - kr, seek_cy - kr, kr * 2.0, kr * 2.0),
-            kr, white(0.92), 1.3 * s);
+            kr, white(0.55), 1.3 * s);
         // Button row
         let btn_cy = c.play.y + c.play.h / 2.0;
         // Volume left: speaker glyph + thin track
@@ -2250,9 +2263,9 @@ impl GlassRenderer {
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
                     accent(0.90));
                 if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s, snap.glass_opacity) {
-                    self.fill_circle(track.x + track.w * frac, cy, 9.0 * s, self.knob_fallback());
+                    self.fill_knob_fallback(track.x + track.w * frac, cy, 9.0 * s);
                 }
-                self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.45), 1.0 * s);
+                self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.55), 1.0 * s);
                 self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
                 continue;
             }
@@ -2291,9 +2304,9 @@ impl GlassRenderer {
                 let ky = track.y + th / 2.0;
                 self.fill_circle(kx, ky + 1.5 * s, kr, color(0.0, 0.0, 0.0, 0.35));
                 if !self.glass_knob(client, kx, ky, kr, s, snap.glass_opacity) {
-                    self.fill_circle(kx, ky, kr, self.knob_fallback());
+                    self.fill_knob_fallback(kx, ky, kr);
                 }
-                self.stroke_rounded(Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, white(0.95), 1.1 * s);
+                self.stroke_rounded(Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, white(0.55), 1.1 * s);
                 continue;
             }
             if value == "›" || value == "‹" {
