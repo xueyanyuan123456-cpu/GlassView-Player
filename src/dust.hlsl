@@ -1,4 +1,4 @@
-// Menu close "dust": one quad per snapshot cell, position is a pure
+// Panel close "dust": one quad per snapshot cell, position is a pure
 // function of time (no per-particle state). Own motion formula.
 cbuffer Params : register(b0) {
     float2 canvas;   // overlay size, px
@@ -9,7 +9,7 @@ cbuffer Params : register(b0) {
     float time;      // seconds
     float scale;     // UI scale
     float radius;    // panel corner radius, px
-    float pad;
+    float duration;  // total effect duration, seconds
 };
 Texture2D snap : register(t0);
 SamplerState samp : register(s0);
@@ -35,9 +35,13 @@ VsOut VSMain(uint id : SV_VertexID) {
     float2 at = float2(p % cols, p / cols) * cell;
     float2 local = min(at + corner[id % 6u] * cell, size);
     float a = rnd(p * 3u), b = rnd(p * 3u + 1u), c = rnd(p * 3u + 2u);
-    // Left to right sweep with a ragged edge.
-    float start = (at.x / size.x) * 0.20 + c * 0.06;
-    float t = saturate((time - start) / 0.28);
+    // Left to right sweep with a ragged edge. At the 0.55s
+    // default ratio is 1 and this is build-new 20 exactly;
+    // other durations scale delay and motion together, so
+    // drift distance and particle count never change.
+    float ratio = duration / 0.55;
+    float start = ((at.x / size.x) * 0.20 + c * 0.06) * ratio;
+    float t = saturate((time - start) / (0.28 * ratio));
     float ease = t * t;
     float2 drift = float2(30.0 + 90.0 * a, -70.0 + 90.0 * b) * scale;
     drift.y -= 40.0 * scale * t;

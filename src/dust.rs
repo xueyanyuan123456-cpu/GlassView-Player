@@ -1,8 +1,8 @@
-//! Optional "dust" close effect for the right-click menu.
+//! Optional "dust" close effect for the right-click menu and settings.
 //!
 //! Runs on its own thread with its own D3D11 device and a click-through
 //! overlay window, so it never touches the player's render context. The
-//! menu pixels are copied from the screen right before it is hidden.
+//! panel pixels are copied from the screen right before it is hidden.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -24,13 +24,17 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const HLSL: &str = include_str!("dust.hlsl");
-const DURATION: f32 = 0.55;
+/// Build-new 20 total duration; other durations scale the
+/// sweep delay and per-particle motion proportionally.
+const BASE_DURATION: f32 = 0.55;
 const MAX_PARTICLES: f32 = 120_000.0;
 
 struct Job {
     pixels: Vec<u8>,
     rect: (i32, i32, i32, i32),
     scale: f32,
+    radius: f32,
+    duration: f32,
     generation: u64,
     shown: Sender<bool>,
 }
@@ -57,13 +61,18 @@ impl Dust {
     }
 
     /// Capture the screen rect and start the effect. Returns true once
-    /// the first frame covers it, so the caller can hide the real menu
+    /// the first frame covers it, so the caller can hide the real panel
     /// without a gap. False: fall back to the normal fade.
-    pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32) -> bool {
+    pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32, radius: f32, duration: f32) -> bool {
+        let duration = if duration.is_finite() {
+            duration.clamp(0.3, 2.0)
+        } else {
+            BASE_DURATION
+        };
         let Some(pixels) = capture(rect) else { return false };
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (shown, wait) = channel();
-        if self.jobs.send(Job { pixels, rect, scale, generation, shown }).is_err() {
+        if self.jobs.send(Job { pixels, rect, scale, radius, duration, generation, shown }).is_err() {
             return false;
         }
         let ok = wait.recv_timeout(Duration::from_millis(150)) == Ok(true);
@@ -119,7 +128,9 @@ struct Params {
     time: f32,
     scale: f32,
     radius: f32,
-    pad: f32,
+    // Occupies the former pad slot: cbuffer stays 48 bytes,
+    // three 16-byte rows, no packing change.
+    duration: f32,
 }
 
 struct Gpu {
@@ -247,8 +258,8 @@ impl Gpu {
                 columns,
                 time: 0.0,
                 scale: job.scale,
-                radius: 18.0 * job.scale,
-                pad: 0.0,
+                radius: job.radius,
+                duration: job.duration,
             };
             let c = &self.context;
             let mut start: Option<Instant> = None;
@@ -257,7 +268,7 @@ impl Gpu {
                 let mut pid = 0;
                 GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
                 if current.load(Ordering::SeqCst) != job.generation
-                    || time >= DURATION
+                    || time >= job.duration
                     || pid != GetCurrentProcessId() {
                     break;
                 }

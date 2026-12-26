@@ -258,11 +258,16 @@ pub const GLASS_SLIDER_ROW: usize = 1;
 pub const FROST_SLIDER_ROW: usize = 2;
 pub const GLASS_RESET_ROW: usize = 6;
 pub const GLASS_DUST_ROW: usize = 7;
+pub const GLASS_DUST_DURATION_ROW: usize = 8;
 pub const REFRACTION_SLIDER_ROW: usize = 3;
 pub const DISPERSION_SLIDER_ROW: usize = 4;
 pub const RENDER_SCALE_SLIDER_ROW: usize = 5;
 pub fn is_slider_row(row: usize) -> bool {
+    // Reset (6) and the dust toggle (7) sit between the glass
+    // sliders and the dust-duration slider (8); they are not
+    // sliders.
     (GLASS_SLIDER_ROW..=RENDER_SCALE_SLIDER_ROW).contains(&row)
+        || row == GLASS_DUST_DURATION_ROW
 }
 /// Backdrop texture rows for a render scale (build-new 10):
 /// sharp = window height * scale (native at 100%), blurred

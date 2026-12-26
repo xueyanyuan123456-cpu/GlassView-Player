@@ -1477,8 +1477,10 @@ impl App {
         let before = self.stats_open;
         if open && !before {
             // Mutual exclusion: opening stats closes the others.
-            self.close_menu();
-            self.set_settings_open(false, "stats open");
+            // A switch is not a user close: no dust, or it would
+            // start only to be cancelled by show_popup below.
+            self.close_menu_without_dust();
+            self.set_settings_open_without_dust(false, "stats open");
             if !self.ensure_popup(PopupKind::Stats) {
                 self.log(&format!("stats {before} -> {before} ({reason}: popup unavailable)"));
                 return;
@@ -1952,7 +1954,7 @@ impl App {
         // Native popups dismiss on resize/DPI change; keeping
         // the old rect would misalign drawing vs hit testing.
         if let Some(kind) = self.popup_open() {
-            self.close_popup(kind);
+            self.close_popup_without_dust(kind);
         }
         // Window size feeds the unified UI scale: fullscreen
         // and windowed share one size tier (ui::ui_scale).
@@ -2566,10 +2568,26 @@ impl App {
                 return false;
             }
         }
+        // Corner mask radius per panel: menu keeps build-new
+        // 20's 18 (the effect the user approved), settings
+        // uses its drawn 28 so corners do not capture the
+        // backdrop/sidebar behind the panel.
+        let radius = match kind {
+            PopupKind::Menu => 18.0 * self.scale,
+            PopupKind::Settings => 28.0 * self.scale,
+            PopupKind::Stats => return false,
+        };
+        let duration = if self.settings.dust_duration.is_finite() {
+            self.settings.dust_duration.clamp(0.3, 2.0) as f32
+        } else {
+            0.55
+        };
         let log = self.paths.logs.join("app.log");
         self.dust.get_or_insert_with(|| crate::dust::Dust::start(log)).play(
             (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
             self.scale,
+            radius,
+            duration,
         )
     }
 
@@ -2582,7 +2600,20 @@ impl App {
     /// past-deadline or foreground-lost exits hide at once, so
     /// pixels still cannot outlive logic beyond the animation).
     /// Stats stays a synchronous hide (keyboard surface).
+    /// User-initiated close: dust may play (menu/settings).
     fn close_popup(&mut self, kind: PopupKind) {
+        self.close_popup_inner(kind, true);
+    }
+
+    /// Switch/system close (mutual exclusion, resize, focus
+    /// loss, watchdog, app close): never dust. The panel still
+    /// gets the normal 280ms fade, and no screenshot is taken
+    /// for an effect the next popup would cancel anyway.
+    fn close_popup_without_dust(&mut self, kind: PopupKind) {
+        self.close_popup_inner(kind, false);
+    }
+
+    fn close_popup_inner(&mut self, kind: PopupKind, allow_dust: bool) {
         let was_open = match kind {
             PopupKind::Menu => self.menu_rect.take().is_some(),
             PopupKind::Settings => std::mem::replace(&mut self.settings_open, false),
@@ -2595,7 +2626,10 @@ impl App {
         if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
         }
-        let dusted = kind == PopupKind::Menu && self.settings.menu_dust && self.play_dust(kind);
+        let dusted = allow_dust
+            && matches!(kind, PopupKind::Menu | PopupKind::Settings)
+            && self.settings.menu_dust
+            && self.play_dust(kind);
         let animated = !dusted && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
@@ -2648,7 +2682,7 @@ impl App {
     fn open_menu(&mut self, x: i32, y: i32) {
         // Mutual exclusion, clean input state, hold-speed
         // restore: same hygiene as before.
-        self.set_settings_open(false, "menu open");
+        self.set_settings_open_without_dust(false, "menu open");
         self.set_stats_open(false, "menu open");
         self.press = None;
         self.pressed_hit = Hit::None;
@@ -2672,6 +2706,10 @@ impl App {
 
     fn close_menu(&mut self) {
         self.close_popup(PopupKind::Menu);
+    }
+
+    fn close_menu_without_dust(&mut self) {
+        self.close_popup_without_dust(PopupKind::Menu);
     }
 
     fn redraw_menu(&self) {
@@ -2705,7 +2743,11 @@ impl App {
             9 => ("exit", false),
             _ => ("unknown", false),
         };
-        if !keep_open {
+        if index == 7 {
+            // Menu -> settings is a popup switch, not a close:
+            // no dust flash before settings opens.
+            self.close_menu_without_dust();
+        } else if !keep_open {
             self.close_menu();
         }
         match index {
@@ -3093,7 +3135,7 @@ impl App {
         self.set_window_revealed(false, "focus lost");
         self.stop_autoscroll();
         if let Some(kind) = self.popup_open() {
-            self.close_popup(kind);
+            self.close_popup_without_dust(kind);
         }
         self.cancel_seek_preview();
         self.press = None;
@@ -3140,6 +3182,7 @@ impl App {
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
             menu_dust: self.settings.menu_dust,
+            dust_duration: self.settings.dust_duration,
             settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt,sel)| (*pg,*r,txt.as_str(),*sel)),
             control_autohide: self.settings.control_autohide,
             glass_refraction: self.settings.glass_refraction,
@@ -3923,10 +3966,20 @@ impl App {
     /// still flips synchronously, so clicks never lag.
     /// Every transition logs.
     fn set_settings_open(&mut self, open: bool, reason: &str) {
+        self.set_settings_open_inner(open, reason, true);
+    }
+
+    fn set_settings_open_without_dust(&mut self, open: bool, reason: &str) {
+        self.set_settings_open_inner(open, reason, false);
+    }
+
+    fn set_settings_open_inner(&mut self, open: bool, reason: &str, allow_dust: bool) {
         let before = self.settings_open;
         if open && !before {
-            // Mutual exclusion with menu + stats.
-            self.close_menu();
+            // Mutual exclusion with menu + stats. Opening
+            // settings is a switch: the menu it closes must
+            // not dust first.
+            self.close_menu_without_dust();
             self.set_stats_open(false, "settings open");
             if !self.ensure_popup(PopupKind::Settings) {
                 self.log(&format!("settings {before} -> {before} ({reason}: popup unavailable)"));
@@ -3940,7 +3993,7 @@ impl App {
             self.show_popup(PopupKind::Settings, self.layout.settings);
             self.redraw_settings();
         } else if !open && before {
-            self.close_popup(PopupKind::Settings);
+            self.close_popup_inner(PopupKind::Settings, allow_dust);
         }
         if before != self.settings_open {
             self.log(&format!("settings {before} -> {} ({reason})", self.settings_open));
@@ -4160,6 +4213,7 @@ impl App {
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
             (1,4)=>Some((0.0,100.0,s.glass_dispersion*100.0)),
             (1,5)=>Some((50.0,100.0,s.glass_render_scale*100.0)),
+            (1,8)=>Some((0.3,2.0,s.dust_duration)),
             (2,6)=>Some((160.0,1600.0,s.magnifier_size)),
             (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
             _=>None,
@@ -4237,6 +4291,7 @@ impl App {
                 (1,3)=>self.settings.glass_refraction=v/100.0,
                 (1,4)=>self.settings.glass_dispersion=v/100.0,
                 (1,5)=>{self.settings.glass_render_scale=v/100.0;self.refresh_backdrop_now();}
+                (1,8)=>self.settings.dust_duration=v,
                 (2,6)=>{self.settings.magnifier_size=v;self.sync_magnifier(true);}
                 (2,7)=>{self.settings.magnifier_zoom=v;}
                 _=>{}
@@ -4349,7 +4404,7 @@ impl App {
         if foreground_lost {
             if let Some(kind) = open {
                 self.log("popup watchdog: app not in foreground, closing");
-                self.close_popup(kind);
+                self.close_popup_without_dust(kind);
             }
             // A fading shell must never hang over another app.
             for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
@@ -4425,6 +4480,9 @@ impl App {
             ui::RENDER_SCALE_SLIDER_ROW => {
                 self.settings.glass_render_scale = 0.5 + 0.5 * f;
                 self.refresh_backdrop_now();
+            }
+            ui::GLASS_DUST_DURATION_ROW => {
+                self.settings.dust_duration = 0.3 + 1.7 * f;
             }
             _ => {}
         }
@@ -5623,7 +5681,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // build-new 17: close must never be swallowed by
                 // the modal gate; dismiss popup, then fall through
                 // to DefWindowProc which destroys the window.
-                app.close_popup(kind);
+                app.close_popup_without_dust(kind);
             }
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
@@ -5666,7 +5724,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // App deactivated (Alt-Tab/taskbar): popup must
                 // not linger (was swallowed here, leaving a
                 // TOPMOST ghost over other apps + frozen input).
-                app.close_popup(kind);
+                app.close_popup_without_dust(kind);
                 app.on_focus_lost();
                 return LRESULT(0);
             }
@@ -5677,7 +5735,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // activated.
                 let activating = HWND(lparam.0 as *mut c_void);
                 if app.popup_ref(kind).map(|p| p.hwnd) != Some(activating) {
-                    app.close_popup(kind);
+                    app.close_popup_without_dust(kind);
                 }
                 return LRESULT(0);
             }
@@ -5761,7 +5819,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.log(&format!("app active={}", wparam.0 != 0));
             if wparam.0 == 0 {
                 if let Some(kind) = app.popup_open() {
-                    app.close_popup(kind);
+                    app.close_popup_without_dust(kind);
                 }
                 app.on_focus_lost();
             }
@@ -6165,17 +6223,17 @@ unsafe extern "system" fn popup_wnd_proc(
             // clears the logical state first, so this only
             // fires on external loss.
             if GetCapture() != hwnd {
-                app.close_popup(kind);
+                app.close_popup_without_dust(kind);
             }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            app.close_popup(kind);
+            app.close_popup_without_dust(kind);
             LRESULT(0)
         }
         WM_ACTIVATEAPP => {
             if wparam.0 == 0 {
-                app.close_popup(kind);
+                app.close_popup_without_dust(kind);
             }
             LRESULT(0)
         }

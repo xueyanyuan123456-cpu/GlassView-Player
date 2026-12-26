@@ -171,8 +171,13 @@ pub struct Settings {
     pub glass_render_scale: f64,
     /// Sidebar stays on screen regardless of auto-hide.
     pub sidebar_pinned: bool,
-    /// Right-click menu closes as drifting dust instead of fading.
+    /// Right-click menu / settings close as drifting dust instead
+    /// of fading. Field name kept from build-new 20 for config
+    /// compatibility.
     pub menu_dust: bool,
+    /// Total dust close duration in seconds, 0.3..=2.0
+    /// (build-new 21; 0.55 reproduces build-new 20 exactly).
+    pub dust_duration: f64,
     /// Control-bar auto-hide mode (build-new 5): UI hides and
     /// only reappears while the pointer is at the bottom of
     /// the client area. Toggled by the eye button left of the
@@ -229,6 +234,7 @@ impl Default for Settings {
             glass_render_scale: 0.5,
             sidebar_pinned: false,
             menu_dust: false,
+            dust_duration: 0.55,
             control_autohide: false,
             window_x: 0,
             window_y: 0,
@@ -379,6 +385,9 @@ impl Settings {
         self.magnifier_zoom = if self.magnifier_zoom.is_finite() {
             self.magnifier_zoom.clamp(1.5, 4.0)
         } else { 2.0 };
+        self.dust_duration = if self.dust_duration.is_finite() {
+            self.dust_duration.clamp(0.3, 2.0)
+        } else { 0.55 };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
@@ -489,6 +498,18 @@ mod tests {
         assert_eq!((d.magnifier_size, d.magnifier_zoom), (360.0, 2.0));
         let s = Settings { magnifier_size: 99999.0, magnifier_zoom: f64::NAN, ..d }.sanitized();
         assert_eq!((s.magnifier_size, s.magnifier_zoom), (1600.0, 2.0));
+    }
+
+    #[test]
+    fn dust_duration_default_clamp_and_old_config() {
+        assert_eq!(Settings::default().dust_duration, 0.55);
+        assert_eq!(Settings { dust_duration: 0.1, ..Settings::default() }.sanitized().dust_duration, 0.3);
+        assert_eq!(Settings { dust_duration: 9.0, ..Settings::default() }.sanitized().dust_duration, 2.0);
+        assert_eq!(Settings { dust_duration: f64::NAN, ..Settings::default() }.sanitized().dust_duration, 0.55);
+        // Old config: menu_dust present, dust_duration absent.
+        let old: Settings = serde_json::from_str(r#"{"menu_dust":true}"#).unwrap();
+        assert!(old.menu_dust);
+        assert_eq!(old.sanitized().dust_duration, 0.55);
     }
 
     #[test]
