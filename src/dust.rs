@@ -10,6 +10,7 @@
 //! no video background) from the caller.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,11 +54,25 @@ struct Job {
     reverse: bool,
     generation: u64,
     shown: Sender<bool>,
+    /// build-new 34 hosted mode: composition swap chain
+    /// (raw COM pointer, ownership transferred) created on
+    /// this thread's device but mounted by the UI thread as
+    /// a visual in the MAIN window's DComp tree, so particles
+    /// and panel share one composition clock. None = legacy
+    /// topmost overlay window. Epoch guards against the
+    /// device having been rebuilt since chain creation.
+    host: Option<(usize, u64)>,
 }
 
 pub struct Dust {
     jobs: Sender<Job>,
     generation: Arc<AtomicU64>,
+    /// Worker device + factory, published once the worker
+    /// prewarms (build-new 34: UI thread creates hosted
+    /// swap chains on the worker's OWN device, never the
+    /// player's device; build-new 26 isolation kept).
+    device: Arc<Mutex<Option<(ID3D11Device, IDXGIFactory2)>>>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl Dust {
@@ -65,10 +80,37 @@ impl Dust {
         let (jobs, inbox) = channel::<Job>();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
+        let device = Arc::new(Mutex::new(None));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let (dev, ep) = (device.clone(), epoch.clone());
         let _ = std::thread::Builder::new()
             .name("glassview-dust".into())
-            .spawn(move || worker(inbox, current, log));
-        Self { jobs, generation }
+            .spawn(move || worker(inbox, current, log, dev, ep));
+        Self { jobs, generation, device, epoch }
+    }
+
+    /// Create a composition swap chain on the worker device
+    /// for hosted mode. Returns raw COM pointer (ownership
+    /// to caller, then to the job) + device epoch. None
+    /// until prewarm finishes or after device loss.
+    pub fn create_chain(&self, w: u32, h: u32) -> Option<(usize, u64)> {
+        let guard = self.device.lock().ok()?;
+        let (device, factory) = guard.as_ref()?;
+        let chain = unsafe {
+            factory.CreateSwapChainForComposition(device,
+                &DXGI_SWAP_CHAIN_DESC1 {
+                    Width: w, Height: h,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                }, None).ok()?
+        };
+        Some((chain.into_raw() as usize, self.epoch.load(Ordering::SeqCst)))
     }
 
     /// Stop whatever is on screen.
@@ -79,9 +121,9 @@ impl Dust {
     /// Capture the screen rect and start the effect. Returns true once
     /// the first frame covers it, so the caller can hide the real panel
     /// without a gap. False: fall back to the normal fade.
-    pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32, radius: f32, duration: f32) -> bool {
-        let Some(pixels) = capture(rect) else { return false };
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, false)
+    pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32, radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
+        let Some(pixels) = capture(rect) else { release_host(host); return false };
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, false, host)
     }
 
     /// Assemble (open) from a screen capture of the rect
@@ -90,21 +132,22 @@ impl Dust {
     /// Corner mask cuts the background; glass translucency
     /// carries frozen backdrop pixels like the close path.
     pub fn play_reverse(&self, rect: (i32, i32, i32, i32), scale: f32,
-                        radius: f32, duration: f32) -> bool {
-        let Some(pixels) = capture(rect) else { return false };
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, true)
+                        radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
+        let Some(pixels) = capture(rect) else { release_host(host); return false };
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, host)
     }
 
     /// Assemble (open): caller supplies premultiplied BGRA panel
     /// pixels rendered offscreen, sized exactly to `rect`.
     /// Returns true once the first frame is on screen.
     pub fn play_pixels(&self, pixels: Vec<u8>, rect: (i32, i32, i32, i32),
-                       scale: f32, radius: f32, duration: f32) -> bool {
+                       scale: f32, radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
         let (_, _, w, h) = rect;
         if w < 1 || h < 1 || pixels.len() != (w * h * 4) as usize {
+            release_host(host);
             return false;
         }
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, true)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, host)
     }
 
 
@@ -115,18 +158,20 @@ impl Dust {
                      published: Arc<AtomicUsize>,
                      rect: (i32, i32, i32, i32),
                      scale: f32, radius: f32, duration: f32,
-                     reverse: bool) -> bool {
+                     reverse: bool, host: Option<(usize, u64)>) -> bool {
         let (_, _, w, h) = rect;
         if w < 1 || h < 1 {
             close_handles(handles);
+            release_host(host);
             return false;
         }
         self.submit(Source::Live { handles, published },
-                    rect, scale, radius, duration, reverse)
+                    rect, scale, radius, duration, reverse, host)
     }
 
     fn submit(&self, source: Source, rect: (i32, i32, i32, i32),
-              scale: f32, radius: f32, duration: f32, reverse: bool) -> bool {
+              scale: f32, radius: f32, duration: f32, reverse: bool,
+              host: Option<(usize, u64)>) -> bool {
         let duration = if duration.is_finite() {
             duration.clamp(0.3, 2.0)
         } else {
@@ -135,11 +180,12 @@ impl Dust {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (shown, wait) = channel();
         if let Err(e) = self.jobs.send(Job {
-            source, rect, scale, radius, duration, reverse, generation, shown,
+            source, rect, scale, radius, duration, reverse, generation, shown, host,
         }) {
             if let Source::Live { handles, .. } = e.0.source {
                 close_handles(handles);
             }
+            release_host(e.0.host);
             return false;
         }
         let ok = wait.recv_timeout(Duration::from_millis(150)) == Ok(true);
@@ -147,6 +193,12 @@ impl Dust {
             self.cancel();
         }
         ok
+    }
+}
+
+fn release_host(host: Option<(usize, u64)>) {
+    if let Some((raw, _)) = host {
+        unsafe { drop(IDXGISwapChain1::from_raw(raw as *mut _)); }
     }
 }
 
@@ -293,26 +345,40 @@ impl Gpu {
         }
     }
 
-    fn run(&self, hwnd: HWND, job: &Job, canvas: (u32, u32), margin: i32,
-           current: &AtomicU64) -> Option<()> {
+    fn run(&self, hwnd: Option<HWND>, job: &Job, canvas: (u32, u32), margin: i32,
+           current: &AtomicU64) -> Result<(), String> {
         let (_, _, w, h) = job.rect;
         unsafe {
-            let chain = self.factory.CreateSwapChainForComposition(&self.device,
-                &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: canvas.0,
-                    Height: canvas.1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    ..Default::default()
-                }, None).ok()?;
-            let target = self.dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
-            let visual = self.dcomp.CreateVisual().ok()?;
-            visual.SetContent(&chain).ok()?;
-            target.SetRoot(&visual).ok()?;
+            // Hosted (build-new 34): chain created on this
+            // device by the UI thread, already mounted as a
+            // visual in the main window tree. Legacy: own
+            // topmost overlay window + own DComp target.
+            let (chain, _target, _visual) = match job.host {
+                Some((raw, _)) => (IDXGISwapChain1::from_raw(raw as *mut _), None, None),
+                None => {
+                    let chain = self.factory.CreateSwapChainForComposition(&self.device,
+                        &DXGI_SWAP_CHAIN_DESC1 {
+                            Width: canvas.0,
+                            Height: canvas.1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                            BufferCount: 2,
+                            Scaling: DXGI_SCALING_STRETCH,
+                            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                            ..Default::default()
+                        }, None).map_err(|e| format!("chain: {e}"))?;
+                    let hwnd = hwnd.ok_or("no overlay hwnd")?;
+                    let target = self.dcomp.CreateTargetForHwnd(hwnd, true)
+                        .map_err(|e| format!("target: {e}"))?;
+                    let visual = self.dcomp.CreateVisual()
+                        .map_err(|e| format!("visual: {e}"))?;
+                    visual.SetContent(&chain).map_err(|e| format!("content: {e}"))?;
+                    target.SetRoot(&visual).map_err(|e| format!("root: {e}"))?;
+                    (chain, Some(target), Some(visual))
+                }
+            };
 
             // Static: upload once. Live: open the writer's
             // shared textures on THIS device. Build-new 28:
@@ -352,26 +418,26 @@ impl Gpu {
                         pSysMem: pixels.as_ptr() as *const _,
                         SysMemPitch: w as u32 * 4,
                         SysMemSlicePitch: 0,
-                    }), Some(&mut texture)).ok()?;
+                    }), Some(&mut texture)).map_err(|e| format!("static tex: {e}"))?;
                     let mut view = None;
                     self.device.CreateShaderResourceView(
-                        &texture?, None, Some(&mut view)).ok()?;
-                    Views::Static(view?)
+                        &texture.ok_or("static tex empty")?, None, Some(&mut view)).map_err(|e| format!("static view: {e}"))?;
+                    Views::Static(view.ok_or("static view empty")?)
                 }
                 Source::Live { handles, published } => {
-                    let device1: ID3D11Device1 = self.device.cast().ok()?;
+                    let device1: ID3D11Device1 = self.device.cast().map_err(|e| format!("device1: {e}"))?;
                     let mut opened = Vec::new();
                     for &h in handles {
                         let handle = windows::Win32::Foundation::HANDLE(h as *mut _);
                         let tex: std::result::Result<ID3D11Texture2D, _> =
                             device1.OpenSharedResource1(handle);
                         let _ = windows::Win32::Foundation::CloseHandle(handle);
-                        let tex = tex.ok()?;
-                        let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
+                        let tex = tex.map_err(|e| format!("open shared: {e}"))?;
+                        let mutex: IDXGIKeyedMutex = tex.cast().map_err(|e| format!("mutex: {e}"))?;
                         opened.push((tex, mutex));
                     }
                     let [(t0, m0), (t1, m1)] =
-                        <[_; 2]>::try_from(opened).ok()?;
+                        <[_; 2]>::try_from(opened).map_err(|_| "shared slots")?;
                     // Private copy target on this device; the
                     // shader only ever samples this texture.
                     let mut private_tex = None;
@@ -385,16 +451,16 @@ impl Gpu {
                         Usage: D3D11_USAGE_DEFAULT,
                         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                         ..Default::default()
-                    }, None, Some(&mut private_tex)).ok()?;
-                    let private_tex = private_tex?;
+                    }, None, Some(&mut private_tex)).map_err(|e| format!("private tex: {e}"))?;
+                    let private_tex = private_tex.ok_or("private tex empty")?;
                     let mut private_view = None;
                     self.device.CreateShaderResourceView(
-                        &private_tex, None, Some(&mut private_view)).ok()?;
+                        &private_tex, None, Some(&mut private_view)).map_err(|e| format!("private view: {e}"))?;
                     Views::Live {
                         textures: [t0, t1], mutexes: [m0, m1],
                         published: published.clone(),
                         private_tex,
-                        private_view: private_view?,
+                        private_view: private_view.ok_or("private view empty")?,
                         copied_generation: None,
                     }
                 }
@@ -414,7 +480,7 @@ impl Gpu {
                 radius: job.radius,
                 duration: job.duration,
                 reverse: if job.reverse { 1.0 } else { 0.0 },
-                _pad: [0.0; 3],
+                _pad: [if job.host.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
             };
             let c = &self.context;
             let mut start: Option<Instant> = None;
@@ -439,8 +505,24 @@ impl Gpu {
                     let generation = published.load(Ordering::Acquire);
                     if *copied_generation != Some(generation) {
                         let slot = generation % 2;
-                        if mutexes[slot].AcquireSync(1, 4).is_err() {
-                            if start.is_none() { return None; }
+                        // First frame: retry briefly instead of
+                        // failing the whole overlay open when
+                        // the writer is mid-publish (build-new
+                        // 34: repeated overlay-open failures in
+                        // the 33 log had no recorded reason).
+                        let mut acquired = false;
+                        for _ in 0..20 {
+                            if mutexes[slot].AcquireSync(1, 4).is_ok() {
+                                acquired = true;
+                                break;
+                            }
+                            if start.is_some() { break; }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        if !acquired {
+                            if start.is_none() {
+                                return Err("acquire shared slot".into());
+                            }
                             std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
@@ -459,10 +541,10 @@ impl Gpu {
                 }
                 params.time = time;
                 c.UpdateSubresource(&self.constants, 0, None, &params as *const _ as *const _, 0, 0);
-                let back: ID3D11Texture2D = chain.GetBuffer(0).ok()?;
+                let back: ID3D11Texture2D = chain.GetBuffer(0).map_err(|e| format!("back buffer: {e}"))?;
                 let mut rtv = None;
-                self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).ok()?;
-                let rtv = rtv?;
+                self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(|e| format!("rtv: {e}"))?;
+                let rtv = rtv.ok_or("rtv empty")?;
                 c.ClearState();
                 c.ClearRenderTargetView(&rtv, &[0.0; 4]);
                 c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -490,11 +572,13 @@ impl Gpu {
                 // No mutex is held here any more (build-new 28):
                 // the shared slot was released right after the
                 // private copy above.
-                chain.Present(1, DXGI_PRESENT(0)).ok().ok()?;
+                chain.Present(1, DXGI_PRESENT(0)).ok().map_err(|e| format!("present: {e}"))?;
                 if start.is_none() {
-                    self.dcomp.Commit().ok()?;
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    let _ = DwmFlush();
+                    if let Some(hwnd) = hwnd {
+                        self.dcomp.Commit().map_err(|e| format!("commit: {e}"))?;
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let _ = DwmFlush();
+                    }
                     let _ = job.shown.send(true);
                     start = Some(Instant::now());
                 }
@@ -505,7 +589,7 @@ impl Gpu {
             }
             c.ClearState();
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -515,7 +599,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32,
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf) {
+fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf,
+          shared_device: Arc<Mutex<Option<(ID3D11Device, IDXGIFactory2)>>>,
+          epoch: Arc<AtomicU64>) {
     let class = w!("GlassViewDust");
     let instance = unsafe { GetModuleHandleW(None) }.map(|m| m.into()).unwrap_or_default();
     unsafe {
@@ -526,38 +612,98 @@ fn worker(inbox: Receiver<Job>, current: Arc<AtomicU64>, log: std::path::PathBuf
             ..Default::default()
         });
     }
-    let mut gpu = None;
-    while let Ok(job) = inbox.recv() {
+    // Prewarm (build-new 34): device + shader compile at
+    // thread start, not on the first job. First-job compile
+    // blew the 150 ms shown wait and logged overlay-open
+    // failures with static fallback behind it.
+    let mut gpu = Gpu::new();
+    if let Some(g) = &gpu {
+        if let Ok(mut slot) = shared_device.lock() {
+            *slot = Some((g.device.clone(), g.factory.clone()));
+        }
+    }
+    while let Ok(mut job) = inbox.recv() {
+        // Drain superseded jobs: only the latest counts.
+        // A stale job ahead in the queue made the live job
+        // miss its shown deadline (overlay open failed),
+        // then the static fallback queued behind both.
+        while let Ok(next) = inbox.try_recv() {
+            let _ = job.shown.send(false);
+            if let Source::Live { handles, .. } = job.source {
+                close_handles(handles);
+            }
+            release_host(job.host);
+            job = next;
+        }
         if gpu.is_none() {
             gpu = Gpu::new();
+            epoch.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut slot) = shared_device.lock() {
+                *slot = gpu.as_ref().map(|g| (g.device.clone(), g.factory.clone()));
+            }
         }
         let Some(g) = gpu.as_ref() else {
             crate::glass::append_log(&log, "dust failed: no GPU device or shader");
             let _ = job.shown.send(false);
+            if let Source::Live { handles, .. } = job.source {
+                close_handles(handles);
+            }
+            release_host(job.host);
             continue;
         };
+        if let Some((_, job_epoch)) = job.host {
+            if job_epoch != epoch.load(Ordering::SeqCst) {
+                crate::glass::append_log(&log, "dust hosted: device epoch changed, fallback");
+                let _ = job.shown.send(false);
+                if let Source::Live { handles, .. } = job.source {
+                    close_handles(handles);
+                }
+                release_host(job.host);
+                continue;
+            }
+        }
         let (x, y, w, h) = job.rect;
         let margin = (200.0 * job.scale) as i32;
         let canvas = ((w + margin * 2) as u32, (h + margin * 2) as u32);
-        let window = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
-                    | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-                class, w!(""), WS_POPUP,
-                x - margin, y - margin, canvas.0 as i32, canvas.1 as i32,
-                None, None, Some(instance), None,
-            )
+        // Hosted jobs render into the mounted chain, no window.
+        let window = if job.host.is_some() {
+            None
+        } else {
+            match unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+                        | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                    class, w!(""), WS_POPUP,
+                    x - margin, y - margin, canvas.0 as i32, canvas.1 as i32,
+                    None, None, Some(instance), None,
+                )
+            } {
+                Ok(hwnd) => {
+                    unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA); }
+                    Some(hwnd)
+                }
+                Err(e) => {
+                    crate::glass::append_log(&log, &format!("dust overlay window failed: {e}"));
+                    let _ = job.shown.send(false);
+                    if let Source::Live { handles, .. } = job.source {
+                        close_handles(handles);
+                    }
+                    continue;
+                }
+            }
         };
-        let Ok(hwnd) = window else {
+        if let Err(reason) = g.run(window, &job, canvas, margin, &current) {
+            crate::glass::append_log(&log,
+                &format!("dust failed while drawing: {reason}"));
             let _ = job.shown.send(false);
-            continue;
-        };
-        unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA); }
-        if g.run(hwnd, &job, canvas, margin, &current).is_none() {
-            crate::glass::append_log(&log, "dust failed while drawing");
             gpu = None; // device may be lost: rebuild next time
+            if let Ok(mut slot) = shared_device.lock() {
+                *slot = None;
+            }
         }
-        unsafe { let _ = DestroyWindow(hwnd); }
+        if let Some(hwnd) = window {
+            unsafe { let _ = DestroyWindow(hwnd); }
+        }
     }
 }
 

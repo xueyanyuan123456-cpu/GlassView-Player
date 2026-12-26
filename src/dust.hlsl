@@ -67,7 +67,7 @@ VsOut VSMain(uint id : SV_VertexID) {
     // the last 120 ms while the real panel fades in under
     // them (DUST_HANDOFF_MS in app.rs), so the two layers
     // never stack at full brightness.
-    if (reverse > 0.5) {
+    if (reverse > 0.5 && pad.x < 0.5) {
         o.alpha *= 1.0 - smoothstep(duration - 0.12, duration, time);
     }
     return o;

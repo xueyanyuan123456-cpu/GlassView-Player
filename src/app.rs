@@ -263,7 +263,7 @@ struct App {
     swap_chain: IDXGISwapChain1,
     dcomp_device: DcompDevice,
     _dcomp_target: IDCompositionTarget,
-    _root_visual: IDCompositionVisual,
+    root_visual: IDCompositionVisual,
     _video_visual: IDCompositionVisual,
     glass: Option<GlassRenderer>,
     panel_control: Option<Panel>,
@@ -340,6 +340,11 @@ struct App {
     /// (panel invisible until particles land).
     float_dust_until: [Option<Instant>; 2],
     dust_live: Option<DustLive>,
+    /// build-new 34 hosted dust visual in the main tree +
+    /// removal deadline. Particles render on their own
+    /// device into a chain mounted here, sharing the main
+    /// composition clock with the panels (handoff flash).
+    dust_host: Option<(IDCompositionVisual, Instant)>,
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -881,7 +886,7 @@ impl App {
             swap_chain,
             dcomp_device,
             _dcomp_target: dcomp_target,
-            _root_visual: root_visual,
+            root_visual,
             _video_visual: video_visual,
             glass,
             panel_magnifier,
@@ -914,6 +919,7 @@ impl App {
             settings_btn_revealed: false,
             float_dust_until: [None, None],
             dust_live: None,
+            dust_host: None,
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
             slider_drag: None,
@@ -974,7 +980,7 @@ impl App {
             thumb_bytes: 0,
             thumb_failed: std::collections::HashMap::new(),
             mpv_log_lines: 0,
-            dust: None,
+            dust: Some(crate::dust::Dust::start(paths.logs.join("app.log"))),
             thumb_worker: None,
             thumb_window_key: None,
             fullscreen: false,
@@ -2845,6 +2851,115 @@ impl App {
         }
     }
 
+    /// build-new 34: mount the particle chain as a visual
+    /// on top of the main window tree. The chain is created
+    /// on the dust worker's OWN device (isolation kept);
+    /// only its presentation joins the main composition
+    /// clock. Margin overflow clips at the window edge,
+    /// unlike the legacy screen-wide overlay. None = caller
+    /// uses the legacy overlay window unchanged.
+    fn mount_dust_host(&mut self, rect: ui::Rect, duration: f32)
+        -> Option<(usize, u64)> {
+        self.unmount_dust_host();
+        let log = self.paths.logs.join("app.log");
+        let dust = self.dust.get_or_insert_with(|| crate::dust::Dust::start(log));
+        let margin = (200.0 * self.scale) as i32;
+        let canvas = ((rect.w.round() as i32 + margin * 2).max(2) as u32,
+                      (rect.h.round() as i32 + margin * 2).max(2) as u32);
+        let (raw, epoch) = dust.create_chain(canvas.0, canvas.1)?;
+        let visual = match self.dcomp_device.create_visual() {
+            Ok(v) => v,
+            Err(e) => {
+                self.log(&format!("dust host visual failed: {e}, overlay fallback"));
+                unsafe { drop(IDXGISwapChain1::from_raw(raw as *mut _)); }
+                return None;
+            }
+        };
+        let mounted = unsafe {
+            let chain = IDXGISwapChain1::from_raw(raw as *mut _);
+            let ok = visual.SetContent(&chain).is_ok()
+                && visual.SetOffsetX2(rect.x.round() - margin as f32).is_ok()
+                && visual.SetOffsetY2(rect.y.round() - margin as f32).is_ok()
+                && self.root_visual.AddVisual(&visual, false, None).is_ok();
+            let _ = chain.into_raw();
+            ok
+        };
+        if !mounted {
+            self.log("dust host mount failed, overlay fallback");
+            unsafe { drop(IDXGISwapChain1::from_raw(raw as *mut _)); }
+            return None;
+        }
+        self.dust_host = Some((visual,
+            Instant::now() + std::time::Duration::from_secs_f32(duration + 0.02)));
+        self.commit_dcomp("dust host mount");
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        Some((raw, epoch))
+    }
+
+    fn unmount_dust_host(&mut self) {
+        if let Some((visual, _)) = self.dust_host.take() {
+            unsafe { let _ = self.root_visual.RemoveVisual(&visual); }
+            self.commit_dcomp("dust host unmount");
+        }
+    }
+
+    /// Static-pixel dust with hosted mount, legacy overlay
+    /// retry on failure (pixels cloned only when hosted).
+    fn dust_play_pixels(&mut self, pixels: Vec<u8>, rect: ui::Rect,
+                        radius: f32, duration: f32) -> bool {
+        let mut origin = windows::Win32::Foundation::POINT {
+            x: rect.x.round() as i32, y: rect.y.round() as i32,
+        };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let screen = (origin.x, origin.y,
+                      rect.w.round() as i32, rect.h.round() as i32);
+        let host = self.mount_dust_host(rect, duration);
+        let retry = if host.is_some() { Some(pixels.clone()) } else { None };
+        let log = self.paths.logs.join("app.log");
+        let ok = self.dust
+            .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
+            .play_pixels(pixels, screen, self.scale, radius, duration, host);
+        if ok { return true; }
+        self.unmount_dust_host();
+        match retry {
+            Some(pixels) => self.dust
+                .get_or_insert_with(|| crate::dust::Dust::start(log))
+                .play_pixels(pixels, screen, self.scale, radius, duration, None),
+            None => false,
+        }
+    }
+
+    /// Screenshot-capture dust (close dissolve / assemble
+    /// fallback) with hosted mount, legacy retry on failure.
+    fn dust_play_capture(&mut self, rect: ui::Rect, radius: f32,
+                         duration: f32, reverse: bool) -> bool {
+        let mut origin = windows::Win32::Foundation::POINT {
+            x: rect.x.round() as i32, y: rect.y.round() as i32,
+        };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let screen = (origin.x, origin.y,
+                      rect.w.round() as i32, rect.h.round() as i32);
+        let host = self.mount_dust_host(rect, duration);
+        let log = self.paths.logs.join("app.log");
+        let dust = self.dust
+            .get_or_insert_with(|| crate::dust::Dust::start(log.clone()));
+        let ok = if reverse {
+            dust.play_reverse(screen, self.scale, radius, duration, host)
+        } else {
+            dust.play(screen, self.scale, radius, duration, host)
+        };
+        if ok { return true; }
+        self.unmount_dust_host();
+        if host.is_none() { return false; }
+        let dust = self.dust
+            .get_or_insert_with(|| crate::dust::Dust::start(log));
+        if reverse {
+            dust.play_reverse(screen, self.scale, radius, duration, None)
+        } else {
+            dust.play(screen, self.scale, radius, duration, None)
+        }
+    }
+
     /// build-new 27 live shared-texture dust. False = caller
     /// falls back to build-new 25 static capture; video and
     /// buttons are never touched by a failure here.
@@ -2868,11 +2983,15 @@ impl App {
         };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let log = self.paths.logs.join("app.log");
+        let host = self.mount_dust_host(rect, duration);
         let ok = self.dust
             .get_or_insert_with(|| crate::dust::Dust::start(log))
             .play_live(live.handles, live.published,
                        (origin.x, origin.y, w as i32, h as i32),
-                       self.scale, radius, duration, reverse);
+                       self.scale, radius, duration, reverse, host);
+        if !ok {
+            self.unmount_dust_host();
+        }
         if ok {
             self.dust_live = Some(DustLive {
                 surface, rect,
@@ -2911,6 +3030,7 @@ impl App {
 
     fn cancel_dust(&mut self) {
         if let Some(dust) = &self.dust { dust.cancel(); }
+        self.unmount_dust_host();
         self.dust_live = None;
         if let Some(glass) = &self.glass { glass.end_live(); }
     }
@@ -2983,27 +3103,14 @@ impl App {
             }
             self.commit_dcomp("popup assemble screenshot fallback");
             let duration = self.dust_duration_s();
-            let log = self.paths.logs.join("app.log");
-            let ok = self.dust
-                .get_or_insert_with(|| crate::dust::Dust::start(log))
-                .play_reverse(
-                    (origin.x, origin.y,
-                     rect.w.round() as i32, rect.h.round() as i32),
-                    self.scale, radius, duration);
+            let ok = self.dust_play_capture(rect, radius, duration, true);
             self.log(&format!(
                 "dust assemble screenshot fallback kind={} ok={ok}", kind.name()));
             return if ok { Some(duration) } else { None };
         };
-        let mut origin = windows::Win32::Foundation::POINT {
-            x: rect.x.round() as i32,
-            y: rect.y.round() as i32,
-        };
-        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let _ = (w, h);
         let duration = self.dust_duration_s();
-        let log = self.paths.logs.join("app.log");
-        let ok = self.dust.get_or_insert_with(|| crate::dust::Dust::start(log))
-            .play_pixels(pixels, (origin.x, origin.y, w as i32, h as i32),
-                         self.scale, radius, duration);
+        let ok = self.dust_play_pixels(pixels, rect, radius, duration);
         if ok { Some(duration) } else { None }
     }
 
@@ -3040,13 +3147,13 @@ impl App {
                 return true;
             }
         }
-        let log = self.paths.logs.join("app.log");
-        self.dust.get_or_insert_with(|| crate::dust::Dust::start(log)).play(
-            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
-            self.scale,
-            radius,
-            duration,
-        )
+        let mut origin = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+        let client_rect = ui::Rect::new(
+            (rect.left - origin.x) as f32, (rect.top - origin.y) as f32,
+            (rect.right - rect.left) as f32,
+            (rect.bottom - rect.top) as f32);
+        self.dust_play_capture(client_rect, radius, duration, false)
     }
 
     /// build-new 18: menu/settings close with the reverse of
@@ -4400,17 +4507,10 @@ impl App {
                         _ => None,
                     }
                 };
-                if let Some((w, h, pixels)) = captured {
-                    let mut origin = windows::Win32::Foundation::POINT {
-                        x: rect.x.round() as i32,
-                        y: rect.y.round() as i32,
-                    };
-                    unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
+                if let Some((_w, _h, pixels)) = captured {
                     let duration = self.dust_duration_s();
-                    assembled = self.dust
-                        .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
-                        .play_pixels(pixels, (origin.x, origin.y, w as i32, h as i32),
-                                     self.scale, rect.h / 2.0, duration);
+                    assembled = self.dust_play_pixels(
+                        pixels, rect, rect.h / 2.0, duration);
                     if assembled {
                         self.float_dust_until[which] = Some(
                             Instant::now()
@@ -4468,17 +4568,9 @@ impl App {
             }
             if dust_mode && !dissolved {
                 // Screenshot the on-screen button, particles fly out.
-                let mut origin = windows::Win32::Foundation::POINT {
-                    x: rect.x.round() as i32,
-                    y: rect.y.round() as i32,
-                };
-                unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
                 let duration = self.dust_duration_s();
-                dissolved = self.dust
-                    .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
-                    .play((origin.x, origin.y,
-                           rect.w.round() as i32, rect.h.round() as i32),
-                          self.scale, rect.h / 2.0, duration);
+                dissolved = self.dust_play_capture(
+                    rect, rect.h / 2.0, duration, false);
             }
             let panel = if which == 0 {
                 &self.panel_favorite
@@ -4565,16 +4657,9 @@ impl App {
                 } else {
                     None
                 };
-                if let Some((w, h, pixels)) = captured {
-                    let mut origin = windows::Win32::Foundation::POINT {
-                        x: union.x as i32, y: union.y as i32,
-                    };
-                    unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
-                    assembled = self.dust
-                        .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
-                        .play_pixels(pixels,
-                            (origin.x, origin.y, w as i32, h as i32),
-                            self.scale, radius, duration);
+                if let Some((_w, _h, pixels)) = captured {
+                    assembled = self.dust_play_pixels(
+                        pixels, union, radius, duration);
                     if assembled {
                         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     }
@@ -6200,11 +6285,13 @@ impl App {
         if self.popup_open().is_some() {
             return;
         }
-        let over_float = (self.favorite_on_screen()
-                && self.layout.favorite_btn.contains(x as f32, y as f32))
-            || (self.settings_btn_on_screen()
-                && self.layout.settings_btn.contains(x as f32, y as f32));
-        if !(self.settings.control_autohide && over_float && !self.ui_visible) {
+        // build-new 34: eye mode wheel never wakes the suite.
+        // Each notch used to show_ui, then the position rule
+        // hid it again, so continuous scrolling flickered the
+        // whole UI (float dust made it obvious in 31). Volume /
+        // sidebar / magnifier / float-resize below still run.
+        // Seconds mode keeps wake + timer re-arm.
+        if !self.settings.control_autohide {
             self.show_ui();
         }
         if self.settings_btn_on_screen()
@@ -6692,6 +6779,11 @@ impl App {
         if self.dust_live.is_some() {
             active = true;
             self.tick_dust_live();
+        }
+        if matches!(&self.dust_host, Some((_, until)) if Instant::now() >= *until) {
+            self.unmount_dust_host();
+        } else if self.dust_host.is_some() {
+            active = true;
         }
         // Popup dust handoff on the same 16 ms cadence as
         // the float buttons (build-new 29).
