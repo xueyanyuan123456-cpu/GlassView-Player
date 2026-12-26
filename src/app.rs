@@ -4682,6 +4682,9 @@ impl App {
     /// build-new 37 Apple elastic pop: spring scale overshoot
     /// on reveal, shrink on hide, interruptible via retarget
     /// (position + velocity preserved, morph.rs language).
+    /// build-new 46: float buttons run at twice the speed of
+    /// the other Apple animations (response halved); popup
+    /// morph and settings page spring keep the slider value.
     fn animate_float_pop(&mut self, which: usize, revealed: bool) {
         self.float_dust_until[which] = None;
         if revealed { self.restore_cursor(); }
@@ -4690,7 +4693,7 @@ impl App {
             pop.last = Instant::now();
         } else {
             self.float_pop[which] = Some(FloatPop {
-                motion: MorphMotion::new(revealed, self.settings.apple_anim_duration as f32),
+                motion: MorphMotion::new(revealed, self.settings.apple_anim_duration as f32 * 0.5),
                 last: Instant::now(),
             });
         }

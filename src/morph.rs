@@ -105,7 +105,7 @@ impl Motion {
             v: 0.0,
             opening,
             t: 0.0,
-            k: duration_s.clamp(0.10, 1.0) / BASE_RESPONSE,
+            k: duration_s.clamp(0.05, 1.0) / BASE_RESPONSE,
             carry: Effects::default(),
         }
     }
