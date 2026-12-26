@@ -24,10 +24,24 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Cargo check
-        run: cargo check --release --target x86_64-pc-windows-msvc
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo check --release --target x86_64-pc-windows-msvc --message-format=short 2>&1 | tee out.txt; then
+            msg=$(grep -E "error|panicked|FAILED|assert|left:|right:" out.txt | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
+            exit 1
+          fi
 
       - name: Unit tests
-        run: cargo test --release --target x86_64-pc-windows-msvc
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --release --target x86_64-pc-windows-msvc --message-format=short 2>&1 | tee out.txt; then
+            msg=$(grep -E "error|panicked|FAILED|assert|left:|right:" out.txt | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
+            exit 1
+          fi
 
       - name: Build release
         run: cargo build --release --target x86_64-pc-windows-msvc
