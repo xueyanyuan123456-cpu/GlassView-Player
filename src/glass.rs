@@ -129,6 +129,7 @@ pub struct UiSnapshot<'a> {
     pub sidebar_pinned: bool,
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
+    pub menu_dust: bool,
     /// (page,row,text,select-all: first keystroke replaces).
     pub settings_edit: Option<(u8, usize, &'a str, bool)>,
     /// Control-bar auto-hide mode on (eye button active state).
@@ -1542,7 +1543,7 @@ impl GlassRenderer {
             ("字幕·音轨·放大镜", "›".to_string(), "轨道切换·中键放大镜"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
-        let glass_rows: [(&str, String, &str); 7] = [
+        let glass_rows: [(&str, String, &str); 8] = [
             ("返回", "‹".to_string(), "回到设置"),
             ("深色底浓度", pct(snap.glass_opacity), "0% 最通透 · 中键输入"),
             ("磨砂强度", pct(snap.glass_frost), "0% 通透"),
@@ -1550,6 +1551,7 @@ impl GlassRenderer {
             ("边缘色散", pct(snap.glass_dispersion), "拖动滑块"),
             ("渲染分辨率", pct(snap.glass_render_scale), "50% 流畅 · 100% 原生 · 中键输入"),
             ("恢复默认", "重置".to_string(), "仅玻璃外观"),
+            ("菜单消散动画", if snap.menu_dust { "开".into() } else { "关".into() }, "右键菜单关闭时"),
         ];
         let media_rows: [(&str, String, &str); 8] = [
             ("返回", "‹".to_string(), "回到设置"),

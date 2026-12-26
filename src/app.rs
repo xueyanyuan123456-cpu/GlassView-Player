@@ -443,6 +443,8 @@ struct App {
     /// after a cool-down so a slow HDD does not blank a row forever.
     thumb_failed: std::collections::HashMap<PathBuf, (u8, Instant)>,
     mpv_log_lines: u32,
+    /// Started on first use (menu dust effect).
+    dust: Option<crate::dust::Dust>,
     thumb_worker: Option<ThumbWorker>,
     /// Last submitted visible window (first, last, playlist len);
     /// identical windows are not resubmitted on every scroll tick.
@@ -931,6 +933,7 @@ impl App {
             thumb_bytes: 0,
             thumb_failed: std::collections::HashMap::new(),
             mpv_log_lines: 0,
+            dust: None,
             thumb_worker: None,
             thumb_window_key: None,
             fullscreen: false,
@@ -2424,6 +2427,9 @@ impl App {
             None
         };
         self.popup_anims[kind.index()] = None;
+        if let Some(dust) = &self.dust {
+            dust.cancel();
+        }
         self.set_popup_click_through(kind, false);
         let (start_offset, start_opacity) = if animated {
             resume.unwrap_or((14.0 * scale, 0.0))
@@ -2546,6 +2552,27 @@ impl App {
         self.arm_popup_exit_timer();
     }
 
+    /// Copy the popup's on-screen pixels into the dust overlay.
+    /// False (not visible, app in background, GPU trouble) keeps
+    /// the normal fade.
+    fn play_dust(&mut self, kind: PopupKind) -> bool {
+        let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { return false };
+        let mut rect = RECT::default();
+        unsafe {
+            let front = GetForegroundWindow();
+            if (front != self.hwnd && front != hwnd)
+                || !IsWindowVisible(hwnd).as_bool()
+                || GetWindowRect(hwnd, &mut rect).is_err() {
+                return false;
+            }
+        }
+        let log = self.paths.logs.join("app.log");
+        self.dust.get_or_insert_with(|| crate::dust::Dust::start(log)).play(
+            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+            self.scale,
+        )
+    }
+
     /// build-new 18: menu/settings close with the reverse of
     /// their entrance (sink + fade, POPOVER_MS). Logical state
     /// clears FIRST and capture/focus hand back immediately, so
@@ -2568,7 +2595,8 @@ impl App {
         if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
         }
-        let animated = kind != PopupKind::Stats && self.popup_ref(kind).is_some();
+        let dusted = kind == PopupKind::Menu && self.settings.menu_dust && self.play_dust(kind);
+        let animated = !dusted && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 if GetCapture() == popup.hwnd {
@@ -3111,6 +3139,7 @@ impl App {
             glass_render_scale: self.settings.glass_render_scale,
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
+            menu_dust: self.settings.menu_dust,
             settings_edit: self.settings_edit.as_ref().map(|(pg,r,txt,sel)| (*pg,*r,txt.as_str(),*sel)),
             control_autohide: self.settings.control_autohide,
             glass_refraction: self.settings.glass_refraction,
@@ -4279,6 +4308,10 @@ impl App {
                 self.settings.glass_dispersion = d.glass_dispersion;
                 self.settings.glass_render_scale = d.glass_render_scale;
                 self.refresh_backdrop_now();
+                self.save_settings();
+            }
+            ui::GLASS_DUST_ROW => {
+                self.settings.menu_dust = !self.settings.menu_dust;
                 self.save_settings();
             }
             _ => return,

@@ -171,6 +171,8 @@ pub struct Settings {
     pub glass_render_scale: f64,
     /// Sidebar stays on screen regardless of auto-hide.
     pub sidebar_pinned: bool,
+    /// Right-click menu closes as drifting dust instead of fading.
+    pub menu_dust: bool,
     /// Control-bar auto-hide mode (build-new 5): UI hides and
     /// only reappears while the pointer is at the bottom of
     /// the client area. Toggled by the eye button left of the
@@ -226,6 +228,7 @@ impl Default for Settings {
             glass_frost: 0.6,
             glass_render_scale: 0.5,
             sidebar_pinned: false,
+            menu_dust: false,
             control_autohide: false,
             window_x: 0,
             window_y: 0,

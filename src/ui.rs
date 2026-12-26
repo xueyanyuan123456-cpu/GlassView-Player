@@ -257,6 +257,7 @@ pub const GLASS_BACK_ROW: usize = 0;
 pub const GLASS_SLIDER_ROW: usize = 1;
 pub const FROST_SLIDER_ROW: usize = 2;
 pub const GLASS_RESET_ROW: usize = 6;
+pub const GLASS_DUST_ROW: usize = 7;
 pub const REFRACTION_SLIDER_ROW: usize = 3;
 pub const DISPERSION_SLIDER_ROW: usize = 4;
 pub const RENDER_SCALE_SLIDER_ROW: usize = 5;
