@@ -1,5 +1,5 @@
 //! Thin FFI over libmpv's client + render APIs, loaded dynamically from
-//! `libmpv-2.dll` next to the executable.
+//! `dll/libmpv-2.dll` (build-new 47; root layout still works).
 //!
 //! Dynamic loading keeps the shell startable (with a clear error) when the
 //! DLL is missing, and makes the pinned-kernel policy explicit: we only
@@ -168,7 +168,10 @@ mod loader {
     use std::path::Path;
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_USER_DIRS,
+    };
 
     pub struct LoadedMpv {
         _module: HMODULE,
@@ -181,8 +184,21 @@ mod loader {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-            .map_err(|e| format!("LoadLibraryW({}) failed: {e}", dll_path.display()))?;
+        // DLL_LOAD_DIR first: libmpv's 114 dependencies resolve
+        // from the folder libmpv itself sits in (dll/ in the
+        // build-new 47 layout, root in the old layout), ahead of
+        // any same-named copy elsewhere. Default + user dirs
+        // (dll/ registered in main) cover the rest.
+        let module = unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+                    | LOAD_LIBRARY_SEARCH_USER_DIRS,
+            )
+        }
+        .map_err(|e| format!("LoadLibraryExW({}) failed: {e}", dll_path.display()))?;
 
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{

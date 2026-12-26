@@ -23,8 +23,39 @@ use paths::PortablePaths;
 use settings::Settings;
 use std::path::PathBuf;
 
+/// build-new 47 layout: exe in the root, all 115 DLLs in dll/
+/// (libmpv-2.dll + its dependencies, placed by hand). Register
+/// dll/ as a DLL search directory before libmpv is loaded so
+/// its dependencies resolve from there. The default dirs keep
+/// the old root layout working as a fallback. All paths are
+/// relative to the exe; nothing is written outside the folder.
+#[cfg(windows)]
+fn add_portable_dll_dirs(paths: &PortablePaths) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::{
+        AddDllDirectory, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_USER_DIRS,
+    };
+    unsafe {
+        let _ = SetDefaultDllDirectories(
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS,
+        );
+        let dir = paths.dll_dir();
+        if dir.is_dir() {
+            let wide: Vec<u16> = dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = AddDllDirectory(PCWSTR(wide.as_ptr()));
+        }
+    }
+}
+
 fn main() {
     let paths = PortablePaths::from_exe().expect("resolve executable path");
+    #[cfg(windows)]
+    add_portable_dll_dirs(&paths);
     let _ = paths.ensure_dirs();
     paths.prune_logs();
     let settings = Settings::load(&paths.settings_file()).sanitized();

@@ -3,7 +3,7 @@
 //! Everything the app generates lives under its own root directory:
 //! ```text
 //! GlassView-Player.exe
-//! libmpv-2.dll
+//! dll/            all 115 DLLs (libmpv-2.dll + dependencies)
 //! data/
 //!   config/   settings.json, mpv.conf, input.conf
 //!   cache/    thumbnails, shader cache
@@ -47,8 +47,21 @@ impl PortablePaths {
         }
     }
 
+    /// Folder holding all 115 DLLs (build-new 47 layout).
+    pub fn dll_dir(&self) -> PathBuf {
+        self.root.join("dll")
+    }
+
+    /// Prefer `dll/libmpv-2.dll` (build-new 47: all 115 DLLs in
+    /// dll/); fall back to the old root layout so existing
+    /// installs keep working untouched.
     pub fn libmpv_dll(&self) -> PathBuf {
-        self.root.join("libmpv-2.dll")
+        let in_dll = self.dll_dir().join("libmpv-2.dll");
+        if in_dll.is_file() {
+            in_dll
+        } else {
+            self.root.join("libmpv-2.dll")
+        }
     }
 
     /// Favorites list: data/favorites.txt, one path per line.
@@ -100,5 +113,31 @@ impl PortablePaths {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libmpv_dll_prefers_dll_dir_falls_back_to_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "glassview-paths-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = PortablePaths::from_root(dir.clone());
+        // Old layout: no dll/ copy -> root path.
+        assert_eq!(paths.libmpv_dll(), dir.join("libmpv-2.dll"));
+        // build-new 47 layout: dll/ copy wins.
+        std::fs::create_dir_all(paths.dll_dir()).unwrap();
+        std::fs::write(paths.dll_dir().join("libmpv-2.dll"), b"x").unwrap();
+        assert_eq!(
+            paths.libmpv_dll(),
+            dir.join("dll").join("libmpv-2.dll")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
