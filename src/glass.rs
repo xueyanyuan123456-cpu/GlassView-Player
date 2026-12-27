@@ -1970,6 +1970,11 @@ impl GlassRenderer {
                 .map(|px| px.width as f32 / px.height.max(1) as f32)
                 .or_else(|| snap.thumb_aspects.get(&item.path).copied());
             let thumb = ui::sidebar_thumb_rect(row, snap.thumb_size, aspect, s);
+            // build-new 58: live channels leave the thumbnail
+            // slot completely transparent (no fill/stroke/badge).
+            if item.url.is_some() {
+                // fall through to text only
+            } else {
             let drew_thumb = snap
                 .thumbs
                 .get(&item.path)
@@ -1996,6 +2001,7 @@ impl GlassRenderer {
                     self.fill_rounded(Rect::new(tcx - 5.0 * s, tcy - 6.0 * s, 3.5 * s, 12.0 * s), 1.5 * s, white(0.95));
                     self.fill_rounded(Rect::new(tcx + 1.5 * s, tcy - 6.0 * s, 3.5 * s, 12.0 * s), 1.5 * s, white(0.95));
                 }
+            }
             }
             // Text lines per settings toggles; single-line ellipsis.
             let (text_x, text_w, mut ty) = if stacked {

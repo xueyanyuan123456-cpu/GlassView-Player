@@ -571,6 +571,9 @@ struct App {
     pending_top_click: Option<(Instant, i32, i32)>,
     favorites: FavoritesStore,
     favorites_mode: bool,
+    /// build-new 58: playlist is m3u live channels (read-only:
+    /// no cache, no favorites, no thumbnails, no resume).
+    live_mode: bool,
     /// Folder playlist saved while favorites view replaces it.
     /// Position left behind when the playing item is un-favorited
     /// inside the favorites view, so prev/next stay in place.
@@ -1095,6 +1098,7 @@ impl App {
             pending_top_click: None,
             favorites: FavoritesStore::load(&paths.favorites_file()),
             favorites_mode: false,
+            live_mode: false,
             gap_index: None,
             load_failed: false,
             autoscroll: None,
@@ -1711,7 +1715,60 @@ impl App {
         items
     }
 
+    fn load_m3u(&mut self, file: PathBuf) {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            self.log(&format!("m3u unreadable {}", file.display()));
+            return;
+        };
+        let items = ui::parse_m3u(&text, &file);
+        if items.is_empty() {
+            self.log(&format!("m3u no channels {}", file.display()));
+            return;
+        }
+        self.favorites_mode = false;
+        self.live_mode = true;
+        self.playlist = items;
+        self.current_file = Some(file);
+        self.sidebar_scroll = 0.0;
+        self.refresh_sidebar_row_heights();
+        self.set_sidebar_revealed(true, "m3u");
+        self.load_channel(0);
+    }
+
+    fn load_channel(&mut self, index: usize) {
+        let Some(item) = self.playlist.get(index).cloned() else { return };
+        let Some(url) = item.url.clone() else { return };
+        // No cache for live: no demuxer cache, no resume state.
+        self.command("set cache no");
+        self.command("set resume-playback no");
+        self.pending_seek.set(None);
+        let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+        self.command(&format!("raw loadfile \"{escaped}\" replace"));
+        self.set_property_flag("pause", false);
+        self.eof_seen = false;
+        self.load_failed = false;
+        self.gap_index = None;
+        self.current_index = Some(index);
+        self.sync_sidebar_scroll(true);
+        self.apply_panel_offsets();
+        self.show_ui();
+        self.redraw_ui();
+        self.set_title(&format!("{} - GlassView Player", item.name));
+    }
+
     fn load_file(&mut self, file: PathBuf) {
+        // build-new 58: m3u = live channel list, read-only.
+        if file.extension().and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("m3u")) {
+            self.load_m3u(file);
+            return;
+        }
+        if self.live_mode {
+            // Leaving live: restore local-file cache behaviour.
+            self.live_mode = false;
+            self.command("set cache yes");
+            self.apply_cache_secs();
+        }
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1778,6 +1835,7 @@ impl App {
         if self.load_failed {
             return;
         }
+        if self.live_mode { return; }
         let Some(file) = &self.current_file else {
             return;
         };
@@ -2151,6 +2209,48 @@ impl App {
     /// Recompute layout for the current client size + scale and push
     /// it to every panel (including window_bar). Used by WM_SIZE and
     /// WM_DPICHANGED (where the size may not change but scale does).
+    /// build-new 58: sidebar-resize drag path. Recompute layout,
+    /// resize + redraw only the sidebar's three layers and knob,
+    /// in one pass, so DWM never composites mixed widths for long.
+    fn relayout_sidebar_drag(&mut self) {
+        self.layout = ui::compute_layout(
+            self.width as f32,
+            self.height as f32,
+            self.settings.sidebar_width_px as f32,
+            self.scale,
+        );
+        self.refresh_sidebar_row_heights();
+        let sidebar_local = ui::Rect::new(0.0, 0.0, self.layout.sidebar.w, self.layout.sidebar.h);
+        if let Some(panel) = &mut self.panel_sidebar {
+            let _ = panel.resize(sidebar_local);
+        }
+        if let Some(panel) = &mut self.panel_sidebar_backdrop {
+            let _ = panel.resize(sidebar_local);
+        }
+        let content_rect = sidebar_content_rect(sidebar_local, self.scale);
+        if let Some(panel) = &mut self.panel_sidebar_content {
+            let _ = panel.resize_clipped(
+                content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0,
+                sidebar_clip_radius(self.scale));
+        }
+        self.apply_panel_offsets();
+        self.sync_sidebar_scroll(true);
+        if let Some(glass) = &self.glass {
+            let snap = self.snapshot();
+            if let Some(panel) = &self.panel_sidebar_backdrop {
+                glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap);
+            }
+            if let Some(panel) = &self.panel_sidebar_content {
+                glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
+                    self.sidebar_scroll_base, sidebar_overscan(self.scale));
+            }
+            if let Some(panel) = &self.panel_sidebar {
+                glass.draw_sidebar(panel, self.layout.sidebar, &snap);
+            }
+            self.redraw_scroll_knob();
+        }
+    }
+
     fn relayout(&mut self) {
         // build-new 27: shared textures are size-bound.
         self.cancel_dust();
@@ -2373,7 +2473,7 @@ impl App {
                 };
             let video_name = wide("视频文件");
             let video_spec = wide(
-                "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.rmvb;*.asf;*.f4v;*.m4s;*.mp3;*.flac;*.wav;*.ogg;*.opus",
+                "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.vob;*.ogv;*.3gp;*.rmvb;*.asf;*.f4v;*.m4s;*.m3u;*.mp3;*.flac;*.wav;*.ogg;*.opus",
             );
             let all_name = wide("所有文件");
             let all_spec = wide("*.*");
@@ -3812,7 +3912,7 @@ impl App {
             v if v == VK_DOWN.0 => self.adjust_volume(-5.0),
             v if v == VK_M.0 => self.toggle_mute(),
             v if v == VK_F.0 => self.toggle_fullscreen(),
-            v if v == VK_F5.0 => self.toggle_stats(),
+            v if v == VK_TAB.0 => self.toggle_stats(),
             v if v == VK_ESCAPE.0 => {
                 if let Some(kind) = self.popup_open() {
                     match kind {
@@ -3828,7 +3928,7 @@ impl App {
                 self.log("favorite toggle via Ctrl+D");
                 self.toggle_favorite_current();
             }
-            v if v == VK_TAB.0 || v == VK_L.0 => self.toggle_sidebar(),
+            v if v == VK_F5.0 || v == VK_L.0 => self.toggle_sidebar(),
             v if v == VK_S.0 => self.toggle_settings(),
             v if v == VK_O.0 => {
                 let _ = ctrl;
@@ -5702,6 +5802,10 @@ impl App {
     }
 
     fn play_index(&mut self, index: usize) {
+        if self.live_mode {
+            self.load_channel(index);
+            return;
+        }
         if let Some(item) = self.playlist.get(index).cloned() {
             self.load_file(item.path);
         }
@@ -6722,6 +6826,7 @@ impl App {
             }
             if pressed == Hit::SidebarResize {
                 self.save_settings();
+                self.relayout();
             }
             if pressed == Hit::Progress {
                 // One exact seek, on release, to the previewed
@@ -6779,6 +6884,7 @@ impl App {
                 Hit::SidebarPin => self.toggle_pin(),
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
+                    if self.live_mode { return true; }
                     self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
                     ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
                     if let Some(file) = &self.current_file {
@@ -7037,11 +7143,15 @@ impl App {
             DragMode::Volume => { self.drag_volume(x as f32); return; }
             DragMode::SidebarResize => {
                 // 1:1 tracking (apple-design): width follows the
-                // pointer exactly, relayout live, persist on release.
+                // pointer exactly, persist on release.
+                // build-new 58: drag updates ONLY the three sidebar
+                // layers (no full relayout/redraw/log/thumb request
+                // per mouse move); the layers presenting at
+                // different widths was the visible ghosting.
                 let w = ui::sidebar_width_from_drag(self.width as f32, x as f32, self.scale);
                 if w != self.settings.sidebar_width_px {
                     self.settings.sidebar_width_px = w;
-                    self.relayout();
+                    self.relayout_sidebar_drag();
                 }
                 return;
             }
@@ -7240,7 +7350,7 @@ impl App {
     fn request_thumbs(&mut self) {
         // build-new 52: nothing is extracted while the sidebar
         // is off screen (temporary favorites reveal included).
-        if self.playlist.is_empty() || !self.sidebar_revealed {
+        if self.live_mode || self.playlist.is_empty() || !self.sidebar_revealed {
             return;
         }
         let visible = ui::sidebar_visible_range(
@@ -7434,6 +7544,7 @@ impl App {
                 size,
                 modified,
                 path: path.clone(),
+                url: None,
             }
         }).collect();
         ui::sort_items(&mut items, self.settings.sidebar_sort);
@@ -7441,6 +7552,7 @@ impl App {
     }
 
     fn toggle_favorite_current(&mut self) {
+        if self.live_mode { return; } // channels cannot be favorited
         let Some(file) = self.current_file.clone() else { return };
         // What the star currently shows decides the intent; then
         // re-read so other instances' changes are not overwritten.
@@ -7731,6 +7843,7 @@ impl App {
     /// END_FILE/EOF, so sequential advance polls eof-reached
     /// for a false->true edge (reset on load/seek).
     fn check_eof(&mut self) {
+        if self.live_mode { return; }
         if self.mpv.is_none() || self.current_file.is_none() {
             return;
         }
@@ -7964,7 +8077,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0
-                || (wparam.0 as u16 == VK_F5.0
+                || (wparam.0 as u16 == VK_TAB.0
                     && kind == PopupKind::Stats
                     && (lparam.0 >> 30) & 1 == 0) => {
                 app.close_popup(kind);
@@ -8559,7 +8672,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             } else if !repeat && kind == PopupKind::Settings && vk == VK_S.0 {
                 app.set_settings_open(false, "toggle key");
-            } else if !repeat && kind == PopupKind::Stats && vk == VK_F5.0 {
+            } else if !repeat && kind == PopupKind::Stats && vk == VK_TAB.0 {
                 app.set_stats_open(false, "toggle key");
             }
             LRESULT(0)

@@ -1217,6 +1217,8 @@ pub struct PlaylistItem {
     pub name_lower: String,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// build-new 58: live channel stream URL (m3u); None = local file.
+    pub url: Option<String>,
 }
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -1291,10 +1293,40 @@ pub fn scan_folder(file: &Path, sort: SidebarSort) -> Vec<PlaylistItem> {
                 size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 modified: meta.and_then(|m| m.modified().ok()),
                 path,
+                url: None,
             })
         })
         .collect();
     sort_items(&mut items, sort);
+    items
+}
+
+/// build-new 58: parse an m3u channel list (read-only live TV).
+/// #EXTINF lines carry the channel name after the last comma;
+/// the next non-# line is the stream URL. No logo/group handling.
+pub fn parse_m3u(text: &str, source: &Path) -> Vec<PlaylistItem> {
+    let mut items = Vec::new();
+    let mut name: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if let Some(rest) = line.strip_prefix("#EXTINF") {
+            name = rest.rsplit(',').next().map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+            continue;
+        }
+        if line.starts_with('#') { continue; }
+        let url = line.to_string();
+        let label = name.take().unwrap_or_else(|| url.clone());
+        items.push(PlaylistItem {
+            name_lower: label.to_lowercase(),
+            name: label,
+            size: 0,
+            modified: None,
+            path: source.to_path_buf(),
+            url: Some(url),
+        });
+    }
     items
 }
 
@@ -1386,7 +1418,7 @@ mod tests {
     use super::*;
 
     fn item(name: &str, size: u64) -> PlaylistItem {
-        PlaylistItem { path: PathBuf::from(name), name_lower: name.to_lowercase(), name: name.to_string(), size, modified: None }
+        PlaylistItem { path: PathBuf::from(name), name_lower: name.to_lowercase(), name: name.to_string(), size, modified: None, url: None }
     }
 
     #[test]
