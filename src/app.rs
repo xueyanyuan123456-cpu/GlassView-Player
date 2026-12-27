@@ -219,6 +219,17 @@ struct PressState {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PopupKind { Menu, Settings, Stats }
 
+/// build-new 51: whose capture a pointer-drag cleanup may
+/// release. Build-new 50 released ANY of our windows'
+/// capture, so a delayed popup-exit cleanup stole the
+/// capture of a popup opened in the meantime (menu ->
+/// settings self-closed ~280ms later) and could cancel a
+/// fresh main-window drag. Cleanup now names its owner:
+/// Main = main-window drag, Popup(kind) = that popup,
+/// All = hard dismiss (everything closes anyway).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CaptureOwner { Main, Popup(PopupKind), All }
+
 impl PopupKind {
     fn index(self) -> usize {
         match self {
@@ -2836,7 +2847,16 @@ impl App {
             return;
         }
         self.popup_anims[kind.index()] = None;
-        self.cancel_pointer_drag("popup exit done");
+        // build-new 51: delayed cleanup (exit animation end).
+        // Only act if capture is still parked on THIS exiting
+        // popup; by now another popup may own capture
+        // (menu -> settings) or a fresh main drag may be
+        // running (progress/star/gear) — neither is ours.
+        if self.popup_ref(kind).map(|p| p.hwnd)
+            == Some(unsafe { GetCapture() })
+        {
+            self.cancel_pointer_drag("popup exit done", CaptureOwner::Popup(kind));
+        }
         if let Some(popup) = self.popup_ref(kind) {
             popup.panel.set_offset(0.0, 14.0 * self.scale);
             popup.panel.set_opacity(0.0);
@@ -3273,14 +3293,21 @@ impl App {
         };
         if !was_open || self.closing_popup == Some(kind) {
             // build-new 50: even a stale close must not leave
-            // capture parked on a hidden popup.
-            self.cancel_pointer_drag("popup close stale");
+            // capture parked on a hidden popup. Build-new 51:
+            // only when capture is actually parked on THIS
+            // popup — a stale close while another popup is
+            // open or a main drag runs must not touch them.
+            if self.popup_ref(kind).map(|p| p.hwnd)
+                == Some(unsafe { GetCapture() })
+            {
+                self.cancel_pointer_drag("popup close stale", CaptureOwner::Popup(kind));
+            }
             return;
         }
         self.closing_popup = Some(kind);
         // build-new 50: popup close force-releases capture
         // and drops any half-finished drag (gear-stick fix).
-        self.cancel_pointer_drag("popup close");
+        self.cancel_pointer_drag("popup close", CaptureOwner::Popup(kind));
         if kind == PopupKind::Settings {
             // Page spring owns the panel pixels; end it so the
             // morph/dust capture below redraws the logical page
@@ -6079,7 +6106,17 @@ impl App {
     /// swallow_left_up is deliberately untouched: an
     /// outside click that closes a popup must still
     /// swallow its matching button-up.
-    fn cancel_pointer_drag(&mut self, why: &str) {
+    fn cancel_pointer_drag(&mut self, why: &str, owner: CaptureOwner) {
+        // build-new 51: a popup-scoped cleanup must never
+        // touch state/capture belonging to a different open
+        // popup (mutual switching: closing A must not kill B).
+        if let CaptureOwner::Popup(kind) = owner {
+            if let Some(open) = self.popup_open() {
+                if open != kind {
+                    return;
+                }
+            }
+        }
         let had = self.press.is_some()
             || self.pressed_hit != Hit::None
             || self.drag_mode != DragMode::None
@@ -6093,11 +6130,17 @@ impl App {
         self.slider_drag = None;
         self.cancel_seek_preview();
         unsafe {
+            // build-new 51: release only the owner's capture.
             let cap = GetCapture();
-            if cap == self.hwnd
-                || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
-                    .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap))
-            {
+            let ours = match owner {
+                CaptureOwner::Main => cap == self.hwnd,
+                CaptureOwner::Popup(kind) =>
+                    self.popup_ref(kind).map(|p| p.hwnd) == Some(cap),
+                CaptureOwner::All => cap == self.hwnd
+                    || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+                        .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap)),
+            };
+            if ours {
                 let _ = ReleaseCapture();
             }
         }
@@ -6113,7 +6156,7 @@ impl App {
     /// the window unclosable. Clear logic, hide every popup
     /// HWND, release capture, cancel morph/dust at once.
     fn hard_dismiss_popups(&mut self, why: &str) {
-        self.cancel_pointer_drag("hard dismiss popups");
+        self.cancel_pointer_drag("hard dismiss popups", CaptureOwner::All);
         let had = self.popup_open().is_some()
             || self.popup_anims.iter().any(|a| a.is_some());
         self.stop_page_anim(false);
@@ -6469,10 +6512,17 @@ impl App {
         } else {
             None
         };
+        // build-new 51: snapshot dragged BEFORE ReleaseCapture
+        // (same pattern as seek_target): releasing synchronously
+        // delivers WM_CAPTURECHANGED, whose cleanup clears
+        // fav_dragged — reading it afterwards made every star/
+        // gear drag look like a click (favorite toggled /
+        // settings opened on drop, build-new 50 regression).
+        let dragged = self.fav_dragged;
         unsafe { let _ = ReleaseCapture(); }
         if was_drag {
             if pressed == Hit::FavoriteButton {
-                if self.fav_dragged {
+                if dragged {
                     self.save_settings();
                     self.log(&format!(
                         "favorite button moved x={:.0} y={:.0} size={:.0}",
@@ -6491,7 +6541,7 @@ impl App {
                 return true;
             }
             if pressed == Hit::SettingsButton {
-                if self.fav_dragged {
+                if dragged {
                     self.save_settings();
                     self.log(&format!(
                         "settings button moved x={:.0} y={:.0} size={:.0}",
@@ -6716,7 +6766,7 @@ impl App {
             || matches!(self.press, Some(p) if p.button == Button::Left))
             && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0
         {
-            self.cancel_pointer_drag("mouse move left button up");
+            self.cancel_pointer_drag("mouse move left button up", CaptureOwner::Main);
         }
         // Magnifier follows before every early return below
         // (autohide-away / autoscroll), throttled inside.
@@ -7703,7 +7753,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
                 // build-new 50: was swallowed bare, leaving
                 // drag_mode armed (gear stuck to pointer).
-                app.cancel_pointer_drag("popup gate capture/focus lost");
+                app.cancel_pointer_drag("popup gate capture/focus lost", CaptureOwner::Main);
                 return LRESULT(0);
             }
             WM_DROPFILES => {
@@ -7938,7 +7988,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // half-finished press/drag so it cannot swallow the
             // next click. Our own ReleaseCapture also lands here;
             // by then the state is already cleared.
-            app.cancel_pointer_drag("capture changed");
+            app.cancel_pointer_drag("capture changed", CaptureOwner::Main);
             if app.autoscroll.is_some() && GetCapture() != hwnd {
                 app.autoscroll = None;
                 app.redraw_sidebar();
@@ -8071,7 +8121,7 @@ unsafe extern "system" fn popup_wnd_proc(
         // popup, but capture/focus loss still clears any
         // armed drag (build-new 50 gear-stick fix).
         if matches!(msg, WM_CAPTURECHANGED | WM_KILLFOCUS) {
-            app.cancel_pointer_drag("stale popup capture/focus lost");
+            app.cancel_pointer_drag("stale popup capture/focus lost", CaptureOwner::Popup(kind));
         }
         return LRESULT(0);
     }
@@ -8114,7 +8164,7 @@ unsafe extern "system" fn popup_wnd_proc(
             if app.slider_drag.is_some()
                 && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0
             {
-                app.cancel_pointer_drag("popup move left button up");
+                app.cancel_pointer_drag("popup move left button up", CaptureOwner::Popup(kind));
                 app.save_settings();
                 return LRESULT(0);
             }
@@ -8288,13 +8338,13 @@ unsafe extern "system" fn popup_wnd_proc(
             // clears the logical state first, so this only
             // fires on external loss.
             if GetCapture() != hwnd {
-                app.cancel_pointer_drag("popup capture changed");
+                app.cancel_pointer_drag("popup capture changed", CaptureOwner::Popup(kind));
                 app.close_popup_without_dust(kind);
             }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            app.cancel_pointer_drag("popup kill focus");
+            app.cancel_pointer_drag("popup kill focus", CaptureOwner::Popup(kind));
             app.close_popup_without_dust(kind);
             LRESULT(0)
         }
