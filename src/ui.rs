@@ -1477,7 +1477,7 @@ mod tests {
         assert!(c.favorites.right() <= c.speed.x && !overlaps(c.favorites, c.speed));
         assert!(c.speed.right() <= c.auto_hide.x && !overlaps(c.speed, c.auto_hide));
         assert!(c.auto_hide.right() <= c.sidebar_toggle.x);
-        assert_eq!((c.favorites.w, c.favorites.h), (76.0, 36.0));
+        assert_eq!((c.favorites.w, c.favorites.h), (80.0, 36.0));
         assert_eq!(c.auto_hide.w, 40.0);
         assert_eq!(c.favorites.y + c.favorites.h / 2.0, c.play.y + c.play.h / 2.0);
         assert_eq!(c.auto_hide.y + c.auto_hide.h / 2.0, c.play.y + c.play.h / 2.0);
