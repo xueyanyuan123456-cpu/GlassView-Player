@@ -66,7 +66,7 @@ jobs:
       - name: Test and build exe
         shell: bash
         env:
-          GV_BUILD_ID: svp-1
+          GV_BUILD_ID: svp-2
         run: |
           set -o pipefail
           if ! { cargo test --release --target x86_64-pc-windows-msvc --message-format=short && cargo build --release --target x86_64-pc-windows-msvc --message-format=short; } 2>&1 | tee out.txt; then
@@ -126,5 +126,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GlassView-Player-svp-1
+          name: GlassView-Player-svp-2
           path: dist/
