@@ -110,6 +110,8 @@ const WM_PAGE_TICK: u32 = WM_APP + 5;
 const WM_FLOAT_TICK: u32 = WM_APP + 6;
 /// build-new 61: sidebar drag frame tick (DwmFlush coalescing).
 const WM_SIDEBAR_TICK: u32 = WM_APP + 7;
+/// build-new 63: sidebar favorites/folder page spring tick.
+const WM_SIDEBAR_PAGE_TICK: u32 = WM_APP + 8;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -175,6 +177,23 @@ struct PageAnim {
     old: SharedTexture,
     new: SharedTexture,
     /// Knob circles, w = page (0 old, 1 new).
+    knobs: Vec<[f32; 4]>,
+    rect: ui::Rect,
+    last: Instant,
+    running: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+}
+/// build-new 63: sidebar favorites <-> folder whole-page
+/// spring, same capture + PSPage slide as settings pages
+/// (45). Host is the merged sidebar panel (60/61); trio
+/// hides for the slide, logical mode flips at click time.
+struct SidebarPageAnim {
+    from: bool,
+    to: bool,
+    dir: f32,
+    motion: PageMotion,
+    old: SharedTexture,
+    new: SharedTexture,
     knobs: Vec<[f32; 4]>,
     rect: ui::Rect,
     last: Instant,
@@ -424,6 +443,8 @@ struct App {
     morph: Option<app_morph::MorphRun>,
     /// build-new 45: settings page transition in flight.
     page_anim: Option<PageAnim>,
+    /// build-new 63: sidebar page transition in flight.
+    sidebar_page_anim: Option<SidebarPageAnim>,
     /// Right-click point the menu grows out of.
     menu_anchor: (f32, f32),
     /// After enabling via Tab/button the sidebar reveals as
@@ -1103,6 +1124,7 @@ impl App {
             dust_host: None,
             morph: None,
             page_anim: None,
+            sidebar_page_anim: None,
             menu_anchor: (0.0, 0.0),
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
@@ -2361,6 +2383,7 @@ impl App {
     /// Trio+knob hide for the drag; visibility/offset commit
     /// AFTER the merged Present, so the switch is atomic.
     fn sidebar_drag_preview(&mut self) {
+        self.stop_sidebar_page_anim(false);
         let _ = *self.sidebar_drag_base.get_or_insert(
             (self.layout.sidebar.w, self.settings.sidebar_width_px));
         self.layout.sidebar = ui::compute_layout(
@@ -2518,6 +2541,9 @@ impl App {
     }
 
     fn relayout(&mut self) {
+        // build-new 63: relayout supersedes the page slide;
+        // trio redraw below lands the logical page.
+        self.stop_sidebar_page_anim(false);
         // A relayout supersedes any drag preview state; if a
         // drag was live (window resize mid-drag), restore the
         // trio so the merged panel never sticks.
@@ -4481,6 +4507,8 @@ impl App {
         // is the sidebar; otherwise the trio.
         if self.sidebar_drag_base.is_some() {
             self.draw_sidebar_merged();
+        } else if let Some(anim) = &self.sidebar_page_anim {
+            let _ = self.render_sidebar_page_frame(anim);
         } else {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
             if let Some(panel) = &self.panel_sidebar_content {
@@ -4549,7 +4577,11 @@ impl App {
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
         if self.sidebar_on_screen() {
-            if self.sidebar_drag_base.is_some() {
+            if let Some(anim) = &self.sidebar_page_anim {
+                // build-new 63: PSPage re-samples backdrop per
+                // frame, glass stays live during the slide.
+                let _ = self.render_sidebar_page_frame(anim);
+            } else if self.sidebar_drag_base.is_some() {
                 // build-new 61: merged redraws ONLY on the
                 // DwmFlush drag tick (latest backdrop sample
                 // is picked up there); the 12 ms backdrop
@@ -4569,6 +4601,7 @@ impl App {
     }
 
     fn redraw_sidebar_frame(&self) {
+        if self.sidebar_page_anim.is_some() { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
@@ -4619,6 +4652,7 @@ impl App {
     }
 
     fn redraw_sidebar_content(&self) {
+        if self.sidebar_page_anim.is_some() { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar_content {
@@ -7540,6 +7574,11 @@ impl App {
         if self.popup_open().is_some() {
             return;
         }
+        // build-new 63: scrolling settles the page slide first.
+        if self.sidebar_page_anim.is_some()
+            && self.layout.sidebar.contains(x as f32, y as f32) {
+            self.stop_sidebar_page_anim(true);
+        }
         // build-new 34: eye mode wheel never wakes the suite.
         // Each notch used to show_ui, then the position rule
         // hid it again, so continuous scrolling flickered the
@@ -7963,17 +8002,17 @@ impl App {
         self.redraw_ui();
     }
 
-    fn toggle_favorites_mode(&mut self) {
-        if self.favorites_mode {
-            self.favorites_mode = false;
+    /// Logical favorites/folder flip. `visual` also syncs
+    /// scroll presentation + redraws (hard cut); the page
+    /// slide passes false and lands visuals at settle.
+    fn apply_favorites_mode(&mut self, target: bool, visual: bool) {
+        self.favorites_mode = target;
+        self.playlist = if target {
+            self.favorites_items()
+        } else if let Some(file) = &self.current_file.clone() {
             // Rescan: the playing file may be from another folder now.
-            self.playlist = if let Some(file) = &self.current_file.clone() {
-                self.playlist_for_file(file)
-            } else { Vec::new() };
-        } else {
-            self.favorites_mode = true;
-            self.playlist = self.favorites_items();
-        }
+            self.playlist_for_file(file)
+        } else { Vec::new() };
         self.gap_index = None;
         self.current_index = self.current_file.as_ref()
             .and_then(|f| self.playlist.iter().position(|i| same_path(&i.path, f)));
@@ -7984,11 +8023,206 @@ impl App {
                 self.layout.sidebar, 0.0, idx, &self.sidebar_row_heights, self.scale);
         }
         self.thumb_window_key = None;
-        self.sync_sidebar_scroll(true);
+        if visual {
+            self.sync_sidebar_scroll(true);
+        } else {
+            self.sidebar_scroll_anim = None;
+            self.sidebar_scroll_display = self.sidebar_scroll;
+            self.sidebar_scroll_base = self.sidebar_scroll;
+        }
         self.request_thumbs();
         self.log(&format!("favorites mode={} count={}",
             self.favorites_mode, self.playlist.len()));
-        self.redraw_ui();
+        if visual {
+            self.redraw_ui();
+        }
+    }
+
+    /// Capture the whole sidebar page (header + rows + frame,
+    /// no glass) for the PSPage slide. Merged chain is first
+    /// resized to the exact sidebar size so the right-align
+    /// offset in draw_sidebar_merged is zero in the capture.
+    fn capture_sidebar_content(&mut self) -> Option<(SharedTexture, Vec<[f32; 4]>)> {
+        let rect = self.layout.sidebar;
+        let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+        if let Some(panel) = &mut self.panel_sidebar_merged {
+            if let Err(e) = panel.resize(local) {
+                self.log(&format!("sidebar page merged resize failed: {e}"));
+                return None;
+            }
+            panel.set_offset(0.0, 0.0);
+        } else {
+            return None;
+        }
+        let saved_hover = self.hover;
+        self.hover = Hit::None;
+        self.glass.as_ref()?
+            .begin_content(rect.w.round() as u32, rect.h.round() as u32);
+        self.draw_sidebar_merged();
+        let knobs = self.glass.as_ref()
+            .map(|g| g.take_content_knobs()).unwrap_or_default();
+        let content = self.glass.as_ref().and_then(|g| g.take_content());
+        self.hover = saved_hover;
+        content.map(|c| (c, knobs))
+    }
+
+    fn render_sidebar_page_frame(&self, anim: &SidebarPageAnim) -> Result<(), String> {
+        let glass = self.glass.as_ref().ok_or("no glass renderer")?;
+        let panel = self.panel_sidebar_merged.as_ref().ok_or("no merged panel")?;
+        let rect = anim.rect;
+        let mut knobs = [[0.0f32; 4]; 12];
+        for (dst, src) in knobs.iter_mut().zip(&anim.knobs) {
+            *dst = *src;
+        }
+        let params = MorphParams {
+            pop_box: [1.0, 1.0, rect.w - 2.0, rect.h - 2.0],
+            src_box: [0.0; 4],
+            radii_field: [30.0 * self.scale, 0.0, 0.0, 0.0],
+            content_look: [anim.motion.progress(), anim.dir, 5.0 * self.scale, 0.0],
+            content_size: [rect.w.round(), rect.h.round(),
+                           rect.w.round(), rect.h.round()],
+            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w, 0.0],
+            knobs,
+        };
+        glass.draw_settings_page(panel, rect, &anim.old, &anim.new,
+                                 &params, self.scale, self.settings.glass_opacity)
+    }
+
+    /// End the sidebar slide now. With `settle`, trio redraws
+    /// (hidden) then visibility flips in one commit, exactly
+    /// like the drag settle; without, caller repaints.
+    fn stop_sidebar_page_anim(&mut self, settle: bool) {
+        if let Some(anim) = self.sidebar_page_anim.take() {
+            anim.running.store(false, Ordering::Release);
+            if settle {
+                self.sync_sidebar_scroll(true);
+                if let Some(panel) = &self.panel_sidebar_merged {
+                    panel.set_visible(false);
+                }
+                self.set_sidebar_layers_visible(true);
+                self.commit_dcomp("sidebar page settle");
+                self.redraw_scroll_knob();
+            } else if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
+                self.set_sidebar_layers_visible(true);
+            }
+        }
+    }
+
+    fn on_sidebar_page_tick(&mut self) {
+        let Some(mut anim) = self.sidebar_page_anim.take() else { return };
+        anim.pending.store(false, Ordering::Release);
+        let now = Instant::now();
+        anim.motion.advance(now.duration_since(anim.last).as_secs_f32());
+        anim.last = now;
+        let done = anim.motion.settled();
+        if done {
+            anim.motion.finish();
+        }
+        let drawn = self.render_sidebar_page_frame(&anim);
+        if let Err(e) = &drawn {
+            self.log(&format!("sidebar page: frame failed ({e}), landing"));
+        }
+        if done || drawn.is_err() {
+            anim.running.store(false, Ordering::Release);
+            self.sidebar_page_anim = Some(anim);
+            self.stop_sidebar_page_anim(true);
+        } else {
+            self.sidebar_page_anim = Some(anim);
+        }
+    }
+
+    fn toggle_favorites_mode(&mut self) {
+        let from = self.favorites_mode;
+        let to = !from;
+        let dir = if to { 1.0 } else { -1.0 };
+        // Mid-flight reversal: swap endpoints, carry spring.
+        if matches!(&self.sidebar_page_anim, Some(a) if a.from == to && a.to == from) {
+            self.apply_favorites_mode(to, false);
+            if let Some(a) = self.sidebar_page_anim.as_mut() {
+                std::mem::swap(&mut a.old, &mut a.new);
+                std::mem::swap(&mut a.from, &mut a.to);
+                a.dir = dir;
+                for knob in &mut a.knobs {
+                    knob[3] = 1.0 - knob[3];
+                }
+                a.motion.reverse();
+                a.last = Instant::now();
+            }
+            if let Some(a) = &self.sidebar_page_anim {
+                let _ = self.render_sidebar_page_frame(a);
+            }
+            return;
+        }
+        // Slide only when the sidebar is actually on screen;
+        // control-bar pop-out keeps its reveal animation.
+        let can_slide = self.sidebar_on_screen()
+            && self.sidebar_drag_base.is_none()
+            && self.panel_sidebar_merged.is_some()
+            && self.glass.as_ref().map(|g| g.has_backdrop()).unwrap_or(false);
+        if !can_slide {
+            self.stop_sidebar_page_anim(false);
+            self.apply_favorites_mode(to, true);
+            return;
+        }
+        let Some((old, mut knobs)) = self.capture_sidebar_content() else {
+            self.apply_favorites_mode(to, true);
+            return;
+        };
+        self.apply_favorites_mode(to, false);
+        let Some((new, new_knobs)) = self.capture_sidebar_content() else {
+            self.apply_favorites_mode(to, true);
+            return;
+        };
+        for knob in &mut knobs {
+            knob[3] = 0.0;
+        }
+        knobs.extend(new_knobs.into_iter().map(|mut k| { k[3] = 1.0; k }));
+        knobs.truncate(12);
+        let anim = SidebarPageAnim {
+            from,
+            to,
+            dir,
+            motion: PageMotion::new(dir > 0.0, self.settings.apple_anim_duration as f32),
+            old,
+            new,
+            knobs,
+            rect: self.layout.sidebar,
+            last: Instant::now(),
+            running: Arc::new(AtomicBool::new(true)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        // First frame (progress 0 = old page) before hiding
+        // the trio, so the switch is atomic.
+        if let Err(e) = self.render_sidebar_page_frame(&anim) {
+            self.log(&format!("sidebar page: first frame failed ({e}), hard cut"));
+            self.apply_favorites_mode(to, true);
+            return;
+        }
+        self.set_sidebar_layers_visible(false);
+        if let Some(panel) = &self.panel_sidebar_merged {
+            panel.set_visible(true);
+        }
+        self.commit_dcomp("sidebar page slide");
+        let (running, pending, hwnd) =
+            (anim.running.clone(), anim.pending.clone(), self.hwnd.0 as usize);
+        std::thread::spawn(move || {
+            while running.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !pending.swap(true, Ordering::AcqRel)
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_SIDEBAR_PAGE_TICK,
+                                     WPARAM(0), LPARAM(0))
+                    }.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.sidebar_page_anim = Some(anim);
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
     }
 
     fn start_autoscroll(&mut self, x: i32, y: i32) {
@@ -8416,7 +8650,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -8552,6 +8786,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_SIDEBAR_TICK => {
             app.on_sidebar_tick();
+            LRESULT(0)
+        }
+        WM_SIDEBAR_PAGE_TICK => {
+            app.on_sidebar_page_tick();
             LRESULT(0)
         }
         WM_MPV_EVENT => {
