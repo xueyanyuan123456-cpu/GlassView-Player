@@ -371,6 +371,9 @@ struct App {
     /// every glass UI panel stays above it; follows the mouse.
     panel_magnifier: Option<Panel>,
     magnifier_enabled: bool,
+    /// build-new 64: magnifier fade/scale (started, opening).
+    magnifier_anim: Option<(Instant, bool)>,
+    magnifier_closing: bool,
     magnifier_rect: ui::Rect,
     last_magnifier_draw: Option<Instant>,
     panel_capsule: Option<Panel>,
@@ -586,6 +589,15 @@ struct App {
     /// bounded in-memory thumbnail cache.
     thumb_order: std::collections::VecDeque<PathBuf>,
     thumb_bytes: usize,
+    /// build-new 64 animation state.
+    thumb_fade: std::collections::HashMap<PathBuf, Instant>,
+    sort_anim: Option<(Instant, std::collections::HashMap<PathBuf, f32>)>,
+    sort_offsets: std::collections::HashMap<PathBuf, f32>,
+    highlight_state: std::cell::Cell<Option<(usize, Instant, f32)>>,
+    icon_state: std::cell::Cell<Option<(bool, Instant)>>,
+    pressed_at: Option<Instant>,
+    released_hit: Hit,
+    released_at: Option<Instant>,
     /// Failed extractions: (attempts, last failure). Retried
     /// after a cool-down so a slow HDD does not blank a row forever.
     thumb_failed: std::collections::HashMap<PathBuf, (u8, Instant)>,
@@ -1081,6 +1093,8 @@ impl App {
             glass,
             panel_magnifier,
             magnifier_enabled: false,
+            magnifier_anim: None,
+            magnifier_closing: false,
             magnifier_rect: ui::Rect::new(0.0, 0.0, mag_d, mag_d),
             last_magnifier_draw: None,
             panel_control,
@@ -1185,6 +1199,14 @@ impl App {
             sidebar_row_heights: Vec::new(),
             thumb_order: std::collections::VecDeque::new(),
             thumb_bytes: 0,
+            thumb_fade: std::collections::HashMap::new(),
+            sort_anim: None,
+            sort_offsets: std::collections::HashMap::new(),
+            highlight_state: std::cell::Cell::new(None),
+            icon_state: std::cell::Cell::new(None),
+            pressed_at: None,
+            released_hit: Hit::None,
+            released_at: None,
             thumb_failed: std::collections::HashMap::new(),
             thumb_hold: None,
             thumb_retry_at: None,
@@ -3120,7 +3142,7 @@ impl App {
         // presentation value. Stats (F5, keyboard-initiated)
         // stays instant. Dust assemble replaces the rise/fade:
         // panel invisible until the particles land.
-        let animated = kind != PopupKind::Stats && assemble_s.is_none();
+        let animated = assemble_s.is_none(); // build-new 64: stats fades too
         let resume = if animated {
             self.popup_anims[kind.index()]
                 .filter(|a| !a.assembling)
@@ -3790,7 +3812,7 @@ impl App {
             && self.popup_anim_mode() == PopupAnimMode::Dust
             && self.play_dust(kind);
         let animated = !morphing && !dusted && !assembling
-            && kind != PopupKind::Stats && self.popup_ref(kind).is_some();
+            && self.popup_ref(kind).is_some(); // build-new 64 stats fade
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
                 if GetCapture() == popup.hwnd {
@@ -4391,8 +4413,63 @@ impl App {
         } else {
             ((String::new(), String::new()), (String::new(), String::new()))
         };
+        // build-new 64: icon swap + highlight slide detection
+        // (Cell state; snapshot is &self and runs every redraw).
+        let paused_now = self.get_property_flag("pause");
+        let icon_swap_t = match self.icon_state.get() {
+            None => { self.icon_state.set(Some((paused_now, Instant::now() - std::time::Duration::from_secs(1)))); 1.0 }
+            Some((prev, _at)) if prev != paused_now => {
+                self.icon_state.set(Some((paused_now, Instant::now())));
+                unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                0.0
+            }
+            Some((_, at)) => (at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0),
+        };
+        let highlight = match self.current_index {
+            Some(idx) if idx < self.sidebar_row_heights.len() => {
+                let top = ui::sidebar_row_top(&self.sidebar_row_heights, idx);
+                let hh = self.sidebar_row_heights[idx];
+                match self.highlight_state.get() {
+                    None => { self.highlight_state.set(Some((idx, Instant::now() - std::time::Duration::from_secs(1), top))); None }
+                    Some((prev_idx, at, from_top)) => {
+                        if prev_idx != idx {
+                            // Slide from previous row top (recompute
+                            // is impossible post-change; stored top
+                            // of prev index is kept in from_top when
+                            // settled, else current interpolated).
+                            let cur = if at.elapsed().as_secs_f32() < 0.28 {
+                                let u = (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+                                let e = 1.0 - (1.0 - u).powi(3);
+                                from_top + (ui::sidebar_row_top(&self.sidebar_row_heights, prev_idx.min(self.sidebar_row_heights.len().saturating_sub(1))) - from_top) * e
+                            } else {
+                                ui::sidebar_row_top(&self.sidebar_row_heights, prev_idx.min(self.sidebar_row_heights.len().saturating_sub(1)))
+                            };
+                            self.highlight_state.set(Some((idx, Instant::now(), cur)));
+                            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                            Some((cur, hh))
+                        } else if at.elapsed().as_secs_f32() < 0.28 {
+                            let u = (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+                            let e = 1.0 - (1.0 - u).powi(3);
+                            Some((from_top + (top - from_top) * e, hh))
+                        } else {
+                            self.highlight_state.set(Some((idx, at, top)));
+                            None
+                        }
+                    }
+                }
+            }
+            _ => { self.highlight_state.set(None); None }
+        };
+        let (press_hit, press_scale) = if self.pressed_hit != Hit::None {
+            let u = self.pressed_at.map(|at| (at.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0)).unwrap_or(1.0);
+            (self.pressed_hit, 1.0 - 0.08 * (1.0 - (1.0 - u).powi(3)))
+        } else if let Some(at) = self.released_at {
+            let u = (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            let f = 1.0 + 2.70158 * (u - 1.0).powi(3) + 1.70158 * (u - 1.0).powi(2);
+            (self.released_hit, 0.92 + 0.08 * f)
+        } else { (Hit::None, 1.0) };
         UiSnapshot {
-            paused: self.get_property_flag("pause"),
+            paused: paused_now,
             // While dragging the progress bar the bar/label show
             // the pointer's preview position, not mpv's (the
             // seek only fires on release).
@@ -4483,6 +4560,12 @@ impl App {
             magnifier_square: self.settings.magnifier_square,
             magnifier_size: self.settings.magnifier_size,
             magnifier_zoom: self.settings.magnifier_zoom,
+            thumb_fade: &self.thumb_fade,
+            sort_offsets: &self.sort_offsets,
+            highlight,
+            icon_swap_t,
+            press_hit,
+            press_scale,
         }
     }
 
@@ -5777,26 +5860,37 @@ impl App {
     }
 
     fn toggle_magnifier(&mut self) {
-        self.magnifier_enabled = !self.magnifier_enabled;
-        if self.magnifier_enabled {
+        // build-new 64: fade + scale in/out (220 ms); closing
+        // keeps the lens alive until the timer lands it.
+        if self.magnifier_enabled && !self.magnifier_closing {
+            self.magnifier_closing = true;
+            self.magnifier_anim = Some((Instant::now(), false));
+        } else {
+            self.magnifier_enabled = true;
+            self.magnifier_closing = false;
+            self.magnifier_anim = Some((Instant::now(), true));
             self.cursor_hidden = true;
             unsafe { SetCursor(None); }
-            // Lens needs a backdrop even while paused / UI hidden.
             self.last_backdrop_capture = None;
             self.sync_magnifier(true);
             if self.current_file.is_some() && self.get_property_flag("pause") {
                 self.render_frame_forced();
             }
-        } else {
-            if let Some(panel) = &self.panel_magnifier {
-                panel.set_opacity(0.0);
-                panel.set_visible(false);
-                self.commit_dcomp("magnifier off");
-            }
-            self.restore_cursor();
         }
-        self.log(&format!("magnifier={}", self.magnifier_enabled));
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        self.log(&format!("magnifier={} closing={}", self.magnifier_enabled, self.magnifier_closing));
         self.redraw_ui();
+    }
+
+    fn magnifier_anim_t(&self) -> f32 {
+        match self.magnifier_anim {
+            None => if self.magnifier_closing { 0.0 } else { 1.0 },
+            Some((at, opening)) => {
+                let u = (at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                let e = 1.0 - (1.0 - u).powi(3);
+                if opening { e } else { 1.0 - e }
+            }
+        }
     }
 
     /// Position/size the lens panel at the pointer and redraw
@@ -5820,9 +5914,11 @@ impl App {
         }
         // Quantize to 4px steps: slider drags then resize the
         // swap chain / shader target in steps, not per pixel.
+        let anim_t = self.magnifier_anim_t();
         let d = (ui::magnifier_diameter(
             self.settings.magnifier_size, self.scale,
-            self.width as f32, self.height as f32) / 4.0).round() * 4.0;
+            self.width as f32, self.height as f32) / 4.0).round() * 4.0
+            * (0.90 + 0.10 * anim_t);
         let (mx, my) = (
             self.last_mouse.0.clamp(0, self.width as i32),
             self.last_mouse.1.clamp(0, self.height as i32),
@@ -5835,7 +5931,7 @@ impl App {
                 resize_err = Some(e.to_string());
             }
             panel.set_offset(rect.x, rect.y);
-            panel.set_opacity(1.0);
+            panel.set_opacity(anim_t);
             panel.set_visible(true);
         }
         if let Some(e) = resize_err {
@@ -6936,6 +7032,45 @@ impl App {
         std::thread::spawn(move || crate::thumb_cache::prune(&dir, crate::thumb_cache::cap_bytes()));
     }
 
+    /// build-new 64: cycle sort with FLIP row slide. Capture
+    /// visible row tops, reorder, offsets decay in timer.
+    fn cycle_sidebar_sort(&mut self) {
+        let visible = ui::sidebar_visible_range(
+            self.layout.sidebar, self.sidebar_scroll,
+            &self.sidebar_row_heights, self.scale);
+        let mut old_tops = std::collections::HashMap::new();
+        for i in visible {
+            if let Some(item) = self.playlist.get(i) {
+                old_tops.insert(item.path.clone(),
+                    ui::sidebar_row_top(&self.sidebar_row_heights, i));
+            }
+        }
+        let scroll = self.sidebar_scroll;
+        self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
+        ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
+        if let Some(file) = &self.current_file {
+            self.current_index = self.playlist.iter().position(|i| same_path(&i.path, file));
+        }
+        self.gap_index = None;
+        self.refresh_sidebar_row_heights();
+        self.sidebar_scroll = scroll;
+        self.sidebar_scroll_display = scroll;
+        self.sidebar_scroll_base = scroll;
+        let mut offsets = std::collections::HashMap::new();
+        for (i, item) in self.playlist.iter().enumerate() {
+            if let Some(old) = old_tops.get(&item.path) {
+                let dy = old - ui::sidebar_row_top(&self.sidebar_row_heights, i);
+                if dy.abs() > 0.5 { offsets.insert(item.path.clone(), dy); }
+            }
+        }
+        self.sort_offsets = offsets.clone();
+        self.sort_anim = Some((Instant::now(), offsets));
+        self.highlight_state.set(None);
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        self.thumb_window_key = None;
+        self.request_thumbs();
+    }
+
     fn settings_row_activate(&mut self, row: usize) {
         match row {
             0 => {
@@ -6952,16 +7087,7 @@ impl App {
                 let target = !self.settings.amf_frc_enabled;
                 self.apply_amf_frc(target);
             }
-            3 => {
-                self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
-                ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
-                self.refresh_sidebar_row_heights();
-                if let Some(file) = &self.current_file {
-                    self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
-                }
-                self.thumb_window_key = None;
-                self.request_thumbs();
-            }
+            3 => { self.cycle_sidebar_sort(); }
             4 => {
                 self.settings.thumb_size = self.settings.thumb_size.next();
                 self.refresh_sidebar_row_heights();
@@ -7018,6 +7144,8 @@ impl App {
                 self.favorites_mode, self.favorites.count()));
         }
         self.pressed_hit = hit;
+        self.pressed_at = Some(Instant::now());
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         // Always reset first: a drag mode left over from an
         // interrupted drag must not turn this click into a drag.
         self.drag_mode = DragMode::None;
@@ -7114,6 +7242,10 @@ impl App {
         }
         let pressed = self.pressed_hit;
         self.pressed_hit = Hit::None;
+        self.pressed_at = None;
+        self.released_hit = pressed;
+        self.released_at = Some(Instant::now());
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         let was_drag = self.drag_mode != DragMode::None;
         self.drag_mode = DragMode::None;
         // Take the seek target BEFORE ReleaseCapture:
@@ -7246,16 +7378,9 @@ impl App {
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
                     if self.live_mode { return true; }
-                    self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
-                    ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
-                    if let Some(file) = &self.current_file {
-                        self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
-                    }
-                    self.gap_index = None;
-                    self.refresh_sidebar_row_heights();
+                    self.cycle_sidebar_sort();
                     self.save_settings();
                     self.sync_sidebar_scroll(true);
-                    self.request_thumbs();
                 }
                 Hit::SidebarItem(i) => self.play_index(i),
                 Hit::SettingsRow(row) => self.settings_click(row),
@@ -7861,6 +7986,8 @@ impl App {
                             .insert(path.clone(), img.width as f32 / img.height as f32);
                     }
                     self.thumb_bytes += img.bgra.len();
+                    self.thumb_fade.insert(path.clone(), Instant::now());
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     self.thumbs.insert(path.clone(), std::sync::Arc::new(ThumbPixels {
                         width: img.width,
                         height: img.height,
@@ -8412,6 +8539,54 @@ impl App {
             self.stop_page_anim(true);
         } else if self.page_anim.is_some() {
             active = true;
+        }
+        // build-new 64 animations.
+        if let Some((at, opening)) = self.magnifier_anim {
+            if at.elapsed().as_secs_f32() >= 0.22 {
+                self.magnifier_anim = None;
+                if !opening {
+                    self.magnifier_enabled = false;
+                    self.magnifier_closing = false;
+                    if let Some(panel) = &self.panel_magnifier {
+                        panel.set_opacity(0.0);
+                        panel.set_visible(false);
+                    }
+                    self.commit_dcomp("magnifier off");
+                    self.restore_cursor();
+                } else {
+                    self.sync_magnifier(true);
+                }
+            } else {
+                active = true;
+                self.sync_magnifier(true);
+            }
+            self.redraw_ui();
+        }
+        if !self.thumb_fade.is_empty() {
+            self.thumb_fade.retain(|_, at| at.elapsed().as_secs_f32() < 0.18);
+            active = true;
+            self.redraw_sidebar_content();
+        }
+        if let Some((at, offsets)) = &self.sort_anim {
+            let u = (at.elapsed().as_secs_f32() / 0.32).clamp(0.0, 1.0);
+            if u >= 1.0 {
+                self.sort_anim = None;
+                self.sort_offsets.clear();
+            } else {
+                active = true;
+                let e = 1.0 - (1.0 - u).powi(3);
+                self.sort_offsets = offsets.iter()
+                    .map(|(k, v)| (k.clone(), v * (1.0 - e))).collect();
+            }
+            self.redraw_sidebar_content();
+        }
+        if matches!(self.highlight_state.get(), Some((_, at, _)) if at.elapsed().as_secs_f32() < 0.28)
+            || matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.18)
+            || self.pressed_hit != Hit::None
+            || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.28)
+        {
+            active = true;
+            self.redraw_ui();
         }
         if let Some(at) = self.favorite_anim {
             if at.elapsed().as_secs_f32() >= 0.28 {

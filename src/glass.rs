@@ -169,6 +169,13 @@ pub struct UiSnapshot<'a> {
     pub magnifier_square: bool,
     pub magnifier_size: f64,
     pub magnifier_zoom: f64,
+    /// build-new 64 animation inputs.
+    pub thumb_fade: &'a std::collections::HashMap<std::path::PathBuf, std::time::Instant>,
+    pub sort_offsets: &'a std::collections::HashMap<std::path::PathBuf, f32>,
+    pub highlight: Option<(f32, f32)>,
+    pub icon_swap_t: f32,
+    pub press_hit: Hit,
+    pub press_scale: f32,
 }
 
 impl UiSnapshot<'_> {
@@ -1027,7 +1034,17 @@ impl GlassRenderer {
         self.button_bg_dark(r, hit, snap);
         let t = snap.level(hit);
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        self.hover_icon(cx, cy, t, s, draw);
+        let k = if snap.press_hit == hit { snap.press_scale } else { 1.0 };
+        if (k - 1.0).abs() > 0.001 {
+            unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: k, M12: 0.0, M21: 0.0, M22: k,
+                M31: cx * (1.0 - k), M32: cy * (1.0 - k) }); }
+            self.hover_icon(cx, cy, t, s, draw);
+            unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }); }
+        } else {
+            self.hover_icon(cx, cy, t, s, draw);
+        }
     }
 
     fn hover_icon(&self, cx: f32, cy: f32, t: f32, s: f32, draw: &dyn Fn(D2D1_COLOR_F)) {
@@ -1654,8 +1671,14 @@ impl GlassRenderer {
             });
         }
         let (cx, cy) = (c.play.x + c.play.w / 2.0, c.play.y + c.play.h / 2.0);
-        self.icon_button(c.play, Hit::Play, snap, &|fg| {
-            if snap.paused || !snap.has_file {
+        let swap = snap.icon_swap_t.clamp(0.0, 1.0);
+        let draw_glyph = |paused: bool, alpha: f32, k: f32| {
+            if alpha <= 0.01 { return; }
+            let fg = white(0.96 * alpha);
+            unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: k, M12: 0.0, M21: 0.0, M22: k,
+                M31: cx * (1.0 - k), M32: cy * (1.0 - k) }); }
+            if paused {
                 self.line(cx - 5.0 * s, cy - 9.0 * s, cx - 5.0 * s, cy + 9.0 * s, fg, 3.0 * s);
                 self.line(cx - 5.0 * s, cy - 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
                 self.line(cx - 5.0 * s, cy + 9.0 * s, cx + 10.0 * s, cy, fg, 3.0 * s);
@@ -1663,7 +1686,13 @@ impl GlassRenderer {
                 self.fill_rounded(Rect::new(cx - 8.0 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
                 self.fill_rounded(Rect::new(cx + 2.5 * s, cy - 9.0 * s, 5.5 * s, 18.0 * s), 2.0 * s, fg);
             }
-        });
+            unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }); }
+        };
+        self.button_bg_dark(c.play, Hit::Play, snap);
+        let cur_paused = snap.paused || !snap.has_file;
+        if swap < 1.0 { draw_glyph(!cur_paused, 1.0 - swap, 1.0 - 0.15 * swap); }
+        draw_glyph(cur_paused, swap.max(0.01), 0.85 + 0.15 * swap);
         // Right cluster: favorites star, speed pill, auto-hide
         // eye, list, fullscreen (gear floated out in build-new 24). Star is
         // yellow-filled when the current file is favorited or
@@ -1952,6 +1981,12 @@ impl GlassRenderer {
             snap.sidebar_row_heights,
             s,
         );
+        if let Some((top, hh)) = snap.highlight {
+            let hy = overscan + top - base_scroll + 3.0 * s;
+            let hrow = Rect::new(10.0 * s, hy, sidebar.w - 28.0 * s, (hh - 6.0 * s).max(0.0));
+            self.fill_rounded(hrow, 14.0 * s, white(0.12));
+            self.stroke_rounded(hrow, 14.0 * s, white(0.45), 1.0 * s);
+        }
         for i in visible {
             let item = &snap.playlist[i];
             let item_h = snap.sidebar_row_heights.get(i).copied().unwrap_or_else(|| {
@@ -1964,11 +1999,12 @@ impl GlassRenderer {
                     s,
                 )
             });
-            let y = overscan + ui::sidebar_row_top(snap.sidebar_row_heights, i) - base_scroll;
+            let y = overscan + ui::sidebar_row_top(snap.sidebar_row_heights, i) - base_scroll
+                + snap.sort_offsets.get(&item.path).copied().unwrap_or(0.0);
             // Right gutter reserved for the scrollbar thumb.
             let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
-            if is_current {
+            if is_current && snap.highlight.is_none() {
                 // Current row frame (build-new 42): translucent
                 // bright fill + white rim, NO backdrop sampling.
                 // Rows are pre-drawn into the overscan content
@@ -1977,7 +2013,7 @@ impl GlassRenderer {
                 // while scrolling (41 glass frame looked stuck).
                 self.fill_rounded(row, 14.0 * s, white(0.12));
                 self.stroke_rounded(row, 14.0 * s, white(0.45), 1.0 * s);
-            } else if snap.hover == Hit::SidebarItem(i) {
+            } else if !is_current && snap.hover == Hit::SidebarItem(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
             }
             // Thumbnail at the video's OWN aspect ratio, whole
@@ -1997,10 +2033,16 @@ impl GlassRenderer {
             if item.url.is_some() {
                 // fall through to text only
             } else {
+            let fade = snap.thumb_fade.get(&item.path)
+                .map(|at| (at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            if fade < 1.0 {
+                self.fill_rounded(thumb, 9.0 * s, color(0.16, 0.17, 0.20, 0.65));
+            }
             let drew_thumb = snap
                 .thumbs
                 .get(&item.path)
-                .map(|px| self.draw_thumb_bitmap(&item.path, px, thumb, 9.0 * s))
+                .map(|px| self.draw_thumb_bitmap_alpha(&item.path, px, thumb, 9.0 * s, fade))
                 .unwrap_or(false);
             if !drew_thumb {
                 self.fill_rounded(thumb, 9.0 * s, color(0.16, 0.17, 0.20, 0.65));
@@ -2531,12 +2573,13 @@ impl GlassRenderer {
     /// caller sized to the video's native aspect ratio: full
     /// source frame, no crop, no stretch, no bars. Creates/caches
     /// the D2D bitmap on first use (LRU, bounded).
-    fn draw_thumb_bitmap(
+    fn draw_thumb_bitmap_alpha(
         &self,
         path: &std::path::Path,
         px: &ThumbPixels,
         dest: Rect,
         radius: f32,
+        alpha: f32,
     ) -> bool {
         use windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED;
         use windows::Win32::Graphics::Direct2D::{
@@ -2611,7 +2654,7 @@ impl GlassRenderer {
                 &self.d2d,
                 &bitmap,
                 Some(&d2d_rect(dest)),
-                1.0,
+                alpha.clamp(0.0, 1.0),
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 Some(&d2d_rect(src)),
             );
