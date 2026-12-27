@@ -612,6 +612,12 @@ struct App {
     thumb_fade: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
     native: app_native::NativeLayers,
     panel_highlight: std::cell::RefCell<Option<Panel>>,
+    /// build-new 72: top cap / stretchy middle / bottom cap
+    /// child layers of the highlight root. Height morphs by
+    /// compositor scale+offset, never ResizeBuffers.
+    highlight_parts: std::cell::RefCell<Vec<Panel>>,
+    /// (width, cap height) the parts were last drawn at.
+    highlight_geom: std::cell::Cell<Option<(f32, f32)>>,
     scroll_ms_override: Option<u32>,
     highlight_hold: std::cell::Cell<bool>,
     highlight: std::cell::Cell<Option<HighlightMove>>,
@@ -874,6 +880,10 @@ fn sidebar_clip_radius(scale: f32) -> (f32, f32) {
 struct HighlightMove {
     from: f32,
     to: f32,
+    /// build-new 72: frame height rides the same ease-out
+    /// cubic and duration as the position.
+    from_h: f32,
+    to_h: f32,
     base: f32,
     started: Instant,
     ms: u32,
@@ -1079,6 +1089,15 @@ impl App {
         if let Some(panel) = &panel_highlight {
             panel.set_visible(false);
         }
+        // build-new 72: three pieces under the highlight root
+        // (top cap, stretchy middle, bottom cap).
+        let highlight_parts: Vec<Panel> = match &panel_highlight {
+            Some(root) => ["highlight-top", "highlight-mid", "highlight-bottom"]
+                .iter()
+                .filter_map(|name| make_layer(&root.visual, name))
+                .collect(),
+            None => Vec::new(),
+        };
         let panel_sidebar = make_sidebar_panel("sidebar");
         let panel_scroll_knob = make_sidebar_panel("scroll-knob");
         let panel_sidebar_merged = make_sidebar_panel("sidebar-merged");
@@ -1270,6 +1289,8 @@ impl App {
             thumb_fade: Default::default(),
             native,
             panel_highlight: std::cell::RefCell::new(panel_highlight),
+            highlight_parts: std::cell::RefCell::new(highlight_parts),
+            highlight_geom: std::cell::Cell::new(None),
             highlight: std::cell::Cell::new(None),
             scroll_ms_override: None,
             highlight_hold: std::cell::Cell::new(false),
@@ -4814,6 +4835,10 @@ impl App {
         let mut slot = self.panel_highlight.borrow_mut();
         let Some(panel) = slot.as_mut() else { return };
         let Some(glass) = &self.glass else { return };
+        let mut parts = self.highlight_parts.borrow_mut();
+        if parts.len() < 3 {
+            return;
+        }
         let Some(idx) = self.current_index.filter(|i| *i < self.sidebar_row_heights.len()) else {
             panel.set_visible(false);
             self.highlight.set(None);
@@ -4825,61 +4850,131 @@ impl App {
         let w = (self.layout.sidebar.w - 28.0 * s).max(2.0).round();
         let h = (self.sidebar_row_heights[idx] - 6.0 * s).max(2.0).round();
         let base = self.sidebar_scroll_base;
-        let size_changed = (panel.rect.w - w).abs() > 0.5 || (panel.rect.h - h).abs() > 0.5;
-        if size_changed {
-            if let Err(e) = panel.resize(ui::Rect::new(0.0, 0.0, w, h)) {
-                self.log(&format!("highlight resize failed: {e}"));
-                return;
+        // build-new 72: pieces are preallocated to the widest
+        // sidebar and redrawn only when width/scale changes;
+        // a row switch (any aspect) does ZERO ResizeBuffers
+        // and ZERO redraw, so nothing can flash.
+        let cap = (16.0 * s).round().max(4.0);
+        let unit = (8.0 * s).round().max(2.0);
+        let geom_changed = self.highlight_geom.get()
+            .is_none_or(|(gw, gc)| (gw - w).abs() > 0.5 || (gc - cap).abs() > 0.5);
+        if geom_changed {
+            let alloc_w = (640.0 * s).max(w);
+            for (i, part) in parts.iter_mut().enumerate() {
+                let ph = if i == 1 { unit } else { cap };
+                if let Err(e) = part.resize_prealloc(
+                    ui::Rect::new(0.0, 0.0, w, ph), alloc_w, ph) {
+                    self.log(&format!("highlight part resize failed: {e}"));
+                    return;
+                }
+                glass.draw_highlight_part(part, w, cap, self.scale, i as u8);
             }
-            glass.draw_highlight(panel, w, h, self.scale);
+            self.highlight_geom.set(Some((w, cap)));
         }
         let prev = self.highlight.get();
-        // build-new 71: while a switch is being set up, only pin the
-        // frame to its OLD row under the new buffer base. Skipping
-        // this left it shifted by (new base - old base), cutting
-        // across a neighbouring thumbnail. No commit here: the
-        // caller's content offset commits both together.
+        let y = |top: f32| sidebar_overscan(self.scale) + top + 3.0 * s - base;
+        let x = (10.0 * s).round();
+        // Pin the three pieces at a static frame height.
+        let pin_pieces = |parts: &mut [Panel], height: f32| {
+            parts[0].set_offset(0.0, 0.0);
+            parts[1].set_offset(0.0, cap);
+            let mid = ((height - cap * 2.0).max(0.0)) / unit;
+            if let Err(e) = self.dcomp_device.set_scale_y(&parts[1].visual, mid) {
+                self.log(&format!("highlight mid scale failed: {e}"));
+            }
+            parts[2].set_offset(0.0, height - cap);
+            for part in parts.iter() {
+                part.set_visible(true);
+            }
+        };
+        // build-new 71+72: while a switch is being set up, pin
+        // the frame to its OLD row and OLD height under the
+        // new buffer base. No commit here: the caller's
+        // content offset commits both together.
         if self.highlight_hold.get() {
             if let Some(m) = prev {
                 let t = m.started.elapsed().as_secs_f32();
-                let at = glass::ease_out_value(m.from, m.to, t, m.ms as f32 / 1000.0);
-                panel.set_offset((10.0 * s).round(),
-                    sidebar_overscan(self.scale) + at + 3.0 * s - base);
-                self.highlight.set(Some(HighlightMove { from: at, to: at, base, ms: 0, ..m }));
+                let dur = m.ms as f32 / 1000.0;
+                let at = glass::ease_out_value(m.from, m.to, t, dur);
+                let at_h = glass::ease_out_value(m.from_h, m.to_h, t, dur);
+                panel.set_offset(x, y(at));
+                pin_pieces(&mut parts, at_h);
+                panel.set_visible(true);
+                self.highlight.set(Some(HighlightMove {
+                    from: at, to: at, from_h: at_h, to_h: at_h,
+                    base, ms: 0, ..m
+                }));
             }
             return;
         }
         let rebased = prev.is_some_and(|m| (m.base - base).abs() >= 0.5);
-        if slide_ms.is_none() && !size_changed
-            && prev.is_some_and(|m| (m.to - to).abs() < 0.5 && (m.base - base).abs() < 0.5) {
+        if slide_ms.is_none() && !geom_changed
+            && prev.is_some_and(|m| (m.to - to).abs() < 0.5
+                && (m.to_h - h).abs() < 0.5
+                && (m.base - base).abs() < 0.5) {
             panel.set_visible(true);
             return;
         }
-        let (current, remaining) = match prev {
+        let (current, current_h, remaining) = match prev {
             Some(m) => {
                 let t = m.started.elapsed().as_secs_f32();
+                let dur = m.ms as f32 / 1000.0;
                 let left = m.ms.saturating_sub((t * 1000.0) as u32);
-                (glass::ease_out_value(m.from, m.to, t, m.ms as f32 / 1000.0), left)
+                (glass::ease_out_value(m.from, m.to, t, dur),
+                 glass::ease_out_value(m.from_h, m.to_h, t, dur), left)
             }
-            None => (to, 0),
+            None => (to, h, 0),
         };
-        let ms = slide_ms.unwrap_or(remaining);
-        let y = |top: f32| sidebar_overscan(self.scale) + top + 3.0 * s - base;
-        let x = (10.0 * s).round();
-        panel.set_offset(x, y(current));
+        // A height-only change (thumbnail aspect arriving for
+        // the playing row) still morphs, never hard-jumps.
+        let ms = slide_ms.unwrap_or(if (current_h - h).abs() > 0.5
+            || (current - to).abs() > 0.5 {
+            remaining.max(CENTER_MS)
+        } else {
+            remaining
+        });
         panel.set_visible(true);
-        if ms > 0 && (current - to).abs() > 0.5 {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY,
-                y(current), y(to), ms, &self.paths.logs.join("app.log"));
+        if ms > 0 && prev.is_some()
+            && ((current - to).abs() > 0.5 || (current_h - h).abs() > 0.5) {
+            // Arm position + height first, commit ONCE: root
+            // offset, bottom-cap offset and middle scale all
+            // start on the same compositor frame, same curve,
+            // same duration. Corners/stroke never deform.
+            let log = self.paths.logs.join("app.log");
+            parts[0].set_offset(0.0, 0.0);
+            parts[1].set_offset(0.0, cap);
+            for part in parts.iter() {
+                part.set_visible(true);
+            }
+            let mid_from = ((current_h - cap * 2.0).max(0.0)) / unit;
+            let mid_to = ((h - cap * 2.0).max(0.0)) / unit;
+            if let Err(e) = self.dcomp_device.animate_scale_y(
+                &parts[1].visual, mid_from, mid_to, ms) {
+                self.log(&format!("highlight mid animate failed: {e}"));
+                let _ = self.dcomp_device.set_scale_y(&parts[1].visual, mid_to);
+            }
+            glass::animate_deferred(&self.dcomp_device, &parts[2].visual,
+                AnimProp::OffsetY, current_h - cap, h - cap, ms, &log);
+            // Pin X (and the start Y) statically first:
+            // set_offset clears any OffsetY animation, so the
+            // glide is armed after it, exactly once.
+            panel.set_offset(x, y(current));
+            glass::animate_deferred(&self.dcomp_device, &panel.visual,
+                AnimProp::OffsetY, y(current), y(to), ms, &log);
+            if !rebased {
+                self.commit_dcomp("highlight glide");
+            }
         } else {
             panel.set_offset(x, y(to));
+            pin_pieces(&mut parts, h);
             // A rebase commits together with the content offset.
             if !rebased {
                 self.commit_dcomp("highlight place");
             }
         }
         self.highlight.set(Some(HighlightMove {
-            from: current, to, base, started: Instant::now(), ms,
+            from: current, to, from_h: current_h, to_h: h,
+            base, started: Instant::now(), ms,
         }));
     }
 

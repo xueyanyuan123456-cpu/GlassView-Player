@@ -517,6 +517,11 @@ impl GlassRenderer {
             unsafe { self.d2d.DrawRoundedRectangle(&rounded(r, radius), &b, width, None) };
         }
     }
+    fn fill_rect(&self, r: Rect, c: D2D1_COLOR_F) {
+        if let Some(b) = self.brush(c) {
+            unsafe { self.d2d.FillRectangle(&d2d_rect(r), &b) };
+        }
+    }
     fn fill_circle(&self, cx: f32, cy: f32, radius: f32, c: D2D1_COLOR_F) {
         if let Some(b) = self.brush(c) {
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: radius, radiusY: radius };
@@ -2062,6 +2067,40 @@ impl GlassRenderer {
         self.end(panel);
     }
 
+    /// build-new 72: one of three highlight pieces (0 top cap,
+    /// 1 stretchy middle, 2 bottom cap). Caps are drawn as a
+    /// rounded rect twice the cap height, clipped by their own
+    /// surface, so corners/stroke never deform; only the
+    /// middle scales vertically and the bottom cap translates.
+    /// Height therefore morphs on the compositor with zero
+    /// ResizeBuffers and zero per-frame redraw.
+    pub fn draw_highlight_part(&self, panel: &Panel, w: f32, cap: f32, scale: f32, part: u8) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(scale);
+        let iw = (w - 2.0).max(0.0);
+        match part {
+            0 => {
+                let r = Rect::new(1.0, 1.0, iw, (cap * 2.0 - 2.0).max(0.0));
+                self.fill_rounded(r, 14.0 * s, white(0.10));
+                self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
+            }
+            2 => {
+                let r = Rect::new(1.0, 1.0 - cap, iw, (cap * 2.0 - 2.0).max(0.0));
+                self.fill_rounded(r, 14.0 * s, white(0.10));
+                self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
+            }
+            _ => {
+                let uh = panel.rect.h.max(1.0);
+                self.fill_rect(Rect::new(1.0, 0.0, iw, uh), white(0.10));
+                self.line(1.0, 0.0, 1.0, uh, white(0.55), 1.2 * s);
+                self.line(w - 1.0, 0.0, w - 1.0, uh, white(0.55), 1.2 * s);
+            }
+        }
+        self.end(panel);
+    }
+
     fn draw_sidebar_content_inner(
         &self, sidebar: Rect, snap: &UiSnapshot,
         base_scroll: f32, overscan: f32,
@@ -3088,6 +3127,36 @@ impl DcompDevice {
         }
     }
 
+    /// build-new 72: vertical-only scale (highlight middle).
+    /// Ease-out cubic, no commit: caller commits once with
+    /// the matching offset animations.
+    pub fn animate_scale_y(&self, visual: &IDCompositionVisual, from: f32, to: f32,
+                           duration_ms: u32) -> windows::core::Result<()> {
+        let anim = ease_out_animation(self, from, to, duration_ms)
+            .ok_or_else(|| windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG))?;
+        let transform = self.create_scale_transform()?;
+        unsafe {
+            transform.SetCenterX2(0.0)?;
+            transform.SetCenterY2(0.0)?;
+            transform.SetScaleX2(1.0)?;
+            transform.SetScaleY(&anim)?;
+            visual.SetTransform(&transform)
+        }
+    }
+
+    pub fn set_scale_y(&self, visual: &IDCompositionVisual, value: f32)
+        -> windows::core::Result<()> {
+        let transform = self.create_scale_transform()?;
+        unsafe {
+            transform.SetCenterX2(0.0)?;
+            transform.SetCenterY2(0.0)?;
+            transform.SetScaleX2(1.0)?;
+            transform.SetScaleY2(value)?;
+            visual.SetTransform(&transform)
+        }
+    }
+
     pub fn animate_offset_y(&self, visual: &IDCompositionVisual, keys: &[(f32, f32)])
         -> windows::core::Result<()> {
         let anim = self.keyframes(keys)?;
@@ -3573,6 +3642,23 @@ pub fn animate(
     animate_inner(dcomp, visual, prop, from, to, duration_ms, log_path, Curve::EaseOut);
 }
 
+/// build-new 72: same ease-out animation, but NO commit.
+/// Several properties (highlight offset + height pieces)
+/// are armed first, then the caller commits exactly once,
+/// so they start on the same compositor frame.
+pub fn animate_deferred(
+    dcomp: &DcompDevice,
+    visual: &IDCompositionVisual,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+    duration_ms: u32,
+    log_path: &std::path::Path,
+) {
+    animate_inner_delayed_commit(dcomp, visual, prop, from, to, 0, duration_ms,
+        log_path, Curve::EaseOut, false);
+}
+
 fn animate_inner(
     dcomp: &DcompDevice,
     visual: &IDCompositionVisual,
@@ -3596,6 +3682,22 @@ fn animate_inner_delayed(
     duration_ms: u32,
     log_path: &std::path::Path,
     curve: Curve,
+) {
+    animate_inner_delayed_commit(dcomp, visual, prop, from, to, delay_ms,
+        duration_ms, log_path, curve, true);
+}
+
+fn animate_inner_delayed_commit(
+    dcomp: &DcompDevice,
+    visual: &IDCompositionVisual,
+    prop: AnimProp,
+    from: f32,
+    to: f32,
+    delay_ms: u32,
+    duration_ms: u32,
+    log_path: &std::path::Path,
+    curve: Curve,
+    commit: bool,
 ) {
     // Never swallow a failed animation silently: if setting the
     // animation or committing fails, pin the static final value so
@@ -3635,6 +3737,9 @@ fn animate_inner_delayed(
                 }
             }
             None => set_static(visual),
+        }
+        if !commit {
+            return;
         }
         if let Err(e) = dcomp.commit() {
             append_log(log_path, &format!("dcomp animate Commit failed: {e}"));
