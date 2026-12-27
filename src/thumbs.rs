@@ -932,6 +932,12 @@ mod win {
                 }
             }
 
+            // build-new 56 identity check: a late frame from the
+            // previous (timed-out) file must never be rendered or
+            // stored under this file. Current entry must be ours.
+            if self.get_int("playlist-entry-id") != entry_id {
+                return Outcome::Failed;
+            }
             // ---- stream info ------------------------------------------
             // No selected video track (audio-only file): `vid` reads
             // back as "no", so the int64 get fails.
@@ -955,6 +961,9 @@ mod win {
                 Wait::Ready | Wait::RenderAnyway => {}
                 Wait::Failed => return Outcome::Failed,
                 Wait::Dead => return Outcome::InstanceDead,
+            }
+            if self.get_int("playlist-entry-id") != entry_id {
+                return Outcome::Failed;
             }
             if !self.render_into(&rt) {
                 return Outcome::InstanceDead;

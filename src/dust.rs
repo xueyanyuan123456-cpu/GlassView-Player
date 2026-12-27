@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,7 +65,7 @@ struct Job {
 }
 
 pub struct Dust {
-    jobs: Sender<Job>,
+    jobs: SyncSender<Job>,
     generation: Arc<AtomicU64>,
     /// Worker device + factory, published once the worker
     /// prewarms (build-new 34: UI thread creates hosted
@@ -77,7 +77,7 @@ pub struct Dust {
 
 impl Dust {
     pub fn start(log: std::path::PathBuf) -> Self {
-        let (jobs, inbox) = channel::<Job>();
+        let (jobs, inbox) = sync_channel::<Job>(1); // build-new 56: bounded, rapid toggles merge/fail fast
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
         let device = Arc::new(Mutex::new(None));
@@ -179,13 +179,21 @@ impl Dust {
         };
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (shown, wait) = channel();
-        if let Err(e) = self.jobs.send(Job {
+        // build-new 56: never queue unbounded pixel jobs behind a
+        // running effect (each submit blocked UI up to 150 ms).
+        // Full queue = superseded toggle: cancel current, fail fast
+        // to the normal animation.
+        if let Err(e) = self.jobs.try_send(Job {
             source, rect, scale, radius, duration, reverse, generation, shown, host,
         }) {
-            if let Source::Live { handles, .. } = e.0.source {
+            let job = match e {
+                TrySendError::Full(j) | TrySendError::Disconnected(j) => j,
+            };
+            if let Source::Live { handles, .. } = job.source {
                 close_handles(handles);
             }
-            release_host(e.0.host);
+            release_host(job.host);
+            self.cancel();
             return false;
         }
         let ok = wait.recv_timeout(Duration::from_millis(150)) == Ok(true);

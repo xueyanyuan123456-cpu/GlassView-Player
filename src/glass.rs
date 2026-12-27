@@ -1317,7 +1317,13 @@ impl GlassRenderer {
     fn begin(&self, panel: &Panel) -> bool {
         if let Some((w, h)) = self.content_armed.take() {
             let Ok(t) = shared_texture(&self.device, &self.d2d, w, h, D2D1_BITMAP_OPTIONS_TARGET)
-            else { return false };
+            else {
+                // build-new 56: failed draw clears every arm.
+                self.live_armed.set(false);
+                self.capture_armed.set(false);
+                self.capture_size.set(None);
+                return false;
+            };
             unsafe {
                 self.d2d.SetTarget(&t.bitmap);
                 self.d2d.BeginDraw();
@@ -1329,11 +1335,17 @@ impl GlassRenderer {
         }
         if self.live_armed.replace(false) {
             let mut live = self.live.borrow_mut();
-            let Some(live) = live.as_mut() else { return false };
+            let Some(live) = live.as_mut() else {
+                self.capture_armed.set(false);
+                self.capture_size.set(None);
+                return false;
+            };
             let slot = live.next;
             // Writer takes key 0; timeout 0 so a busy reader
             // skips this tick instead of stalling the UI.
             if unsafe { live.slots[slot].mutex.AcquireSync(0, 0) }.is_err() {
+                self.capture_armed.set(false);
+                self.capture_size.set(None);
                 return false;
             }
             live.writing = Some(slot);
@@ -1371,6 +1383,10 @@ impl GlassRenderer {
                 Ok(surface) => surface,
                 Err(e) => {
                     self.log_once(format!("glass: GetBuffer failed: {e}"));
+                    self.content_armed.set(None);
+                    self.live_armed.set(false);
+                    self.capture_armed.set(false);
+                    self.capture_size.set(None);
                     return false;
                 }
             };
@@ -1388,6 +1404,10 @@ impl GlassRenderer {
                 Ok(bitmap) => bitmap,
                 Err(e) => {
                     self.log_once(format!("glass: CreateBitmapFromDxgiSurface failed: {e}"));
+                    self.content_armed.set(None);
+                    self.live_armed.set(false);
+                    self.capture_armed.set(false);
+                    self.capture_size.set(None);
                     return false;
                 }
             };

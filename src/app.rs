@@ -81,7 +81,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LBUTTON, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
+    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -4426,6 +4426,12 @@ impl App {
     /// UI wake, popup open (via show_ui) and focus loss, so the
     /// pointer can never stay invisible over other apps.
     fn restore_cursor(&mut self) {
+        // build-new 56: magnifier owns the hidden cursor.
+        if self.magnifier_enabled {
+            self.cursor_hidden = true;
+            unsafe { SetCursor(None); }
+            return;
+        }
         if self.cursor_hidden {
             self.cursor_hidden = false;
             unsafe {
@@ -5335,16 +5341,21 @@ impl App {
     fn toggle_magnifier(&mut self) {
         self.magnifier_enabled = !self.magnifier_enabled;
         if self.magnifier_enabled {
+            self.cursor_hidden = true;
+            unsafe { SetCursor(None); }
             // Lens needs a backdrop even while paused / UI hidden.
             self.last_backdrop_capture = None;
             self.sync_magnifier(true);
             if self.current_file.is_some() && self.get_property_flag("pause") {
                 self.render_frame_forced();
             }
-        } else if let Some(panel) = &self.panel_magnifier {
-            panel.set_opacity(0.0);
-            panel.set_visible(false);
-            self.commit_dcomp("magnifier off");
+        } else {
+            if let Some(panel) = &self.panel_magnifier {
+                panel.set_opacity(0.0);
+                panel.set_visible(false);
+                self.commit_dcomp("magnifier off");
+            }
+            self.restore_cursor();
         }
         self.log(&format!("magnifier={}", self.magnifier_enabled));
         self.redraw_ui();
@@ -6905,17 +6916,18 @@ impl App {
         self.redraw_control();
     }
 
-    fn on_mouse_move(&mut self, x: i32, y: i32) {
+    fn on_mouse_move(&mut self, x: i32, y: i32, left_down: bool) {
         self.last_mouse = (x, y);
-        // build-new 50: if the physical left button is up
-        // but a drag/press is still armed, its button-up
-        // was swallowed somewhere — end the drag now
-        // instead of sticking the gear to the pointer.
+        // build-new 50/56: if the left button was up at this
+        // message's time but a drag/press is still armed, its
+        // button-up was swallowed — end the drag instead of
+        // sticking the gear. Message wparam state, not async:
+        // queued moves must not be killed by a later release.
         if (self.drag_mode != DragMode::None
             || self.pressed_hit != Hit::None
             || self.slider_drag.is_some()
             || matches!(self.press, Some(p) if p.button == Button::Left))
-            && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0
+            && !left_down
         {
             self.cancel_pointer_drag("mouse move left button up", CaptureOwner::Main);
         }
@@ -8173,10 +8185,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // itself to menu hover while the menu is open.
             debug_assert!(ui::menu_modal_allows(app.popup_open().is_some(), ui::ModalInput::MouseMove));
             let (x, y) = mouse_pos(lparam);
-            app.on_mouse_move(x, y);
+            app.on_mouse_move(x, y, wparam.0 & 0x0001 != 0);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            // build-new 56: a fresh press supersedes any stale
+            // swallow flag whose matching up landed outside the
+            // main window (it must not eat this click's up).
+            app.swallow_left_up = false;
             if app.autoscroll.is_some() {
                 app.stop_autoscroll();
                 app.swallow_left_up = true;
@@ -8429,6 +8445,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            app.swallow_left_up = false;
             let (x, y) = mouse_pos(lparam);
             if !local.contains(x as f32, y as f32) {
                 // Outside: dismiss only.

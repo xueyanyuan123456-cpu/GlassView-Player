@@ -34,7 +34,7 @@ pub fn entry_path(dir: &Path, video: &Path) -> Option<PathBuf> {
     let mut h = fnv1a(0xcbf2_9ce4_8422_2325, video.to_string_lossy().to_lowercase().as_bytes());
     h = fnv1a(h, &meta.len().to_le_bytes());
     h = fnv1a(h, &mtime.as_nanos().to_le_bytes());
-    Some(dir.join(format!("{h:016x}.v2.jpg")))
+    Some(dir.join(format!("{h:016x}.v3.jpg")))
 }
 
 pub fn load(file: &Path) -> Option<ThumbImage> {
@@ -67,8 +67,8 @@ pub fn store(file: &Path, img: &ThumbImage) {
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, 85);
     // build-new 54: optimized Huffman writes component-separated
     // scans that zune-jpeg 0.4 mis-decodes (block mosaic); keep
-    // default interleaved tables. Cache ext bumped to .v2.jpg so
-    // build-new 53 entries are ignored.
+    // default interleaved tables. Cache ext bumped to .v3.jpg (build-new 56) so
+    // possibly cross-written older entries are ignored once.
     if encoder
         .encode(&img.bgra, w, h, jpeg_encoder::ColorType::Bgra)
         .is_err()
