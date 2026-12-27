@@ -5672,6 +5672,21 @@ impl App {
             script.len(), script, data.len(), data)
     }
 
+    /// Set the `vf` property directly. A command string is split at
+    /// spaces, which broke install paths containing them.
+    fn set_rife_filter(&self) -> bool {
+        let Some(mpv) = &self.mpv else { return false };
+        let Ok(value) = CString::new(self.rife_filter()) else { return false };
+        let rc = unsafe {
+            (mpv.loaded.api.set_property_string)(mpv.handle, c"vf".as_ptr(), value.as_ptr())
+        };
+        if rc < 0 {
+            self.log(&format!("rife filter rejected rc={rc} {}",
+                error_text(&mpv.loaded.api, rc)));
+        }
+        rc >= 0
+    }
+
     fn remove_rife_filter(&self) {
         let vf = self.get_property_string("vf").unwrap_or_default();
         if vf.contains("vapoursynth") {
@@ -5690,8 +5705,7 @@ impl App {
         } else if !suspend && self.rife_suspended {
             self.rife_suspended = false;
             if self.settings.rife_enabled {
-                let cmd = format!("vf set {}", self.rife_filter());
-                let ok = self.command(&cmd);
+                let ok = self.set_rife_filter();
                 self.log(&format!("rife resumed ok={ok}"));
             }
         }
@@ -5714,8 +5728,7 @@ impl App {
             if self.speed > 1.001 {
                 self.rife_suspended = true;
             } else {
-                let cmd = format!("vf set {}", self.rife_filter());
-                if !self.command(&cmd) {
+                if !self.set_rife_filter() {
                     self.settings.rife_enabled = false;
                     self.command("set hwdec d3d11va");
                     self.set_title("RIFE 插帧开启失败，详见 data/logs/app.log");
@@ -5733,8 +5746,7 @@ impl App {
     /// Re-create the filter after a multiplier or model change.
     fn reload_rife(&mut self) {
         if self.settings.rife_enabled && !self.rife_suspended {
-            let cmd = format!("vf set {}", self.rife_filter());
-            self.command(&cmd);
+            self.set_rife_filter();
         }
     }
 
