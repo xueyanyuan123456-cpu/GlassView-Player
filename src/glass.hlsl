@@ -1,0 +1,363 @@
+// See glass_shader.rs for origin and licence note.
+cbuffer Glass : register(b0) {
+    float4 client;            // panel x, y, w, h in window pixels
+    float4 shape;             // glass x, y, w, h inside the panel
+    float4 frame_radius_unit; // frame w, frame h, radius, UI scale
+    float4 look;              // dark-base concentration 0..2, frost, refraction, dispersion
+};
+Texture2D backdrop : register(t0); // blurred, 270 rows
+Texture2D sharp : register(t1);    // unblurred, up to 720 rows
+SamplerState samp : register(s0);
+
+struct VSOut { float4 pos : SV_Position; };
+
+VSOut VSMain(uint id : SV_VertexID) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    VSOut o;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+
+// Signed distance to the rounded rectangle (negative inside).
+float sdf(float2 p) {
+    float2 half_size = 0.5 * shape.zw;
+    float rad = min(frame_radius_unit.z, min(half_size.x, half_size.y));
+    float2 q = abs(p - (shape.xy + half_size)) - half_size + rad;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+}
+
+float3 sample_blur(float2 window_px) {
+    return backdrop.SampleLevel(samp, window_px / frame_radius_unit.xy, 0).rgb;
+}
+
+// blur 0 = clear picture, 1 = blurred backdrop.
+float3 sample_video(float2 window_px, float blur) {
+    float3 clear = sharp.SampleLevel(samp, window_px / frame_radius_unit.xy, 0).rgb;
+    return lerp(clear, sample_blur(window_px), blur);
+}
+
+// The glass material for one pixel: d = signed distance, n =
+// outward normal, extent = smaller side of the shape. Shared by
+// resting panels and the morph so the handoff is pixel equal.
+float4 shade_look(float2 p, float d, float2 n, float extent, float look_x) {
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float mask = saturate(0.5 - d);
+    if (mask <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+
+    // Lens: near the rim take the picture from further inside.
+    // Small pills get a proportionally narrower lens.
+    float u = frame_radius_unit.w;
+    float band = max(min(40.0 * u, 0.5 * extent), 1.0);
+    float e = saturate(1.0 + min(d, 0.0) / band);
+    float2 bend = n * (0.6 * band * e * e * look.z);
+    float2 q = client.xy + p - bend;
+
+    // One blurred texel in window pixels.
+    float tw, th;
+    backdrop.GetDimensions(tw, th);
+    float2 texel = frame_radius_unit.xy / float2(tw, th);
+
+    // The rim stays clearer than the middle so the lens is visible.
+    float blur = saturate(look.y / 0.6) * (1.0 - 0.75 * e);
+    float ringing = saturate((look.y - 0.6) / 0.4) * (1.0 - e);
+    float3 g = sample_video(q, blur);
+    if (ringing > 0.0) { // extra frost above 60%
+        float3 ring = 0.0;
+        for (int k = 0; k < 8; k++) {
+            float a = 0.7854 * k + 0.3927;
+            ring += sample_blur(q + float2(cos(a), sin(a)) * 7.0 * texel);
+        }
+        g = lerp(g, (g + ring) / 9.0, ringing);
+    }
+
+    // Dispersion: red bends a little less than green, blue more.
+    float2 spread = bend * (0.45 * look.w);
+    float3 base = sample_video(q, blur);
+    g.r = saturate(g.r + sample_video(q + spread, blur).r - base.r);
+    g.b = saturate(g.b + sample_video(q - spread, blur).b - base.b);
+
+    // Vibrancy.
+    g = saturate(lerp(dot(g, luma).xxx, g, 1.35));
+
+    // build-new 41: knob passes encode concentration as
+    // -(value + 2) in look.x: same dimming/tint, but no rim
+    // light (on a tiny circle it reads as a white specular dot).
+    float conc = look_x < -1.0 ? -look_x - 2.0 : look_x;
+    // Legibility dimming scales with dark-base concentration:
+    // 0% = zero dimming, pure blurred backdrop + refraction
+    // (build-new 9; dimming used to be unconditional, so 0%
+    // still looked black-based). Full dimming at 95% cap is 95% strength.
+    float dim = saturate(conc);
+    if (dim > 0.0) {
+        float2 o = 10.0 * texel;
+        float under = dot(sample_blur(q) + sample_blur(q + float2(o.x, 0)) +
+                          sample_blur(q - float2(o.x, 0)) + sample_blur(q + float2(0, o.y)) +
+                          sample_blur(q - float2(0, o.y)), luma) / 5.0;
+        g = g * (1.0 - dim * 0.52 * smoothstep(0.30, 1.0, under))
+            + dim * 0.035 * (1.0 - under);
+    }
+
+    // Settings slider: #17181C tint over the glass, zero at 0%.
+    g = lerp(g, float3(0.0902, 0.0941, 0.1098), saturate(conc * 0.22));
+
+    // Rounded edge darkens, then the light: brightest upper left,
+    // weaker where it leaves at the lower right.
+    g *= 1.0 - 0.10 * e * e;
+    if (look_x >= -1.0) { // panels only; knobs stay pure glass
+        float f = dot(n, float2(-0.6, -0.8));
+        float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
+        float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));
+        g = saturate(g + lit * (0.75 * rim + 0.08 * e * e * e * e));
+    }
+
+    return float4(g * mask, mask); // premultiplied alpha
+}
+
+float4 shade(float2 p, float d, float2 n, float extent) {
+    return shade_look(p, d, n, extent, look.x);
+}
+
+float4 PSMain(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    // Outward normal of the nearest edge.
+    float2 n = float2(sdf(p + float2(1, 0)) - sdf(p - float2(1, 0)),
+                      sdf(p + float2(0, 1)) - sdf(p - float2(0, 1)));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    return shade(p, sdf(p), n, min(shape.z, shape.w));
+}
+
+// ---- Liquid morph (Apple popup mode) ----
+cbuffer Morph : register(b1) {
+    float4 pop_box;      // popup glass x, y, w, h in overlay px
+    float4 src_box;      // source button x, y, w, h (w = 0: none)
+    float4 radii_field;  // popup radius, source radius, field px, lens px
+    float4 content_look; // opacity, blur px, lens blur px, popup scale
+    float4 content_size; // popup content w, h, source content w, h
+    float4 fade;         // whole-shape alpha, knob count, unused
+    float4 knobs[12];    // knob cx, cy, radius in content px
+};
+Texture2D popup_content : register(t2);  // premultiplied, no glass
+Texture2D source_content : register(t3); // button icon
+
+float box_sdf(float2 p, float4 box, float radius) {
+    float2 half_size = 0.5 * box.zw;
+    float rad = min(radius, min(half_size.x, half_size.y));
+    float2 q = abs(p - (box.xy + half_size)) - half_size + rad;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
+}
+
+// Two shapes joined by the field: a smooth minimum makes the
+// neck appear and break on its own.
+float morph_sdf(float2 p) {
+    float a = box_sdf(p, pop_box, radii_field.x);
+    if (src_box.z < 0.5) return a;
+    float b = box_sdf(p, src_box, radii_field.y);
+    float k = radii_field.z * 1.6;
+    if (k < 0.01) return min(a, b);
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+float4 content_tap(Texture2D tex, float2 uv) {
+    float inside = all(uv >= 0.0) && all(uv <= 1.0) ? 1.0 : 0.0;
+    return tex.SampleLevel(samp, uv, 0) * inside;
+}
+
+float4 PSMorph(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    float d = morph_sdf(p);
+    if (d >= 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(morph_sdf(p + float2(1, 0)) - morph_sdf(p - float2(1, 0)),
+                      morph_sdf(p + float2(0, 1)) - morph_sdf(p - float2(0, 1)));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float4 glass = shade(p, d, n, min(pop_box.z, pop_box.w));
+
+    // Content rides the popup: uniform scale (text never
+    // stretches), bent near the rim, blurred while faint.
+    float band = max(0.45 * min(pop_box.z, pop_box.w), 1.0);
+    float rim = saturate(1.0 + min(box_sdf(p, pop_box, radii_field.x), 0.0) / band);
+    float2 q = p - n * radii_field.w * rim * rim;
+    float2 size = content_size.xy * content_look.w;
+    float2 uv = (q - (pop_box.xy + 0.5 * pop_box.zw)) / size + 0.5;
+    float radius = content_look.y + content_look.z * rim;
+    float4 c = content_tap(popup_content, uv);
+    if (radius > 0.25) {
+        for (int k = 0; k < 8; k++) {
+            float a = 0.7854 * k;
+            c += content_tap(popup_content, uv + float2(cos(a), sin(a)) * radius / size);
+        }
+        c /= 9.0;
+    }
+    c *= content_look.x;
+
+    if (src_box.z >= 0.5) {
+        float2 suv = (p - (src_box.xy + 0.5 * src_box.zw)) / content_size.zw + 0.5;
+        float4 icon = content_tap(source_content, suv) * (1.0 - content_look.x);
+        c = icon + c * (1.0 - icon.a);
+    }
+    // Premultiplied content over premultiplied glass, clipped.
+    float mask = saturate(0.5 - d);
+    float4 out_c = c * mask + glass * (1.0 - c.a * mask);
+
+    // build-new 44: knob circles as true glass SDFs over the
+    // content, shaded exactly like the landed glass_knob pass
+    // (same concentration from look.x, rim light off via the
+    // -(conc + 2) encoding, same extent-scaled lens band), so
+    // the handoff has no interior colour jump. Centres ride
+    // the content transform (uniform scale + rim bend); the
+    // rim stroke is redrawn here at the landed alpha/width
+    // because the content layer no longer carries either.
+    int knob_count = (int)fade.y;
+    for (int k = 0; k < 12; k++) {
+        if (k >= knob_count) break;
+        float2 kc = pop_box.xy + 0.5 * pop_box.zw
+            + (knobs[k].xy - 0.5 * content_size.xy) * content_look.w;
+        // Same rim bend the content sampling applies.
+        float2 kn = float2(morph_sdf(kc + float2(1, 0)) - morph_sdf(kc - float2(1, 0)),
+                           morph_sdf(kc + float2(0, 1)) - morph_sdf(kc - float2(0, 1)));
+        kn = dot(kn, kn) > 1e-8 ? normalize(kn) : float2(0.0, -1.0);
+        float krim = saturate(1.0 + min(box_sdf(kc, pop_box, radii_field.x), 0.0) / band);
+        kc += kn * radii_field.w * krim * krim;
+        float kr = max(knobs[k].z * content_look.w, 0.5);
+        float2 rel = p - kc;
+        float dist = length(rel);
+        float kd = dist - kr;
+        if (kd > 3.0) continue;
+        float2 nrm = dist > 1e-4 ? rel / dist : float2(0.0, -1.0);
+        float4 knob = shade_look(p, kd, nrm, 2.0 * kr, -(look.x + 2.0));
+        float ka = content_look.x * mask;
+        out_c = knob * ka + out_c * (1.0 - knob.a * ka);
+        // Rim stroke: white 0.55, ~1.05 unit px wide, softened
+        // by the same blur the content carries.
+        float width = 1.05 * frame_radius_unit.w * content_look.w;
+        float soft = 1.0 + radius;
+        float cover = saturate((0.5 * width + 0.5 + radius - abs(kd)) / soft);
+        float sa = 0.55 * cover * ka;
+        out_c = float4(sa, sa, sa, sa) + out_c * (1.0 - sa);
+    }
+    return out_c * fade.x;
+}
+
+// ---- Settings page transition (build-new 45) ----
+// The glass panel itself never moves; the two page content
+// layers (t2 = old page, t3 = new page, both premultiplied
+// with no glass, knobs omitted) slide through it on the Apple
+// spring. Reuses the Morph cbuffer: pop_box = glass shape in
+// panel px, radii_field.x = corner radius, content_look =
+// (progress, direction +1 enter / -1 back, blur px, unused),
+// content_size.xy = panel size, fade = (unused, knob count,
+// travel px, unused), knobs[].w = page (0 old, 1 new).
+float4 page_layer(Texture2D tex, float2 p, float ox, float opacity,
+                  float blur_px, float2 size) {
+    float2 uv = (p - float2(ox, 0.0)) / size;
+    float4 c = content_tap(tex, uv);
+    if (blur_px > 0.25) {
+        for (int k = 0; k < 8; k++) {
+            float a = 0.7854 * k;
+            c += content_tap(tex, uv + float2(cos(a), sin(a)) * blur_px / size);
+        }
+        c /= 9.0;
+    }
+    return c * opacity;
+}
+
+float4 PSPage(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    float d = box_sdf(p, pop_box, radii_field.x);
+    if (d >= 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(box_sdf(p + float2(1, 0), pop_box, radii_field.x)
+                      - box_sdf(p - float2(1, 0), pop_box, radii_field.x),
+                      box_sdf(p + float2(0, 1), pop_box, radii_field.x)
+                      - box_sdf(p - float2(0, 1), pop_box, radii_field.x));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float4 glass = shade(p, d, n, min(pop_box.z, pop_box.w));
+    float mask = saturate(0.5 - d);
+
+    float prog = content_look.x;
+    float dir = content_look.y;
+    float pc = saturate(prog);
+    float travel = fade.z;
+    float old_ox = -dir * travel * prog;
+    float new_ox = dir * travel * (1.0 - prog);
+    float old_op = 1.0 - 0.85 * pc * pc;
+    float new_op = 0.45 + 0.55 * pc;
+    float old_blur = content_look.z * pc;
+    float new_blur = content_look.z * (1.0 - pc);
+    float4 old_c = page_layer(popup_content, p, old_ox, old_op,
+                              old_blur, content_size.xy);
+    float4 new_c = page_layer(source_content, p, new_ox, new_op,
+                              new_blur, content_size.xy);
+    // Entering: the new page rides over the old. Returning
+    // (iOS pop): the exiting sub-page stays on top while the
+    // page underneath slides back in.
+    float4 c = dir > 0.0 ? new_c + old_c * (1.0 - new_c.a)
+                         : old_c + new_c * (1.0 - old_c.a);
+    float4 out_c = c * mask + glass * (1.0 - c.a * mask);
+
+    // Knobs ride their own page, shaded exactly like the
+    // landed glass_knob pass (build-new 44 parameters), so
+    // settle hands over with no interior colour jump.
+    int knob_count = (int)fade.y;
+    for (int k = 0; k < 12; k++) {
+        if (k >= knob_count) break;
+        float is_new = knobs[k].w > 0.5 ? 1.0 : 0.0;
+        float ox = is_new > 0.5 ? new_ox : old_ox;
+        float kop = is_new > 0.5 ? new_op : old_op;
+        float kblur = is_new > 0.5 ? new_blur : old_blur;
+        float2 kc = knobs[k].xy + float2(ox, 0.0);
+        float kr = max(knobs[k].z, 0.5);
+        float2 rel = p - kc;
+        float dist = length(rel);
+        float kd = dist - kr;
+        if (kd > 3.0 + kblur) continue;
+        float2 nrm = dist > 1e-4 ? rel / dist : float2(0.0, -1.0);
+        float4 knob = shade_look(p, kd, nrm, 2.0 * kr, -(look.x + 2.0));
+        float ka = kop * mask;
+        out_c = knob * ka + out_c * (1.0 - knob.a * ka);
+        float width = 1.05 * frame_radius_unit.w;
+        float soft = 1.0 + kblur;
+        float cover = saturate((0.5 * width + 0.5 + kblur - abs(kd)) / soft);
+        float sa = 0.55 * cover * ka;
+        out_c = float4(sa, sa, sa, sa) + out_c * (1.0 - sa);
+    }
+    return out_c;
+}
+
+// Magnifier lens (build-new 16): same SDF/rim/dispersion
+// language as the glass panels, but the interior is a clear
+// magnified sample of the sharp texture (no blur/tint/dim).
+// look = zoom, unused, refraction, dispersion. shape is the
+// lens in panel px; radius = w/2 makes it a circle, a small
+// radius a rounded square.
+float4 PSMagnifier(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    float d = sdf(p);
+    float mask = saturate(0.5 - d);
+    if (mask <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(sdf(p + float2(1, 0)) - sdf(p - float2(1, 0)),
+                      sdf(p + float2(0, 1)) - sdf(p - float2(0, 1)));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float u = frame_radius_unit.w;
+    float band = min(40.0 * u, 0.5 * min(shape.z, shape.w));
+    float e = saturate(1.0 + min(d, 0.0) / band);
+    float zoom = max(look.x, 1.01);
+    float2 center_local = shape.xy + 0.5 * shape.zw;
+    float2 center = client.xy + center_local;
+    // Rim refraction: sample pulled inward near the edge,
+    // exactly like the glass lens bend, scaled into the
+    // magnified source space.
+    float2 bend = n * (0.6 * band * e * e * look.z) / zoom;
+    float2 q = center + (p - center_local) / zoom - bend;
+    float3 g = sharp.SampleLevel(samp, q / frame_radius_unit.xy, 0).rgb;
+    // Dispersion: red/blue split along the rim normal.
+    float2 spread = n * (band * 0.18 * look.w * e * e) / zoom;
+    g.r = sharp.SampleLevel(samp, (q + spread) / frame_radius_unit.xy, 0).r;
+    g.b = sharp.SampleLevel(samp, (q - spread) / frame_radius_unit.xy, 0).b;
+    // Rim shading + directional light, same as glass panels.
+    g *= 1.0 - 0.10 * e * e;
+    float f = dot(n, float2(-0.6, -0.8));
+    float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
+    float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));
+    g = saturate(g + lit * (0.75 * rim + 0.08 * e * e * e * e));
+    return float4(g * mask, mask);
+}

@@ -1,0 +1,5 @@
+/target
+*.dll
+*.zip
+*.7z
+/data/
