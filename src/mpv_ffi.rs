@@ -89,6 +89,7 @@ pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 
 /// `mpv_event` from client.h.
 #[repr(C)]

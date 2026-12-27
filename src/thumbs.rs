@@ -10,13 +10,11 @@
 //! into an offscreen BGRA8 texture fitted into a 576x576 box, copies
 //! it to a staging texture and reads the pixels back.
 //!
-//! Nothing is ever written to disk: the mpv instances run with
-//! `config=no`, no subtitle/audio tracks, empty shader/ICC cache
-//! dirs and no log file, and pixels live only in [`ThumbImage`]
-//! buffers handed to the UI thread via [`ThumbWorker::drain`]. The
-//! workers keep no pixel data after a result is drained; the app
-//! owns the bounded in-memory cache and may re-request an evicted
-//! thumbnail when it scrolls back into view.
+//! The mpv instances run with `config=no`, no subtitle/audio
+//! tracks, empty shader/ICC cache dirs and no log file. The only
+//! disk write is the optional JPEG cache (`thumb_cache`). The
+//! app owns the bounded in-memory cache and may re-request an
+//! evicted thumbnail when it scrolls back into view.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -164,16 +162,22 @@ impl ThumbWorker {
     /// thumbnail the worker posts `msg` to `hwnd_raw`; the UI
     /// thread should then call [`ThumbWorker::drain`]. Pass
     /// `hwnd_raw = 0` to disable notifications and poll instead.
-    pub fn start(dll_path: PathBuf, hwnd_raw: isize, msg: u32) -> Self {
+    pub fn start(
+        dll_path: PathBuf,
+        cache_dir: PathBuf,
+        disk_cache: bool,
+        hwnd_raw: isize,
+        msg: u32,
+    ) -> Self {
         #[cfg(windows)]
         {
             Self {
-                shared: win::start(dll_path, hwnd_raw, msg),
+                shared: win::start(dll_path, cache_dir, disk_cache, hwnd_raw, msg),
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = (dll_path, hwnd_raw, msg);
+            let _ = (dll_path, cache_dir, disk_cache, hwnd_raw, msg);
             Self {
                 stub: std::sync::Mutex::new(StubState::default()),
             }
@@ -196,6 +200,18 @@ impl ThumbWorker {
                     stub.results.push((path, None));
                 }
             }
+        }
+    }
+
+    /// Turn the on-disk cache on or off (settings switch).
+    pub fn set_disk_cache(&self, on: bool) {
+        #[cfg(windows)]
+        {
+            self.shared.disk_cache.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on;
         }
     }
 
@@ -296,17 +312,10 @@ mod win {
     /// corrupt file must not occupy a worker for long while the
     /// visible rows wait.
     const FILE_TIMEOUT: Duration = Duration::from_secs(5);
-    /// Cap on waiting for the pre-seek first frame. It only needs
-    /// to prove the stream decodes; the seek wait below requires
-    /// playback-restart / not-seeking, so a late initial frame
-    /// cannot be mistaken for the seek result.
-    const FIRST_FRAME_WAIT: Duration = Duration::from_millis(400);
     /// After PLAYBACK_RESTART, how long to still wait for the
     /// render update flag before rendering whatever frame mpv holds.
     const RESTART_GRACE: Duration = Duration::from_millis(200);
 
-    // Event ids not (yet) in mpv_ffi; values from mpv client.h.
-    const MPV_EVENT_PLAYBACK_RESTART: i32 = 13;
 
     /// `mpv_event_start_file` from client.h.
     #[repr(C)]
@@ -344,6 +353,8 @@ mod win {
     pub struct Shared {
         state: Mutex<State>,
         cond: Condvar,
+        pub disk_cache: std::sync::atomic::AtomicBool,
+        cache_dir: PathBuf,
     }
 
     impl Shared {
@@ -421,7 +432,13 @@ mod win {
         }
     }
 
-    pub fn start(dll_path: PathBuf, hwnd_raw: isize, msg: u32) -> Arc<Shared> {
+    pub fn start(
+        dll_path: PathBuf,
+        cache_dir: PathBuf,
+        disk_cache: bool,
+        hwnd_raw: isize,
+        msg: u32,
+    ) -> Arc<Shared> {
         let workers = worker_count();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -429,6 +446,8 @@ mod win {
                 ..State::default()
             }),
             cond: Condvar::new(),
+            disk_cache: std::sync::atomic::AtomicBool::new(disk_cache),
+            cache_dir,
         });
         for i in 0..workers {
             let worker_shared = Arc::clone(&shared);
@@ -437,12 +456,18 @@ mod win {
             // workers drain the queue. Practically unreachable.
             let _ = std::thread::Builder::new()
                 .name(format!("glassview-thumbs-{i}"))
-                .spawn(move || worker_loop(worker_shared, worker_dll, hwnd_raw, msg));
+                .spawn(move || worker_loop(worker_shared, worker_dll, hwnd_raw, msg, i == 0));
         }
         shared
     }
 
-    fn worker_loop(shared: Arc<Shared>, dll_path: PathBuf, hwnd_raw: isize, msg: u32) {
+    fn worker_loop(
+        shared: Arc<Shared>,
+        dll_path: PathBuf,
+        hwnd_raw: isize,
+        msg: u32,
+        prune_first: bool,
+    ) {
         // Below-normal priority: thumbnail decode must never
         // starve playback/input on the UI thread.
         unsafe {
@@ -457,6 +482,9 @@ mod win {
         let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
         let mut extractor = Extractor::new(dll_path);
+        if prune_first {
+            crate::thumb_cache::prune(&shared.cache_dir, crate::thumb_cache::CAP_BYTES);
+        }
         loop {
             let path = {
                 let mut st = shared.lock();
@@ -487,7 +515,19 @@ mod win {
             // worker. The mpv instance is discarded afterwards (its
             // state is unknown) and recreated for the next file.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                extractor.extract(&path)
+                let entry = if shared.disk_cache.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::thumb_cache::entry_path(&shared.cache_dir, &path)
+                } else {
+                    None
+                };
+                if let Some(image) = entry.as_deref().and_then(crate::thumb_cache::load) {
+                    return Some(image);
+                }
+                let image = extractor.extract(&path);
+                if let (Some(entry), Some(image)) = (&entry, &image) {
+                    crate::thumb_cache::store(entry, image);
+                }
+                image
             }));
             let image = match result {
                 Ok(image) => image,
@@ -622,6 +662,13 @@ mod win {
                 ("ao", "null"),
                 ("aid", "no"),
                 ("sid", "no"),
+                // build-new 52: open straight at 40% (no first
+                // frame decode + seek) and never scan the folder
+                // for external files.
+                ("start", "40%"),
+                ("sub-auto", "no"),
+                ("audio-file-auto", "no"),
+                ("cover-art-auto", "no"),
                 ("osc", "no"),
                 ("osd-level", "0"),
                 ("osd-bar", "no"),
@@ -704,20 +751,6 @@ mod win {
             }
         }
 
-        fn get_double(&self, name: &str) -> Option<f64> {
-            let name = CString::new(name).ok()?;
-            let mut v: f64 = 0.0;
-            let rc = unsafe {
-                (self.api().get_property)(
-                    self.handle,
-                    name.as_ptr(),
-                    MPV_FORMAT_DOUBLE,
-                    &mut v as *mut _ as *mut c_void,
-                )
-            };
-            (rc >= 0).then_some(v)
-        }
-
         fn get_int(&self, name: &str) -> Option<i64> {
             let name = CString::new(name).ok()?;
             let mut v: i64 = 0;
@@ -730,22 +763,6 @@ mod win {
                 )
             };
             (rc >= 0).then_some(v)
-        }
-
-        fn get_flag(&self, name: &str) -> bool {
-            let Ok(name) = CString::new(name) else {
-                return false;
-            };
-            let mut v: i32 = 0;
-            let rc = unsafe {
-                (self.api().get_property)(
-                    self.handle,
-                    name.as_ptr(),
-                    MPV_FORMAT_FLAG,
-                    &mut v as *mut _ as *mut c_void,
-                )
-            };
-            rc >= 0 && v != 0
         }
 
         /// Next event, waiting at most `timeout`. Copies out the fields
@@ -865,7 +882,7 @@ mod win {
             // from this load's events even if they arrive late.
             let prev_entry_id = self.get_int("playlist-entry-id").unwrap_or(-1);
             let deadline = Instant::now() + FILE_TIMEOUT;
-            if !self.command(&format!("loadfile \"{escaped}\" replace")) {
+            if !self.command(&format!("raw loadfile \"{escaped}\" replace")) {
                 return Outcome::Failed;
             }
             let outcome = self.extract_loaded(deadline, prev_entry_id);
@@ -933,44 +950,11 @@ mod win {
                 return Outcome::Failed;
             };
 
-            let duration = self.get_double("duration").filter(|d| *d > 0.0);
-            let target = match duration {
-                // 40% into the video (user spec): past intros /
-                // logos that dominate the first frames. Keyframe
-                // seek below lands near it, exactness not needed.
-                // Clamped inside the file for very short clips.
-                Some(d) => (d * 0.4).clamp(0.0, (d - 0.1).max(0.0)),
-                None => 1.0,
-            };
-
-            // ---- get a frame at the target position -------------------
-            if target >= 0.05 {
-                // Briefly wait for the initial frame to prove the
-                // stream decodes, but do not render it: the seek
-                // wait below requires playback-restart/not-seeking,
-                // so its update flag cannot be mistaken for the
-                // seek result. Bounded: seek anyway if it is slow.
-                let consume_deadline = (Instant::now() + FIRST_FRAME_WAIT).min(deadline);
-                if self.wait_frame(consume_deadline, entry_id, false) == Wait::Dead {
-                    return Outcome::InstanceDead;
-                }
-                if Instant::now() >= deadline {
-                    return Outcome::Failed;
-                }
-                if !self.command(&format!("seek {target:.3} absolute keyframes")) {
-                    return Outcome::Failed;
-                }
-                match self.wait_frame(deadline, entry_id, true) {
-                    Wait::Ready | Wait::RenderAnyway => {}
-                    Wait::Failed => return Outcome::Failed,
-                    Wait::Dead => return Outcome::InstanceDead,
-                }
-            } else {
-                match self.wait_frame(deadline, entry_id, false) {
-                    Wait::Ready | Wait::RenderAnyway => {}
-                    Wait::Failed => return Outcome::Failed,
-                    Wait::Dead => return Outcome::InstanceDead,
-                }
+            // ---- the file opens at `start=40%` ------------------------
+            match self.wait_frame(deadline, entry_id) {
+                Wait::Ready | Wait::RenderAnyway => {}
+                Wait::Failed => return Outcome::Failed,
+                Wait::Dead => return Outcome::InstanceDead,
             }
             if !self.render_into(&rt) {
                 return Outcome::InstanceDead;
@@ -983,11 +967,9 @@ mod win {
             }
         }
 
-        /// Poll for a renderable frame until `deadline`, draining events
-        /// meanwhile. With `after_seek`, also require the seek to have
-        /// finished (`seeking` false or PLAYBACK_RESTART seen) so a late
-        /// pre-seek frame is not taken for the seek result.
-        fn wait_frame(&self, deadline: Instant, entry_id: Option<i64>, after_seek: bool) -> Wait {
+        /// Poll until the start position has been reached
+        /// (PLAYBACK_RESTART) and a frame is renderable.
+        fn wait_frame(&self, deadline: Instant, entry_id: Option<i64>) -> Wait {
             let mut restart_at: Option<Instant> = None;
             // Handle one event; Some(wait) ends the wait.
             let handle = |ev: Event, restart_at: &mut Option<Instant>| -> Option<Wait> {
@@ -1002,7 +984,7 @@ mod win {
                     MPV_EVENT_END_FILE if ev.entry_id == entry_id => match ev.end_reason {
                         // keep-open holds the last frame: render what
                         // mpv has.
-                        Some(MPV_END_FILE_REASON_EOF) if after_seek => {
+                        Some(MPV_END_FILE_REASON_EOF) => {
                             Some(Wait::RenderAnyway)
                         }
                         _ => Some(Wait::Failed),
@@ -1019,7 +1001,7 @@ mod win {
                 }
 
                 if self.frame_ready() {
-                    if !after_seek || restart_at.is_some() || !self.get_flag("seeking") {
+                    if restart_at.is_some() {
                         return Wait::Ready;
                     }
                 } else if let Some(at) = restart_at {

@@ -8,6 +8,7 @@ mod motion;
 mod mpv_ffi;
 mod paths;
 mod settings;
+mod thumb_cache;
 
 #[cfg(windows)]
 mod app;

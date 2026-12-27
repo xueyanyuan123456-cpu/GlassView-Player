@@ -546,6 +546,13 @@ struct App {
     /// Failed extractions: (attempts, last failure). Retried
     /// after a cool-down so a slow HDD does not blank a row forever.
     thumb_failed: std::collections::HashMap<PathBuf, (u8, Instant)>,
+    /// Extraction is held until this instant after a file load
+    /// (pushed out to +400 ms once the first frame is up).
+    thumb_hold: Option<Instant>,
+    /// Earliest time a failed thumbnail may be retried.
+    thumb_retry_at: Option<Instant>,
+    /// Favorites size/mtime, so switching videos does no stats.
+    favorite_meta: std::cell::RefCell<std::collections::HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>>,
     mpv_log_lines: u32,
     /// Started on first use (menu dust effect).
     dust: Option<crate::dust::Dust>,
@@ -635,6 +642,11 @@ impl Drop for MpvPlayer {
             }
         }
     }
+}
+
+/// Refill the demuxer cache once it drops below this.
+fn cache_hysteresis(secs: f64) -> f64 {
+    (secs / 2.0).min(30.0)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -1065,6 +1077,9 @@ impl App {
             thumb_order: std::collections::VecDeque::new(),
             thumb_bytes: 0,
             thumb_failed: std::collections::HashMap::new(),
+            thumb_hold: None,
+            thumb_retry_at: None,
+            favorite_meta: Default::default(),
             mpv_log_lines: 0,
             dust: Some(crate::dust::Dust::start(paths.logs.join("app.log"))),
             thumb_worker: None,
@@ -1184,7 +1199,12 @@ impl App {
             ("audio-buffer", "0.03".to_string()), // build-new 4: was 0.05 overriding patch 0.03 = residual 50ms
             ("cache", "yes".to_string()),
             ("cache-on-disk", "no".to_string()),
-            ("demuxer-readahead-secs", "25".to_string()),
+            ("demuxer-readahead-secs", format!("{:.0}", self.settings.cache_secs)),
+            // build-new 52: cache-secs is what really bounds the
+            // forward cache; hysteresis refills in bursts so an
+            // HDD is not asked for small reads all the time.
+            ("cache-secs", format!("{:.0}", self.settings.cache_secs)),
+            ("demuxer-hysteresis-secs", format!("{:.0}", cache_hysteresis(self.settings.cache_secs))),
             ("demuxer-max-bytes", demuxer_max.to_string()),
             ("demuxer-max-back-bytes", demuxer_back.to_string()),
         ] {
@@ -1692,7 +1712,7 @@ impl App {
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         self.pending_seek.set(None);
-        self.command(&format!("loadfile \"{escaped}\" replace"));
+        self.command(&format!("raw loadfile \"{escaped}\" replace"));
         self.set_property_flag("pause", false);
         self.eof_seen = false;
         self.load_failed = false;
@@ -1716,6 +1736,10 @@ impl App {
         }
         self.current_file = Some(file);
         self.thumb_window_key = None;
+        // Let the video open first; the 5 s cap covers files
+        // that never report a first frame.
+        self.thumb_hold = Some(Instant::now() + std::time::Duration::from_secs(5));
+        self.sync_thumb_pause();
         self.sync_sidebar_scroll(true);
         self.request_thumbs();
         // Favorite button opacity was pinned 0 at startup (no
@@ -1872,8 +1896,8 @@ impl App {
                 self.command(&format!("set speed {speed}"));
             }
         }
+        self.sync_thumb_pause();
         if let Some(worker) = &self.thumb_worker {
-            worker.set_paused(speed > 1.5 || self.seek_preview.is_some());
             worker.set_throttled(speed > 1.0);
         }
         self.redraw_control();
@@ -1900,6 +1924,12 @@ impl App {
             let (event_id, error, data) = unsafe { ((*event).event_id, (*event).error, (*event).data) };
             match event_id {
                 MPV_EVENT_NONE => return,
+                MPV_EVENT_PLAYBACK_RESTART => {
+                    if self.thumb_hold.is_some() {
+                        let soon = Instant::now() + std::time::Duration::from_millis(400);
+                        self.thumb_hold = self.thumb_hold.map(|at| at.min(soon));
+                    }
+                }
                 MPV_EVENT_FILE_LOADED => {
                     self.update_title();
                     self.render_frame();
@@ -3654,6 +3684,7 @@ impl App {
                     self.redraw_sidebar();
                 }
                 self.check_eof();
+                self.poll_thumbs();
                 self.measure_actual_rate();
                 // Safety net: once a show/hide/slide animation should be
                 // done, snap panels to their exact final offset/opacity so
@@ -3973,6 +4004,8 @@ impl App {
             glass_render_scale: self.settings.glass_render_scale,
             sidebar_pinned: self.settings.sidebar_pinned,
             settings_page: self.settings_page,
+            thumb_disk_cache: self.settings.thumb_disk_cache,
+            cache_secs: self.settings.cache_secs,
             popup_anim_mode: self.settings.popup_anim_mode,
             normal_anim_duration: self.settings.normal_anim_duration,
             dust_duration: self.settings.dust_duration,
@@ -5344,6 +5377,12 @@ impl App {
         }
         if !revealed { self.sidebar_temp_reveal = false; }
         self.sidebar_revealed = revealed;
+        self.thumb_window_key = None;
+        if revealed {
+            self.request_thumbs();
+        } else if let Some(worker) = &self.thumb_worker {
+            worker.prioritize(Vec::new());
+        }
         let shown_x = self.layout.sidebar.x;
         let hidden_x = shown_x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale;
         let from = self.sidebar_anim.map(|a| a.current())
@@ -5708,6 +5747,7 @@ impl App {
             (1,10)=>Some((0.10,1.0,s.apple_anim_duration)),
             (2,6)=>Some((160.0,1600.0,s.magnifier_size)),
             (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
+            (2,9)=>Some((10.0,600.0,s.cache_secs)),
             _=>None,
         }
     }
@@ -5788,6 +5828,7 @@ impl App {
                 (1,10)=>self.settings.apple_anim_duration=v,
                 (2,6)=>{self.settings.magnifier_size=v;self.sync_magnifier(true);}
                 (2,7)=>{self.settings.magnifier_zoom=v;}
+                (2,9)=>{self.settings.cache_secs=v.round();self.apply_cache_secs();}
                 _=>{}
             }
             self.save_settings();
@@ -6036,6 +6077,13 @@ impl App {
                 ui::MEDIA_SUB_TRACK_ROW => self.cycle_track("sub"),
                 ui::MEDIA_AUDIO_TRACK_ROW => self.cycle_track("audio"),
                 ui::MEDIA_MAG_TOGGLE_ROW => self.toggle_magnifier(),
+                ui::MEDIA_THUMB_CACHE_ROW => {
+                    self.settings.thumb_disk_cache = !self.settings.thumb_disk_cache;
+                    if let Some(worker) = &self.thumb_worker {
+                        worker.set_disk_cache(self.settings.thumb_disk_cache);
+                    }
+                    self.save_settings();
+                }
                 ui::MEDIA_MAG_SHAPE_ROW => {
                     self.settings.magnifier_square = !self.settings.magnifier_square;
                     self.save_settings();
@@ -6294,6 +6342,10 @@ impl App {
                 }
                 ui::MEDIA_MAG_ZOOM_ROW => {
                     self.settings.magnifier_zoom = 1.5 + 2.5 * f;
+                }
+                ui::MEDIA_CACHE_SECS_ROW => {
+                    // 5 s steps; applied to mpv on release.
+                    self.settings.cache_secs = ((10.0 + 590.0 * f) / 5.0).round() * 5.0;
                 }
                 _ => {}
             }
@@ -6588,7 +6640,7 @@ impl App {
                     }
                 }
                 if let Some(worker) = &self.thumb_worker {
-                    worker.set_paused(self.speed > 1.5);
+                    worker.set_paused(self.thumbs_should_pause());
                     worker.set_throttled(self.speed > 1.0);
                 }
             }
@@ -6665,7 +6717,7 @@ impl App {
         if let Some(target) = self.seek_preview.take() {
             self.log(&format!("progress preview cancelled target={target:.3}s"));
             if let Some(worker) = &self.thumb_worker {
-                worker.set_paused(self.speed > 1.5);
+                worker.set_paused(self.thumbs_should_pause());
                 worker.set_throttled(self.speed > 1.0);
             }
             self.redraw_control();
@@ -7037,8 +7089,41 @@ impl App {
         self.thumb_window_key = None;
     }
 
+    fn thumbs_should_pause(&self) -> bool {
+        self.speed > 1.5 || self.seek_preview.is_some() || self.thumb_hold.is_some()
+    }
+
+    fn sync_thumb_pause(&self) {
+        if let Some(worker) = &self.thumb_worker {
+            worker.set_paused(self.thumbs_should_pause());
+        }
+    }
+
+    /// TIMER_UI: end the post-load hold and retry failures.
+    fn poll_thumbs(&mut self) {
+        let now = Instant::now();
+        if self.thumb_hold.is_some_and(|at| now >= at) {
+            self.thumb_hold = None;
+            self.sync_thumb_pause();
+        }
+        if self.thumb_retry_at.is_some_and(|at| now >= at) {
+            self.thumb_retry_at = None;
+            self.thumb_window_key = None;
+            self.request_thumbs();
+        }
+    }
+
+    fn apply_cache_secs(&self) {
+        let secs = self.settings.cache_secs;
+        self.command(&format!("set cache-secs {secs:.0}"));
+        self.command(&format!("set demuxer-readahead-secs {secs:.0}"));
+        self.command(&format!("set demuxer-hysteresis-secs {:.0}", cache_hysteresis(secs)));
+    }
+
     fn request_thumbs(&mut self) {
-        if self.playlist.is_empty() || !self.settings.sidebar_visible {
+        // build-new 52: nothing is extracted while the sidebar
+        // is off screen (temporary favorites reveal included).
+        if self.playlist.is_empty() || !self.sidebar_revealed {
             return;
         }
         let visible = ui::sidebar_visible_range(
@@ -7055,10 +7140,12 @@ impl App {
         if self.thumb_worker.is_none() {
             let worker = ThumbWorker::start(
                 self.paths.libmpv_dll(),
+                self.paths.cache.join("thumbs"),
+                self.settings.thumb_disk_cache,
                 self.hwnd.0 as isize,
                 WM_THUMB_READY,
             );
-            worker.set_paused(self.speed > 1.5 || self.seek_preview.is_some());
+            worker.set_paused(self.thumbs_should_pause());
             worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
             self.thumb_worker = Some(worker);
         }
@@ -7096,16 +7183,30 @@ impl App {
         if let Some(worker) = &self.thumb_worker {
             worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
         }
-        let paths: Vec<PathBuf> = order
-            .into_iter()
-            .map(|i| &self.playlist[i].path)
-            .filter(|path| {
-                !self.thumbs.contains_key(*path) && self.thumb_failed.get(*path).is_none_or(|(tries, at)| {
-                    *tries < 3 && at.elapsed() >= std::time::Duration::from_secs(20)
-                })
-            })
-            .cloned()
-            .collect();
+        // Failed files retry after 20/40/80/160/300 s even if
+        // the list never scrolls; six failures stop.
+        let now = Instant::now();
+        let mut retry_at: Option<Instant> = None;
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(order.len());
+        for i in order {
+            let path = &self.playlist[i].path;
+            if self.thumbs.contains_key(path) {
+                continue;
+            }
+            if let Some((tries, at)) = self.thumb_failed.get(path) {
+                if *tries >= 6 {
+                    continue;
+                }
+                let wait = (20u64 << (*tries).saturating_sub(1).min(4)).min(300);
+                let due = *at + std::time::Duration::from_secs(wait);
+                if now < due {
+                    retry_at = Some(retry_at.map_or(due, |r| r.min(due)));
+                    continue;
+                }
+            }
+            paths.push(path.clone());
+        }
+        self.thumb_retry_at = retry_at;
         if let Some(worker) = &self.thumb_worker {
             worker.prioritize(paths);
         }
@@ -7201,18 +7302,24 @@ impl App {
     // ---- favorites / autoscroll / EOF -------------------------------
 
     fn favorites_items(&self) -> Vec<PlaylistItem> {
-        self.favorites.list().iter().map(|path| {
-            let meta = std::fs::metadata(path).ok();
+        let mut cache = self.favorite_meta.borrow_mut();
+        let mut items: Vec<PlaylistItem> = self.favorites.list().iter().map(|path| {
+            let (size, modified) = *cache.entry(path.clone()).or_insert_with(|| {
+                let meta = std::fs::metadata(path).ok();
+                (meta.as_ref().map(|m| m.len()).unwrap_or(0), meta.and_then(|m| m.modified().ok()))
+            });
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             PlaylistItem {
                 name_lower: name.to_lowercase(),
                 name,
-                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                modified: meta.and_then(|m| m.modified().ok()),
+                size,
+                modified,
                 path: path.clone(),
             }
-        }).collect()
+        }).collect();
+        ui::sort_items(&mut items, self.settings.sidebar_sort);
+        items
     }
 
     fn toggle_favorite_current(&mut self) {
@@ -8295,6 +8402,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     app.refresh_backdrop_force();
                     app.redraw_settings();
                     app.redraw_ui();
+                }
+                if app.settings_page == 2 && row == ui::MEDIA_CACHE_SECS_ROW {
+                    app.apply_cache_secs();
                 }
                 app.save_settings();
                 app.log(&format!(

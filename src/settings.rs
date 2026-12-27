@@ -247,6 +247,10 @@ pub struct Settings {
     /// Lens diameter, logical px (slider up to very large).
     pub magnifier_size: f64,
     pub magnifier_zoom: f64,
+    /// Keep sidebar thumbnails on disk (data/cache/thumbs).
+    pub thumb_disk_cache: bool,
+    /// Seconds of video the player may buffer ahead in RAM.
+    pub cache_secs: f64,
 }
 
 impl Default for Settings {
@@ -297,6 +301,8 @@ impl Default for Settings {
             magnifier_square: false,
             magnifier_size: 360.0,
             magnifier_zoom: 2.0,
+            thumb_disk_cache: true,
+            cache_secs: 60.0,
         }
     }
 }
@@ -384,6 +390,7 @@ impl Settings {
 
     /// Clamp values coming from disk / UI into sane ranges.
     pub fn sanitized(mut self) -> Self {
+        self.cache_secs = if self.cache_secs.is_finite() { self.cache_secs.clamp(10.0, 600.0) } else { 60.0 };
         // Speed cap is 3x (user decision build #13: 4x could not be
         // made smooth on this hardware); old configs with 4.0
         // migrate down here on load.

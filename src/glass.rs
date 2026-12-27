@@ -140,6 +140,8 @@ pub struct UiSnapshot<'a> {
     pub sidebar_pinned: bool,
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
+    pub thumb_disk_cache: bool,
+    pub cache_secs: f64,
     pub popup_anim_mode: crate::settings::PopupAnimMode,
     pub normal_anim_duration: f64,
     pub dust_duration: f64,
@@ -2199,7 +2201,7 @@ impl GlassRenderer {
         self.text_shadowed(
             match snap.settings_page {
                 1 => "玻璃外观",
-                2 => "字幕·音轨·放大镜",
+                2 => "字幕·放大镜·缓存",
                 _ => "设置",
             },
             Rect::new(20.0 * s, 6.0 * s, 220.0 * s, 36.0 * s),
@@ -2235,7 +2237,7 @@ impl GlassRenderer {
                 if (v - v.round()).abs() < 0.01 { format!("{v:.0} 秒") } else { format!("{v:.1} 秒") }
             }, "点击切换 · 中键输入"),
             ("玻璃外观", "›".to_string(), "深色底·磨砂·折射·色散"),
-            ("字幕·音轨·放大镜", "›".to_string(), "轨道切换·中键放大镜"),
+            ("字幕·放大镜·缓存", "›".to_string(), "轨道·放大镜·缓存"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
         let glass_rows: [(&str, String, &str); ui::GLASS_PAGE_ROWS] = [
@@ -2251,7 +2253,7 @@ impl GlassRenderer {
             ("消散时长", format!("{:.2}s", snap.dust_duration), "拖动滑块 · 中键输入"),
             ("Apple时长", format!("{:.2}s", snap.apple_anim_duration), "拖动滑块 · 中键输入"),
         ];
-        let media_rows: [(&str, String, &str); 8] = [
+        let media_rows: [(&str, String, &str); ui::MEDIA_PAGE_ROWS] = [
             ("返回", "‹".to_string(), "回到设置"),
             ("字幕", if snap.subtitle_enabled { "开".into() } else { "关".into() }, "外挂字幕自动加载"),
             ("字幕轨道", snap.subtitle_label.clone(), &snap.subtitle_hint),
@@ -2260,6 +2262,8 @@ impl GlassRenderer {
             ("放大镜形状", if snap.magnifier_square { "正方形".into() } else { "圆形".into() }, "点击切换"),
             ("放大镜大小", format!("{:.0}", snap.magnifier_size), "拖动滑块 · 中键输入"),
             ("放大倍率", format!("{:.1}x", snap.magnifier_zoom), "拖动滑块 · 中键输入"),
+            ("缩略图缓存", if snap.thumb_disk_cache { "开".into() } else { "关".into() }, "存到程序目录"),
+            ("播放缓存", format!("{:.0}秒", snap.cache_secs), "拖动滑块 · 中键输入"),
         ];
         let rows: &[(&str, String, &str)] = match snap.settings_page {
             1 => &glass_rows,
@@ -2320,6 +2324,7 @@ impl GlassRenderer {
                 let frac = match (snap.settings_page, i) {
                     (2, ui::MEDIA_MAG_SIZE_ROW) => (snap.magnifier_size - 160.0) / 1440.0,
                     (2, ui::MEDIA_MAG_ZOOM_ROW) => (snap.magnifier_zoom - 1.5) / 2.5,
+                    (2, ui::MEDIA_CACHE_SECS_ROW) => (snap.cache_secs - 10.0) / 590.0,
                     (_, ui::REFRACTION_SLIDER_ROW) => snap.glass_refraction / 2.0,
                     (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
                     (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
@@ -2350,6 +2355,7 @@ impl GlassRenderer {
                 (0, 6) => Some(snap.show_file_size),
                 (0, 9) => Some(snap.start_fullscreen),
                 (2, ui::MEDIA_SUB_TOGGLE_ROW) => Some(snap.subtitle_enabled),
+                (2, ui::MEDIA_THUMB_CACHE_ROW) => Some(snap.thumb_disk_cache),
                 (2, ui::MEDIA_MAG_TOGGLE_ROW) => Some(snap.magnifier_enabled),
                 _ => None,
             };
