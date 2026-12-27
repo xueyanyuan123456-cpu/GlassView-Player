@@ -2863,6 +2863,24 @@ pub fn set_visual_offset(visual: &IDCompositionVisual, x: f32, y: f32, _log_path
         let _ = visual.SetOffsetY2(y);
     }
 }
+/// build-new 59: frozen sidebar-resize preview. Scale the ONE
+/// sidebar root visual horizontally (tx = new left edge, root
+/// offset x pinned to 0 by the caller) so backdrop+content+
+/// frame+knob move as a single compositor transform: no
+/// ResizeBuffers, no per-layer redraw/Present during the drag,
+/// so DWM can never composite mixed widths (the ghosting).
+pub fn set_visual_scale_x(visual: &IDCompositionVisual, scale_x: f32, tx: f32) {
+    let m = windows_numerics::Matrix3x2 {
+        M11: scale_x, M12: 0.0, M21: 0.0, M22: 1.0, M31: tx, M32: 0.0,
+    };
+    unsafe { let _ = visual.SetTransform2(&m); }
+}
+pub fn clear_visual_transform(visual: &IDCompositionVisual) {
+    let m = windows_numerics::Matrix3x2 {
+        M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0,
+    };
+    unsafe { let _ = visual.SetTransform2(&m); }
+}
 pub fn set_visual_opacity(visual: &IDCompositionVisual, opacity: f32) {
     if let Ok(v3) = visual.cast::<IDCompositionVisual3>() {
         unsafe {

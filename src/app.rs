@@ -326,6 +326,12 @@ struct App {
     /// offset/opacity animation moves all three, so their
     /// geometry can never diverge into a double layer (#28).
     sidebar_root: Option<IDCompositionVisual>,
+    /// build-new 59: frozen sidebar-resize drag state:
+    /// (panel width at drag start, settings width at drag
+    /// start). While Some, layout/panels stay at the start
+    /// geometry and only the root visual is scaled; release
+    /// settles with one relayout, cancel reverts the width.
+    sidebar_drag_base: Option<(f32, u32)>,
     /// Last backdrop capture instant (throttle ~25Hz).
     last_backdrop_capture: Option<Instant>,
     /// Magnifier lens panel (build-new 16), created FIRST so
@@ -995,6 +1001,7 @@ impl App {
             panel_scroll_knob: std::cell::RefCell::new(panel_scroll_knob),
             panel_sidebar_backdrop,
             sidebar_root,
+            sidebar_drag_base: None,
             last_backdrop_capture: None,
             panel_capsule,
             panel_favorite,
@@ -2206,52 +2213,75 @@ impl App {
         !self.fullscreen && unsafe { IsZoomed(self.hwnd) }.as_bool()
     }
 
-    /// Recompute layout for the current client size + scale and push
-    /// it to every panel (including window_bar). Used by WM_SIZE and
-    /// WM_DPICHANGED (where the size may not change but scale does).
-    /// build-new 58: sidebar-resize drag path. Recompute layout,
-    /// resize + redraw only the sidebar's three layers and knob,
-    /// in one pass, so DWM never composites mixed widths for long.
-    fn relayout_sidebar_drag(&mut self) {
-        self.layout = ui::compute_layout(
+    /// build-new 59: sidebar-resize drag preview, FROZEN.
+    /// The three layers + knob keep their start geometry and
+    /// swap chains untouched (no ResizeBuffers, no redraw, no
+    /// Present); only the shared sidebar_root visual gets a
+    /// horizontal scale transform anchored at the fixed right
+    /// edge, so all layers move atomically on the compositor.
+    /// Layout also stays frozen, so backdrop/hit geometry can
+    /// never diverge mid-drag. Release clears the transform
+    /// and settles with one full relayout at the final width.
+    fn sidebar_drag_preview(&mut self) {
+        let (base_w, _) = *self.sidebar_drag_base.get_or_insert(
+            (self.layout.sidebar.w, self.settings.sidebar_width_px));
+        if base_w <= 0.0 { return; }
+        // Clamped target rect only; do NOT assign layout.
+        let target = ui::compute_layout(
             self.width as f32,
             self.height as f32,
             self.settings.sidebar_width_px as f32,
             self.scale,
-        );
-        self.refresh_sidebar_row_heights();
-        let sidebar_local = ui::Rect::new(0.0, 0.0, self.layout.sidebar.w, self.layout.sidebar.h);
-        if let Some(panel) = &mut self.panel_sidebar {
-            let _ = panel.resize(sidebar_local);
+        ).sidebar;
+        if let Some(root) = &self.sidebar_root {
+            // Offset x pinned to 0: the matrix carries the new
+            // left edge, avoiding offset/transform order doubt.
+            glass::set_visual_offset(
+                root, 0.0, self.layout.sidebar.y,
+                &self.paths.logs.join("app.log"));
+            glass::set_visual_scale_x(root, target.w / base_w, target.x);
         }
-        if let Some(panel) = &mut self.panel_sidebar_backdrop {
-            let _ = panel.resize(sidebar_local);
+        self.commit_dcomp("sidebar drag preview");
+    }
+
+    /// Settle the frozen preview at the final width: clear
+    /// the transform (uncommitted; relayout's offset commit
+    /// publishes final geometry in the same batch), persist,
+    /// one full relayout. MUST run before ReleaseCapture on
+    /// the normal release path: releasing synchronously fires
+    /// WM_CAPTURECHANGED -> cancel_pointer_drag, which would
+    /// otherwise revert the width (build-new 51 trap).
+    fn sidebar_drag_settle(&mut self) {
+        if self.sidebar_drag_base.take().is_some() {
+            if let Some(root) = &self.sidebar_root {
+                glass::clear_visual_transform(root);
+            }
+            self.save_settings();
+            self.relayout();
         }
-        let content_rect = sidebar_content_rect(sidebar_local, self.scale);
-        if let Some(panel) = &mut self.panel_sidebar_content {
-            let _ = panel.resize_clipped(
-                content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0,
-                sidebar_clip_radius(self.scale));
-        }
-        self.apply_panel_offsets();
-        self.sync_sidebar_scroll(true);
-        if let Some(glass) = &self.glass {
-            let snap = self.snapshot();
-            if let Some(panel) = &self.panel_sidebar_backdrop {
-                glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap);
+    }
+
+    /// End the frozen preview without settling (cancel path):
+    /// revert the settings width and restore root geometry;
+    /// layout never changed, so no relayout is needed.
+    fn sidebar_drag_cancel(&mut self) {
+        if let Some((_, base_px)) = self.sidebar_drag_base.take() {
+            self.settings.sidebar_width_px = base_px;
+            if let Some(root) = &self.sidebar_root {
+                glass::clear_visual_transform(root);
             }
-            if let Some(panel) = &self.panel_sidebar_content {
-                glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
-                    self.sidebar_scroll_base, sidebar_overscan(self.scale));
-            }
-            if let Some(panel) = &self.panel_sidebar {
-                glass.draw_sidebar(panel, self.layout.sidebar, &snap);
-            }
-            self.redraw_scroll_knob();
+            self.apply_panel_offsets();
         }
     }
 
     fn relayout(&mut self) {
+        // build-new 59: settling supersedes a frozen drag
+        // preview; drop its transform before geometry moves.
+        if self.sidebar_drag_base.take().is_some() {
+            if let Some(root) = &self.sidebar_root {
+                glass::clear_visual_transform(root);
+            }
+        }
         // build-new 27: shared textures are size-bound.
         self.cancel_dust();
         // Native popups dismiss on resize/DPI change; keeping
@@ -4190,13 +4220,16 @@ impl App {
             }
         }
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
-        if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
-        if let Some(panel) = &self.panel_sidebar_content {
-            glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
-                self.sidebar_scroll_base, sidebar_overscan(self.scale));
+        // build-new 59: frozen sidebar drag: trio+knob not redrawn.
+        if self.sidebar_drag_base.is_none() {
+            if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+            if let Some(panel) = &self.panel_sidebar_content {
+                glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
+                    self.sidebar_scroll_base, sidebar_overscan(self.scale));
+            }
+            if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
+            self.redraw_scroll_knob();
         }
-        if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
-        self.redraw_scroll_knob();
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
         if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
         if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
@@ -4255,7 +4288,8 @@ impl App {
         if !self.ui_visible && self.window_on_screen() {
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
-        if self.sidebar_on_screen() {
+        // build-new 59: frozen drag: backdrop/knob stay put too.
+        if self.sidebar_on_screen() && self.sidebar_drag_base.is_none() {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
             self.redraw_scroll_knob();
         }
@@ -4478,6 +4512,8 @@ impl App {
             }
         }
         if let Some(root) = &self.sidebar_root {
+            // build-new 59: frozen drag owns root offset/transform.
+            if self.sidebar_drag_base.is_none() {
             let x = if self.sidebar_revealed {
                 self.layout.sidebar.x
             } else {
@@ -4486,6 +4522,7 @@ impl App {
             glass::set_visual_offset(root, x, self.layout.sidebar.y, &self.paths.logs.join("app.log"));
             glass::set_visual_opacity(
                 root, if self.sidebar_on_screen() { 1.0 } else { 0.0 });
+            }
         }
         if let Some(root) = &self.window_root {
             glass::set_visual_offset(
@@ -6346,6 +6383,8 @@ impl App {
                 }
             }
         }
+        // build-new 59: a cancelled frozen sidebar drag reverts.
+        self.sidebar_drag_cancel();
         let had = self.press.is_some()
             || self.pressed_hit != Hit::None
             || self.drag_mode != DragMode::None
@@ -6676,6 +6715,8 @@ impl App {
         match hit {
             Hit::SidebarResize => {
                 self.drag_mode = DragMode::SidebarResize;
+                self.sidebar_drag_base = Some(
+                    (self.layout.sidebar.w, self.settings.sidebar_width_px));
             }
             Hit::Progress => {
                 self.pending_seek.set(None);
@@ -6784,6 +6825,11 @@ impl App {
         // gear drag look like a click (favorite toggled /
         // settings opened on drop, build-new 50 regression).
         let dragged = self.fav_dragged;
+        // build-new 59: settle frozen sidebar drag BEFORE
+        // ReleaseCapture (see sidebar_drag_settle).
+        if pressed == Hit::SidebarResize {
+            self.sidebar_drag_settle();
+        }
         unsafe { let _ = ReleaseCapture(); }
         if was_drag {
             if pressed == Hit::FavoriteButton {
@@ -6825,8 +6871,9 @@ impl App {
                 return true;
             }
             if pressed == Hit::SidebarResize {
-                self.save_settings();
-                self.relayout();
+                // Already settled before ReleaseCapture above;
+                // this covers a base armed without a press hit.
+                self.sidebar_drag_settle();
             }
             if pressed == Hit::Progress {
                 // One exact seek, on release, to the previewed
@@ -7035,6 +7082,11 @@ impl App {
             || matches!(self.press, Some(p) if p.button == Button::Left))
             && !left_down
         {
+            // build-new 59: button-up was swallowed at the final
+            // width: settle, do not revert like a true cancel.
+            if self.drag_mode == DragMode::SidebarResize {
+                self.sidebar_drag_settle();
+            }
             self.cancel_pointer_drag("mouse move left button up", CaptureOwner::Main);
         }
         // Magnifier follows before every early return below
@@ -7144,14 +7196,13 @@ impl App {
             DragMode::SidebarResize => {
                 // 1:1 tracking (apple-design): width follows the
                 // pointer exactly, persist on release.
-                // build-new 58: drag updates ONLY the three sidebar
-                // layers (no full relayout/redraw/log/thumb request
-                // per mouse move); the layers presenting at
-                // different widths was the visible ghosting.
+                // build-new 59: FROZEN preview: layers keep start
+                // geometry, only the root visual scales (see
+                // sidebar_drag_preview). No ResizeBuffers/redraw.
                 let w = ui::sidebar_width_from_drag(self.width as f32, x as f32, self.scale);
                 if w != self.settings.sidebar_width_px {
                     self.settings.sidebar_width_px = w;
-                    self.relayout_sidebar_drag();
+                    self.sidebar_drag_preview();
                 }
                 return;
             }
