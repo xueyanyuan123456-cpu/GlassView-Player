@@ -114,6 +114,23 @@ impl ThumbQueue {
         }
     }
 
+    fn has_exempt(&self, exempt: &HashSet<PathBuf>) -> bool {
+        self.jobs.iter().any(|job| exempt.contains(&job.path))
+    }
+
+    fn pop_best_exempt(&mut self, exempt: &HashSet<PathBuf>) -> Option<PathBuf> {
+        let idx = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| exempt.contains(&job.path))
+            .min_by_key(|(_, job)| (job.rank, job.seq))
+            .map(|(idx, _)| idx)?;
+        let job = self.jobs.swap_remove(idx);
+        self.queued.remove(&job.path);
+        Some(job.path)
+    }
+
     fn pop_best(&mut self) -> Option<PathBuf> {
         let idx = self
             .jobs
@@ -228,6 +245,21 @@ impl ThumbWorker {
         }
     }
 
+    /// build-new 79: while paused for the post-load hold, these
+    /// paths (selected row +/-2) may still extract, one at a
+    /// time, so the rows around the click fill in before the
+    /// video's first frame instead of waiting behind it.
+    pub fn set_exempt(&self, paths: Vec<PathBuf>) {
+        #[cfg(windows)]
+        {
+            self.shared.set_exempt(paths);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = paths;
+        }
+    }
+
     /// Throttle to a single active worker (e.g. >1x playback)
     /// instead of pausing outright.
     pub fn set_throttled(&self, throttled: bool) {
@@ -333,6 +365,13 @@ mod win {
         results: Vec<(PathBuf, Option<ThumbImage>)>,
         shutdown: bool,
         paused: bool,
+        /// build-new 79: paths allowed to extract while paused
+        /// (selected row +/-2 during the post-load hold).
+        exempt: HashSet<PathBuf>,
+        /// build-new 79: in-flight paths the latest window no
+        /// longer wants; workers abort them at the next event
+        /// slice instead of fighting the new video for the HDD.
+        cancelled: HashSet<PathBuf>,
         throttled: bool,
         active: usize,
         workers: usize,
@@ -341,7 +380,9 @@ mod win {
     impl State {
         fn active_limit(&self) -> usize {
             if self.paused {
-                0
+                // Exempt rows still run, but only one at a time:
+                // they share the disk with the opening video.
+                if self.queue.has_exempt(&self.exempt) { 1 } else { 0 }
             } else if self.throttled {
                 1
             } else {
@@ -377,6 +418,15 @@ mod win {
                 ..
             } = &mut *st;
             queue.prioritize(paths, in_flight, ready);
+            // build-new 79: in-flight extractions outside the new
+            // window are cancelled; ones back inside are revived.
+            let wanted: HashSet<&PathBuf> = paths.iter().collect();
+            st.cancelled.retain(|path| !wanted.contains(path));
+            for path in st.in_flight.clone() {
+                if !wanted.contains(&path) {
+                    st.cancelled.insert(path);
+                }
+            }
             drop(st);
             self.cond.notify_all();
         }
@@ -397,6 +447,26 @@ mod win {
 
         pub fn set_paused(&self, paused: bool) {
             self.lock().paused = paused;
+            self.cond.notify_all();
+        }
+
+        pub fn set_exempt(&self, paths: Vec<PathBuf>) {
+            self.lock().exempt = paths.into_iter().collect();
+            self.cond.notify_all();
+        }
+
+        fn is_cancelled(&self, path: &PathBuf) -> bool {
+            self.lock().cancelled.contains(path)
+        }
+
+        /// Cancelled work leaves no result: the app must not
+        /// record it as a failure/retry.
+        fn finish_cancelled(&self, path: PathBuf) {
+            let mut st = self.lock();
+            st.in_flight.remove(&path);
+            st.cancelled.remove(&path);
+            st.active = st.active.saturating_sub(1);
+            drop(st);
             self.cond.notify_all();
         }
 
@@ -498,7 +568,13 @@ mod win {
                         return;
                     }
                     if st.active < st.active_limit() && !st.queue.is_empty() {
-                        if let Some(path) = st.queue.pop_best() {
+                        let exempt = st.exempt.clone();
+                        let popped = if st.paused {
+                            st.queue.pop_best_exempt(&exempt)
+                        } else {
+                            st.queue.pop_best()
+                        };
+                        if let Some(path) = popped {
                             st.in_flight.insert(path.clone());
                             st.active += 1;
                             break path;
@@ -514,6 +590,13 @@ mod win {
             // A panic while processing one file must not kill the
             // worker. The mpv instance is discarded afterwards (its
             // state is unknown) and recreated for the next file.
+            if shared.is_cancelled(&path) {
+                shared.finish_cancelled(path);
+                continue;
+            }
+            let cancel_path = path.clone();
+            let cancel_shared = Arc::clone(&shared);
+            let cancelled = move || cancel_shared.is_cancelled(&cancel_path);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let entry = if shared.disk_cache.load(std::sync::atomic::Ordering::Relaxed) {
                     crate::thumb_cache::entry_path(&shared.cache_dir, &path)
@@ -523,7 +606,7 @@ mod win {
                 if let Some(image) = entry.as_deref().and_then(crate::thumb_cache::load) {
                     return Some(image);
                 }
-                let image = extractor.extract(&path);
+                let image = extractor.extract(&path, &cancelled);
                 if let (Some(entry), Some(image)) = (&entry, &image) {
                     crate::thumb_cache::store(entry, image);
                 }
@@ -537,6 +620,14 @@ mod win {
                 }
             };
 
+            if shared.is_cancelled(&path) {
+                // Superseded while extracting: discard, no
+                // failure record, no disk-cache write happened
+                // for a cancelled extract (extract returns None
+                // early; a completed image is simply dropped).
+                shared.finish_cancelled(path);
+                continue;
+            }
             shared.finish(path, image);
             if hwnd_raw != 0 {
                 // The window may already be destroyed if a worker
@@ -570,7 +661,7 @@ mod win {
             self.instance = None;
         }
 
-        fn extract(&mut self, path: &PathBuf) -> Option<ThumbImage> {
+        fn extract(&mut self, path: &PathBuf, cancelled: &dyn Fn() -> bool) -> Option<ThumbImage> {
             if self.dll_dead {
                 return None;
             }
@@ -587,9 +678,9 @@ mod win {
                 }
             }
             let inst = self.instance.as_mut()?;
-            match inst.extract(path) {
+            match inst.extract(path, cancelled) {
                 Outcome::Image(image) => Some(image),
-                Outcome::Failed => None,
+                Outcome::Failed | Outcome::Cancelled => None,
                 Outcome::InstanceDead => {
                     self.instance = None;
                     None
@@ -609,6 +700,8 @@ mod win {
         Failed,
         /// mpv shut down or the render context broke; recreate.
         InstanceDead,
+        /// build-new 79: window moved on; aborted early.
+        Cancelled,
     }
 
     struct ThumbMpv {
@@ -863,7 +956,7 @@ mod win {
             Some((rt, staging))
         }
 
-        fn extract(&mut self, path: &PathBuf) -> Outcome {
+        fn extract(&mut self, path: &PathBuf, cancelled: &dyn Fn() -> bool) -> Outcome {
             // command_string is the only load route in the FFI, so the
             // path must survive as a quoted UTF-8 string. Non-UTF8 paths
             // and embedded newlines cannot be represented safely.
@@ -885,7 +978,7 @@ mod win {
             if !self.command(&format!("raw loadfile \"{escaped}\" replace")) {
                 return Outcome::Failed;
             }
-            let outcome = self.extract_loaded(deadline, prev_entry_id);
+            let outcome = self.extract_loaded(deadline, prev_entry_id, cancelled);
             // No `stop` + END_FILE drain between files: that wait
             // cost up to 500ms per thumbnail. The next loadfile
             // `replace` unloads this file, and entry-id filtering
@@ -894,14 +987,18 @@ mod win {
             outcome
         }
 
-        fn extract_loaded(&mut self, deadline: Instant, prev_entry_id: i64) -> Outcome {
+        fn extract_loaded(&mut self, deadline: Instant, prev_entry_id: i64, cancelled: &dyn Fn() -> bool) -> Outcome {
             // ---- wait for FILE_LOADED --------------------------------
             let mut entry_id: Option<i64> = None;
             loop {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return Outcome::Failed;
                 };
-                match self.next_event(remaining.min(Duration::from_millis(250))) {
+                if cancelled() {
+                    self.command("stop");
+                    return Outcome::Cancelled;
+                }
+                match self.next_event(remaining.min(Duration::from_millis(50))) {
                     None => continue,
                     Some(ev) => match ev.id {
                         MPV_EVENT_SHUTDOWN => return Outcome::InstanceDead,
@@ -951,10 +1048,14 @@ mod win {
             };
 
             // ---- the file opens at `start=40%` ------------------------
-            match self.wait_frame(deadline, entry_id) {
+            match self.wait_frame(deadline, entry_id, cancelled) {
                 Wait::Ready | Wait::RenderAnyway => {}
                 Wait::Failed => return Outcome::Failed,
                 Wait::Dead => return Outcome::InstanceDead,
+                Wait::Cancelled => {
+                    self.command("stop");
+                    return Outcome::Cancelled;
+                }
             }
             if !self.render_into(&rt) {
                 return Outcome::InstanceDead;
@@ -969,7 +1070,7 @@ mod win {
 
         /// Poll until the start position has been reached
         /// (PLAYBACK_RESTART) and a frame is renderable.
-        fn wait_frame(&self, deadline: Instant, entry_id: Option<i64>) -> Wait {
+        fn wait_frame(&self, deadline: Instant, entry_id: Option<i64>, cancelled: &dyn Fn() -> bool) -> Wait {
             let mut restart_at: Option<Instant> = None;
             // Handle one event; Some(wait) ends the wait.
             let handle = |ev: Event, restart_at: &mut Option<Instant>| -> Option<Wait> {
@@ -993,6 +1094,9 @@ mod win {
                 }
             };
             loop {
+                if cancelled() {
+                    return Wait::Cancelled;
+                }
                 // Drain pending events without blocking.
                 while let Some(ev) = self.next_event(Duration::ZERO) {
                     if let Some(wait) = handle(ev, &mut restart_at) {
@@ -1127,6 +1231,7 @@ mod win {
         RenderAnyway,
         Failed,
         Dead,
+        Cancelled,
     }
 
     #[derive(Clone, Copy)]

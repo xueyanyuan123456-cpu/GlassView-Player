@@ -2259,6 +2259,24 @@ impl App {
         // poll_thumbs after the post-load hold (no sync
         // request on the click path).
         self.commit_dcomp("load_file animation arm");
+        // build-new 79: warm the OS cache with the file header
+        // on a side thread so mpv's open (far seek on an HDD)
+        // hits cache for the container probe; also queue the
+        // selected +/-2 thumbnails now (exempt from the hold)
+        // instead of after the first frame.
+        {
+            let header_path = self.current_file.clone().unwrap_or_default();
+            let _ = std::thread::Builder::new()
+                .name("glassview-preread".into())
+                .spawn(move || {
+                    use std::io::Read;
+                    if let Ok(mut f) = std::fs::File::open(&header_path) {
+                        let mut buf = vec![0u8; 1 << 20];
+                        let _ = f.read(&mut buf);
+                    }
+                });
+        }
+        self.request_thumbs();
         self.command_args(&["loadfile", &file_str, "replace"]);
         self.set_property_flag("pause", false);
         // Favorite button opacity was pinned 0 at startup (no
@@ -8410,6 +8428,25 @@ impl App {
 
     fn sync_thumb_pause(&self) {
         if let Some(worker) = &self.thumb_worker {
+            // build-new 79: during the post-load hold only, the
+            // selected row +/-2 may extract (one at a time)
+            // before the first frame; speed/seek pauses stay
+            // absolute.
+            let exempt: Vec<PathBuf> =
+                if self.thumb_hold.is_some() && self.speed <= 1.5
+                    && self.seek_preview.is_none() {
+                    match self.current_index {
+                        Some(idx) => (idx.saturating_sub(2)
+                            ..=(idx + 2).min(self.playlist.len().saturating_sub(1)))
+                            .filter_map(|i| self.playlist.get(i))
+                            .map(|item| item.path.clone())
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+            worker.set_exempt(exempt);
             worker.set_paused(self.thumbs_should_pause());
         }
     }
@@ -8477,6 +8514,9 @@ impl App {
             worker.set_paused(self.thumbs_should_pause());
             worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
             self.thumb_worker = Some(worker);
+            // build-new 79: a fresh worker needs the exempt set
+            // too, not just the paused flag.
+            self.sync_thumb_pause();
         }
         // Visible rows first, then directional prefetch: most of
         // the margin goes the way the user is scrolling (build-
@@ -8508,6 +8548,16 @@ impl App {
                 visible.end + d - 1
             };
             if i < self.playlist.len() { order.push(i); }
+        }
+        // build-new 79: when the playing row is in (or next to)
+        // the visible window, extract it first and expand
+        // outward, instead of top-to-bottom with the selected
+        // row stuck mid-queue. Browsing far from the playing
+        // row keeps the directional order above.
+        if let Some(cur) = self.current_index.filter(|cur| {
+            *cur + 2 >= visible.start && *cur <= visible.end + 2
+        }) {
+            order.sort_by_key(|&i| (i.abs_diff(cur), i < cur));
         }
         if let Some(worker) = &self.thumb_worker {
             worker.set_throttled(self.speed > 1.0 || self.sidebar_scrolling());
