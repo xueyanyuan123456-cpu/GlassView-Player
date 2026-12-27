@@ -52,7 +52,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -126,6 +126,8 @@ pub struct UiSnapshot<'a> {
     pub float_scale: [f32; 2],
     /// Sidebar shows the favorites list instead of the folder.
     pub favorites_mode: bool,
+    /// build-new 75: search open/morphing hides its button.
+    pub search_button_hidden: bool,
     pub amf_frc_enabled: bool,
     pub start_fullscreen: bool,
     pub ui_hide_seconds: f64,
@@ -1898,6 +1900,9 @@ impl GlassRenderer {
         // build-new 73: search button (magnifier) Saved | pin.
         let search_btn = ui::sidebar_search_button(
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
+        // build-new 75: like the gear, the search button is
+        // absorbed (hidden) while search is open/morphing.
+        if !snap.search_button_hidden {
         self.button_bg(search_btn, Hit::SidebarSearch, snap);
         self.stroke_rounded(search_btn, 18.0 * s, white(0.18), 1.0 * s);
         {
@@ -1908,6 +1913,7 @@ impl GlassRenderer {
                 6.5 * s, fg, 2.2 * s);
             self.line(cx + 4.5 * s, cy + 4.5 * s, cx + 9.5 * s, cy + 9.5 * s, fg, 2.6 * s);
             self.reset_transform();
+        }
         }
         let pin = ui::sidebar_pin_button(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
         if snap.sidebar_pinned {
@@ -2138,6 +2144,25 @@ impl GlassRenderer {
         let tc = if text.is_empty() { muted(0.85) } else { fg };
         self.text(shown, Rect::new(56.0 * s, (h - 28.0 * s) / 2.0, (w - 110.0 * s).max(10.0), 28.0 * s),
             &fmt.title_ellipsis, tc);
+        // build-new 75: blinking input caret after the text
+        // (before placeholder when empty), ~530ms phase;
+        // backdrop tick redraws the resting capsule.
+        let blink_on = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_millis() / 530) % 2 == 0).unwrap_or(true);
+        if blink_on {
+            let tw = if text.is_empty() { 0.0 } else {
+                let wide_text = wide(text);
+                unsafe { self.dwrite.CreateTextLayout(&wide_text, &fmt.title_ellipsis, (w - 110.0 * s).max(10.0), 28.0 * s) }
+                    .map(|layout| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        let _ = unsafe { layout.GetMetrics(&mut m) };
+                        m.width
+                    }).unwrap_or(0.0)
+            };
+            let caret_x = (56.0 * s + tw + 2.0 * s).min(w - 44.0 * s);
+            self.line(caret_x, h / 2.0 - 11.0 * s, caret_x, h / 2.0 + 11.0 * s, fg, 2.0 * s);
+        }
         let (xx, xy) = (w - 24.0 * s, h / 2.0);
         let xc = muted(0.9);
         self.line(xx - 5.0 * s, xy - 5.0 * s, xx + 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);

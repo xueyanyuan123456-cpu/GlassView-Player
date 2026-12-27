@@ -489,7 +489,7 @@ pub fn sidebar_search_bar(sidebar: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
     Rect::new(sidebar.x + 12.0 * s,
               sidebar.y + sidebar_header_h(scale) + 6.0 * s,
-              (sidebar.w - 24.0 * s).max(80.0 * s), 44.0 * s)
+              (sidebar.w - 24.0 * s).max(80.0 * s), 54.0 * s)
 }
 
 pub fn sidebar_pin_button(sidebar: Rect, scale: f32) -> Rect {

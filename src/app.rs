@@ -4706,6 +4706,7 @@ impl App {
             ],
             star_animating: self.favorite_anim.is_some(),
             favorites_mode: self.favorites_mode,
+            search_button_hidden: self.search_open || matches!(&self.morph, Some(m) if m.search),
             amf_frc_enabled: self.settings.amf_frc_enabled,
             start_fullscreen: self.settings.start_fullscreen,
             ui_hide_seconds: self.settings.ui_hide_seconds,
