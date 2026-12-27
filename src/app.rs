@@ -865,6 +865,39 @@ fn set_option(api: &MpvApi, handle: *mut mpv_handle, name: &str, value: &str) ->
     }
 }
 
+/// Split an mpv command string into argv for
+/// mpv_command_async. Double quotes group, backslash
+/// escapes the next char inside quotes, a leading `raw`
+/// prefix is dropped (argv form needs no raw marker).
+fn split_mpv_command(cmd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut has = false;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => { in_q = !in_q; has = true; }
+            '\\' if in_q => {
+                if let Some(n) = chars.next() { cur.push(n); }
+                has = true;
+            }
+            c if c.is_whitespace() && !in_q => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => { cur.push(c); has = true; }
+        }
+    }
+    if has || !cur.is_empty() { out.push(cur); }
+    if out.first().map(|a| a == "raw").unwrap_or(false) {
+        out.remove(0);
+    }
+    out
+}
+
 fn error_text(api: &MpvApi, code: i32) -> String {
     let ptr = unsafe { (api.error_string)(code) };
     if ptr.is_null() {
@@ -1595,32 +1628,50 @@ impl App {
 
     // ---- mpv helpers -------------------------------------------------
 
-    /// build-new 77: queue an mpv command asynchronously.
-    /// Returns "queued", not "executed": the UI thread never
-    /// waits for the core (loadfile/seek during click animation
-    /// was the stall). Failures surface as COMMAND_REPLY in
-    /// drain_events and are logged with the command text.
-    fn command(&self, cmd: &str) -> bool {
+    /// build-new 78: queue an mpv command asynchronously via
+    /// the real mpv_command_async argv API. Hot commands
+    /// (loadfile/seek) pass argument arrays directly, so
+    /// paths/URLs need no quoting or escaping. Returns
+    /// "queued", not "executed"; failures surface as
+    /// COMMAND_REPLY in drain_events.
+    fn command_args(&self, args: &[&str]) -> bool {
         use std::sync::atomic::AtomicU64;
         static NEXT_REPLY: AtomicU64 = AtomicU64::new(1);
-        if let Some(mpv) = &self.mpv {
-            if let Ok(c) = CString::new(cmd) {
-                let id = NEXT_REPLY.fetch_add(1, Ordering::Relaxed);
-                let rc = unsafe {
-                    (mpv.loaded.api.command_string_async)(mpv.handle, id, c.as_ptr())
-                };
-                if rc < 0 {
-                    self.log(&format!("mpv command '{cmd}' queue rejected rc={rc} {}",
-                        error_text(&mpv.loaded.api, rc)));
-                    return false;
-                }
-                let mut pending = self.cmd_pending.borrow_mut();
-                if pending.len() > 256 { pending.clear(); }
-                pending.insert(id, cmd.to_string());
-                return true;
+        let Some(mpv) = &self.mpv else { return false };
+        let mut cargs: Vec<CString> = Vec::with_capacity(args.len());
+        for a in args {
+            match CString::new(*a) {
+                Ok(c) => cargs.push(c),
+                Err(_) => return false,
             }
         }
-        false
+        let mut ptrs: Vec<*const std::ffi::c_char> =
+            cargs.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        let id = NEXT_REPLY.fetch_add(1, Ordering::Relaxed);
+        let rc = unsafe {
+            (mpv.loaded.api.command_async)(mpv.handle, id, ptrs.as_ptr())
+        };
+        let label = args.join(" ");
+        if rc < 0 {
+            self.log(&format!("mpv command '{label}' queue rejected rc={rc} {}",
+                error_text(&mpv.loaded.api, rc)));
+            return false;
+        }
+        let mut pending = self.cmd_pending.borrow_mut();
+        if pending.len() > 256 { pending.clear(); }
+        pending.insert(id, label);
+        true
+    }
+
+    /// String form for low-frequency commands: split into
+    /// argv (honouring double quotes / backslash escapes,
+    /// dropping a leading `raw`) and queue via command_args.
+    fn command(&self, cmd: &str) -> bool {
+        let args = split_mpv_command(cmd);
+        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        if refs.is_empty() { return false; }
+        self.command_args(&refs)
     }
 
     fn log(&self, msg: &str) {
@@ -2088,8 +2139,7 @@ impl App {
         self.command("set demuxer-seekable-cache yes");
         self.command("set resume-playback no");
         self.pending_seek.set(None);
-        let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
-        self.command(&format!("raw loadfile \"{escaped}\" replace"));
+        self.command_args(&["loadfile", &url, "replace"]);
         self.set_property_flag("pause", false);
         self.eof_seen = false;
         self.load_failed = false;
@@ -2127,10 +2177,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| file.to_string_lossy().into_owned());
-        let escaped = file
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        let file_str = file.to_string_lossy().into_owned();
         self.pending_seek.set(None);
         self.eof_seen = false;
         self.load_failed = false;
@@ -2212,7 +2259,7 @@ impl App {
         // poll_thumbs after the post-load hold (no sync
         // request on the click path).
         self.commit_dcomp("load_file animation arm");
-        self.command(&format!("raw loadfile \"{escaped}\" replace"));
+        self.command_args(&["loadfile", &file_str, "replace"]);
         self.set_property_flag("pause", false);
         // Favorite button opacity was pinned 0 at startup (no
         // file yet) and show_ui() early-returns while the UI is
@@ -2276,7 +2323,7 @@ impl App {
         // re-pause at once, so restart from the beginning instead.
         // eof_seen stays set until check_eof observes eof=false.
         if self.current_file.is_some() && self.get_property_flag("eof-reached") {
-            self.command("seek 0 absolute");
+            self.command_args(&["seek", "0", "absolute"]);
             self.set_property_flag("pause", false);
             self.update_title();
             self.redraw_ui();
@@ -2335,9 +2382,9 @@ impl App {
         if self.live_mode {
             let pos = self.get_property_double("time-pos").unwrap_or(0.0);
             let target = clamp_live_target(pos + seconds, self.live_window());
-            self.command(&format!("seek {target:.3} absolute+exact"));
+            self.command_args(&["seek", &format!("{target:.3}"), "absolute+exact"]);
         } else {
-            self.command(&format!("seek {seconds} relative exact"));
+            self.command_args(&["seek", &format!("{seconds}"), "relative", "exact"]);
         }
         self.redraw_control();
     }
@@ -7865,7 +7912,7 @@ impl App {
                         let mode = if self.get_property_flag("pause") { "exact" } else { "keyframes" };
                         let cmd = format!("seek {target:.3} absolute+{mode}");
                         let old = self.get_property_double("time-pos").unwrap_or(0.0);
-                        let ok = self.command(&cmd);
+                        let ok = self.command_args(&["seek", &format!("{target:.3}"), &format!("absolute+{mode}")]);
                         if ok {
                             self.pending_seek.set(Some((target, old, Instant::now())));
                         }

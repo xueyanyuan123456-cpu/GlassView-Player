@@ -57,8 +57,11 @@ pub type FnMpvSetOptionString =
 pub type FnMpvSetPropertyString =
     unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int;
 pub type FnMpvCommandString = unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> c_int;
-pub type FnMpvCommandStringAsync =
-    unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char) -> c_int;
+/// Real libmpv async command (client.h): NULL-terminated argv.
+/// There is no mpv_command_string_async export (build-new 77
+/// invented it; load() failed and nothing played).
+pub type FnMpvCommandAsync =
+    unsafe extern "C" fn(*mut mpv_handle, u64, *const *const c_char) -> c_int;
 pub type FnMpvSetPropertyAsync =
     unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int, *mut c_void) -> c_int;
 pub type FnMpvObserveProperty =
@@ -162,7 +165,7 @@ pub struct MpvApi {
     pub set_option_string: FnMpvSetOptionString,
     pub set_property_string: FnMpvSetPropertyString,
     pub command_string: FnMpvCommandString,
-    pub command_string_async: FnMpvCommandStringAsync,
+    pub command_async: FnMpvCommandAsync,
     pub set_property_async: FnMpvSetPropertyAsync,
     pub observe_property: FnMpvObserveProperty,
     pub client_api_version: FnMpvClientApiVersion,
@@ -239,7 +242,7 @@ mod loader {
             set_option_string: sym!("mpv_set_option_string", FnMpvSetOptionString),
             set_property_string: sym!("mpv_set_property_string", FnMpvSetPropertyString),
             command_string: sym!("mpv_command_string", FnMpvCommandString),
-            command_string_async: sym!("mpv_command_string_async", FnMpvCommandStringAsync),
+            command_async: sym!("mpv_command_async", FnMpvCommandAsync),
             set_property_async: sym!("mpv_set_property_async", FnMpvSetPropertyAsync),
             observe_property: sym!("mpv_observe_property", FnMpvObserveProperty),
             client_api_version: sym!("mpv_client_api_version", FnMpvClientApiVersion),
