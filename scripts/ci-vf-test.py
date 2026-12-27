@@ -48,6 +48,7 @@ typedef void* (*create_fn)(void);
 typedef int (*init_fn)(void*);
 typedef int (*opt_fn)(void*,const char*,const char*);
 typedef int (*cmd_fn)(void*,const char*);
+typedef int (*setp_fn)(void*,const char*,const char*);
 typedef char* (*get_fn)(void*,const char*);
 typedef void (*free_fn)(void*);
 static create_fn p_create; static init_fn p_init; static opt_fn p_opt;
@@ -76,15 +77,16 @@ int main(int argc,char**argv){
  for(int i=0;i<8;i++) if(chk(p_opt(h,opts[i][0],opts[i][1]),opts[i][0]))return 2;
  snprintf(buf,sizeof buf,"%s\\mpv-ci.log",root); p_opt(h,"log-file",buf); p_opt(h,"msg-level","vapoursynth=v,cplayer=info");
  if(chk(p_init(h),"initialize"))return 2;
- snprintf(buf,sizeof buf,"loadfile %s\\ci-test.avi",root);
+ snprintf(buf,sizeof buf,"loadfile '%s\\ci-test.avi'",root);
  if(chk(p_cmd(h,buf),"loadfile"))return 2;
  Sleep(3000); printf("time-pos %.3f\n",getd("time-pos"));fflush(stdout);
  if(chk(p_cmd(h,"set pause no"),"unpause"))return 2;
  Sleep(1000);
  char script[1024]; snprintf(script,sizeof script,"%s\\rife\\ci-test.vpy",root);
- snprintf(buf,sizeof buf,"vf set @rife:vapoursynth=file=%%%d%%%s",(int)strlen(script),script);
+ snprintf(buf,sizeof buf,"@rife:vapoursynth=file=%%%d%%%s",(int)strlen(script),script);
  printf("cmd %s\n",buf);fflush(stdout);
- if(chk(p_cmd(h,buf),"vf set vapoursynth"))return 3;
+ setp_fn p_set=(setp_fn)GetProcAddress(lib,"mpv_set_property_string");
+ if(chk(p_set(h,"vf",buf),"set vf property"))return 3;
  Sleep(2000);
  if(!contains("vf","vapoursynth")){printf("FAIL vf readback\n");return 3;}
  printf("ok vf readback\n");

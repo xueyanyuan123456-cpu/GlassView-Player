@@ -65,7 +65,7 @@ jobs:
       - name: Test and build exe
         shell: bash
         env:
-          GV_BUILD_ID: new-structure-1
+          GV_BUILD_ID: new-structure-2
         run: |
           set -o pipefail
           if ! { cargo test --release --target x86_64-pc-windows-msvc --message-format=short && cargo build --release --target x86_64-pc-windows-msvc --message-format=short; } 2>&1 | tee out.txt; then
@@ -130,11 +130,11 @@ jobs:
           $vs = "dist\GlassView-Player\rife\vapoursynth"
           $out = & "$vs\python.exe" -c "import vapoursynth as vs; c=vs.core; hasattr(c,'rife') or c.std.LoadPlugin(r'$vs\vapoursynth64\plugins\rife.dll'); print(c.rife)" 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::runtime: $($out -replace "`r?`n",'%0A')"; exit 1 }
-          Copy-Item -Recurse dist\GlassView-Player test
-          Copy-Item test\dll\libmpv-2.dll test\libmpv-2-rife.dll
-          Set-Content test\rife\ci-test.vpy "clip = video_in`nclip.set_output()"
+          Copy-Item -Recurse dist\GlassView-Player "test dir"
+          Copy-Item "test dir\dll\libmpv-2.dll" "test dir\libmpv-2-rife.dll"
+          Set-Content "test dir\rife\ci-test.vpy" "clip = video_in`nclip.set_output()"
           $env:PYTHONDONTWRITEBYTECODE = "1"
-          $out = python scripts\ci-vf-test.py test 2>&1 | Out-String
+          $out = python scripts\ci-vf-test.py "test dir" 2>&1 | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) {
             $tail = ($out -split "`r?`n" | Select-Object -Last 30) -join '%0A'
