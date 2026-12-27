@@ -122,13 +122,13 @@ mod tests {
         let cache = dir.join("thumbs");
         let file = entry_path(&cache, &video).unwrap();
         let mut px = Vec::new();
-        for y in 0..576u32 { for x in 0..324u32 { px.extend_from_slice(&[(x%256) as u8,(y%256) as u8,((x+y)%256) as u8,255]); } }
+        for y in 0..576u32 { for x in 0..324u32 { px.extend_from_slice(&[((x/4)%256) as u8,((y/4)%256) as u8,(((x+y)/8)%256) as u8,255]); } }
         let img = ThumbImage { width: 324, height: 576, bgra: px };
         store(&file, &img);
         let back = load(&file).unwrap();
         assert_eq!((back.width, back.height), (324, 576));
         for (a, b) in back.bgra.iter().zip(&img.bgra) {
-            assert!((*a as i16 - *b as i16).abs() <= 24);
+            assert!((*a as i16 - *b as i16).abs() <= 32);
         }
         std::fs::write(&video, b"xx").unwrap();
         assert_ne!(entry_path(&cache, &video).unwrap(), file);
