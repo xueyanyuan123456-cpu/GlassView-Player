@@ -64,6 +64,14 @@ impl PortablePaths {
         }
     }
 
+    pub fn rife_dir(&self) -> PathBuf {
+        self.root.join("rife")
+    }
+
+    pub fn rife_script(&self) -> PathBuf {
+        self.rife_dir().join("rife.vpy")
+    }
+
     /// Favorites list: data/favorites.txt, one path per line.
     pub fn favorites_file(&self) -> PathBuf {
         self.root.join("data").join("favorites.txt")

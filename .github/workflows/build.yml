@@ -1,65 +1,147 @@
 name: build
-
 on:
   push:
-    branches: [倍速重构]
+    branches: [新结构]
   workflow_dispatch:
 
-# build-new 49: exe-only. All 115 DLLs live in dll/
-# (root layout still works as fallback).
-# build-new 5: exe-only. The patched libmpv + dependency DLLs
-# from build-new 4 are reused as-is (user keeps them next to
-# the exe); CI no longer rebuilds libmpv. Artifact = exe +
-# empty data/ structure only, overlay onto the existing
-# portable folder. Full-DLL builds return by restoring the
-# libmpv job from build-new 4's workflow.
 jobs:
+  libmpv:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git unzip curl mingw-w64-x86_64-gcc mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-libass
+            mingw-w64-x86_64-libplacebo mingw-w64-x86_64-spirv-cross
+            mingw-w64-x86_64-shaderc mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-lcms2 mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-x86_64-libarchive
+      # Same mpv, patch and options as build-new 4; only VapourSynth is on.
+      - name: Build libmpv
+        run: |
+          git config --global core.autocrlf false
+          git clone --depth 1 --branch v0.42.0 https://github.com/mpv-player/mpv.git mpv-src
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-src
+          git -C amf-src sparse-checkout set amf/public/include
+          mkdir -p /mingw64/include/AMF /mingw64/lib/pkgconfig
+          cp -r amf-src/amf/public/include/* /mingw64/include/AMF/
+          curl -fL -o vs.zip https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip
+          unzip -q -o vs.zip "sdk/include/*"
+          cp sdk/include/vapoursynth/*.h /mingw64/include/
+          printf 'Name: vapoursynth-script\nDescription: headers from R70\nVersion: 70\nCflags: -I/mingw64/include\n' > /mingw64/lib/pkgconfig/vapoursynth-script.pc
+          cd mpv-src
+          git apply -v --ignore-whitespace ../mpv-patches/0001-speed-rework.patch
+          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=enabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled -Damf=enabled
+          meson compile -C build
+          grep -a -q amf_frc build/libmpv-2.dll
+          grep -a -q VSScript build/libmpv-2.dll
+          strip build/libmpv-2.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv
+          path: mpv-src/build/libmpv-2.dll
+
   windows:
+    needs: libmpv
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust (stable, MSVC)
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: libmpv
+          path: libmpv
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Cargo check
+      - name: Test and build exe
         shell: bash
-        run: |
-          set -o pipefail
-          if ! cargo check --release --target x86_64-pc-windows-msvc --message-format=short 2>&1 | tee out.txt; then
-            msg=$(grep -E "error|panicked|FAILED|assert|left:|right:" out.txt | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error::$msg"
-            exit 1
-          fi
-
-      - name: Unit tests
-        shell: bash
-        run: |
-          set -o pipefail
-          if ! cargo test --release --target x86_64-pc-windows-msvc --message-format=short 2>&1 | tee out.txt; then
-            msg=$(grep -E "error|panicked|FAILED|assert|left:|right:" out.txt | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error::$msg"
-            exit 1
-          fi
-
-      - name: Build release
-        run: cargo build --release --target x86_64-pc-windows-msvc
         env:
-          GV_BUILD_ID: build-new-49
+          GV_BUILD_ID: new-structure-1
+        run: |
+          set -o pipefail
+          if ! { cargo test --release --target x86_64-pc-windows-msvc --message-format=short && cargo build --release --target x86_64-pc-windows-msvc --message-format=short; } 2>&1 | tee out.txt; then
+            msg=$(grep -E "error|panicked|FAILED|assert|left:|right:" out.txt | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
+            exit 1
+          fi
 
-      - name: Assemble exe-only package
+      - name: Assemble package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "dist\GlassView-Player"
+          $vs = "$pkg\rife\vapoursynth"
+          New-Item -ItemType Directory -Force "$pkg\dll", $vs, "$vs\vapoursynth64\plugins", "$pkg\data" | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe "$pkg\GlassView-Player.exe"
+          Copy-Item dll\*.dll "$pkg\dll\"
+          Copy-Item libmpv\libmpv-2.dll "$pkg\dll\libmpv-2.dll" -Force
+          Copy-Item rife\rife.vpy "$pkg\rife\"
+
+          Invoke-WebRequest https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip -OutFile py.zip
+          Expand-Archive py.zip -DestinationPath $vs -Force
+          Invoke-WebRequest https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip -OutFile vs.zip
+          Expand-Archive vs.zip -DestinationPath $vs -Force
+          # The module and its core dll must sit together on sys.path.
+          Copy-Item (Get-ChildItem "$vs\wheel\*cp312*.whl").FullName whl.zip
+          Expand-Archive whl.zip -DestinationPath whl -Force
+          Copy-Item whl\*.pyd $vs
+          Copy-Item whl\VapourSynth-70.data\data\Lib\site-packages\vapoursynth.dll $vs
+          Remove-Item "$vs\wheel", "$vs\sdk", "$vs\doc" -Recurse -Force -ErrorAction SilentlyContinue
+
+          $rel = Invoke-RestMethod -Headers @{Authorization="Bearer $env:GH_TOKEN"} https://api.github.com/repos/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/releases/latest
+          $names = $rel.assets.name -join ','
+          $asset = $rel.assets | Where-Object { $_.name -match "(?i)win.*\.(dll|zip)$" } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match "(?i)\.dll$" } | Select-Object -First 1 }
+          if (-not $asset) { Write-Host "::error::no windows plugin asset: $names"; exit 1 }
+          Write-Host "::notice::rife plugin $($rel.tag_name) $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile $asset.name
+          if ($asset.name -match "\.zip$") {
+            Expand-Archive $asset.name -DestinationPath plug -Force
+            $dll = Get-ChildItem plug -Recurse -Filter *rife*.dll | Select-Object -First 1
+            Copy-Item $dll.FullName "$vs\vapoursynth64\plugins\rife.dll"
+          } else {
+            Copy-Item $asset.name "$vs\vapoursynth64\plugins\rife.dll"
+          }
+
+          foreach ($m in "rife-v4.6_ensembleFalse", "rife-v4.25-lite_ensembleFalse") {
+            New-Item -ItemType Directory -Force "$pkg\rife\models\$m" | Out-Null
+            foreach ($f in "flownet.bin", "flownet.param") {
+              Invoke-WebRequest "https://raw.githubusercontent.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan/master/models/$m/$f" -OutFile "$pkg\rife\models\$m\$f"
+            }
+          }
+
+      # No GPU on the runner: this proves that VapourSynth and the plugin
+      # load and that mpv runs a script with this exact dll/ set. It does
+      # not prove RIFE inference.
+      - name: Load test
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist\GlassView-Player\data\config, dist\GlassView-Player\data\cache, dist\GlassView-Player\data\logs, dist\GlassView-Player\data\watch-later | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe dist\GlassView-Player\GlassView-Player.exe
-          Get-ChildItem dist\GlassView-Player -Recurse | Format-Table FullName, Length
-          Compress-Archive -Path dist\GlassView-Player -DestinationPath dist\GlassView-Player-exe.zip
-          Get-Item dist\GlassView-Player-exe.zip | Format-Table Name, Length
+          $vs = "dist\GlassView-Player\rife\vapoursynth"
+          $out = & "$vs\python.exe" -c "import vapoursynth as vs; c=vs.core; print(c.version()); print(c.rife)" 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::runtime: $($out -replace "`r?`n",'%0A')"; exit 1 }
+          Copy-Item -Recurse dist\GlassView-Player test
+          Copy-Item test\dll\libmpv-2.dll test\libmpv-2-rife.dll
+          Set-Content test\rife\ci-test.vpy "clip = video_in`nclip.set_output()"
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          $out = python scripts\ci-vf-test.py test 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) {
+            $tail = ($out -split "`r?`n" | Select-Object -Last 30) -join '%0A'
+            Write-Host "::error::$tail"; exit 1
+          }
 
-      - name: Upload exe-only zip
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: GlassView-Player-exe
-          path: dist/GlassView-Player-exe.zip
+          name: GlassView-Player-new-structure
+          path: dist/

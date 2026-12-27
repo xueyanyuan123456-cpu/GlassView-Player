@@ -70,7 +70,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 764.0; // header 48 + 13 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 920.0; // header 48 + 16 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -273,9 +273,13 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
 /// or client, matching `settings`). Draw + drag share geometry.
 /// Value 0.05..=0.95 maps linearly along the track.
 /// Main-page row that opens the glass sub-page.
-pub const GLASS_ENTRY_ROW: usize = 11;
+pub const GLASS_ENTRY_ROW: usize = 14;
+pub const AMF_ROW: usize = 2;
+pub const RIFE_ROW: usize = 3;
+pub const RIFE_MULTIPLIER_ROW: usize = 4;
+pub const RIFE_MODEL_ROW: usize = 5;
 /// Main-page row that opens the subtitle/audio/magnifier page.
-pub const MEDIA_ENTRY_ROW: usize = 12;
+pub const MEDIA_ENTRY_ROW: usize = 15;
 /// Rows of the media sub-page (build-new 16).
 pub const MEDIA_BACK_ROW: usize = 0;
 pub const MEDIA_SUB_TOGGLE_ROW: usize = 1;
@@ -531,7 +535,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 13; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass entry, media entry
+pub const SETTINGS_ROWS: usize = 16; // hold speed, seek, amf_frc, rife, rife multiplier, rife model, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass entry, media entry
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)
@@ -1014,7 +1018,7 @@ pub fn sidebar_scroll_from_thumb_top(
 pub const MENU_W: f32 = 248.0;
 pub const MENU_ITEM_H: f32 = 40.0;
 pub const MENU_PAD: f32 = 8.0;
-pub const MENU_ITEMS: usize = 10; // build-new 17: favorites/favorite/magnifier entries removed (functions kept)
+pub const MENU_ITEMS: usize = 11; // build-new 17: favorites/favorite/magnifier entries removed (functions kept)
 
 pub fn menu_height(scale: f32) -> f32 {
     (MENU_PAD * 2.0 + MENU_ITEM_H * MENU_ITEMS as f32) * sane_scale(scale)

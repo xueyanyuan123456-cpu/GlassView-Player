@@ -126,6 +126,9 @@ pub struct UiSnapshot<'a> {
     /// Sidebar shows the favorites list instead of the folder.
     pub favorites_mode: bool,
     pub amf_frc_enabled: bool,
+    pub rife_enabled: bool,
+    pub rife_multiplier: u32,
+    pub rife_model: &'a str,
     pub start_fullscreen: bool,
     pub ui_hide_seconds: f64,
     pub glass_opacity: f64,
@@ -2220,6 +2223,9 @@ impl GlassRenderer {
             ("长按→键倍速", format!("{:.2}x", snap.hold_speed), "点击切换 · 中键输入"),
             ("方向键快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换 · 中键输入"),
             ("AMD 插帧", if snap.amf_frc_enabled { "开".into() } else { "关".into() }, "即时生效"),
+            ("RIFE 插帧", if snap.rife_enabled { "开".into() } else { "关".into() }, "倍速时自动暂停"),
+            ("RIFE 倍数", format!("{}x", snap.rife_multiplier), "点击切换 2x/3x"),
+            ("RIFE 模型", snap.rife_model.to_string(), "点击切换 4.6/lite"),
             ("侧边栏排序", snap.sort_label.to_string(), "点击切换"),
             ("缩略图大小", snap.thumb_size.label().to_string(), "点击切换"),
             ("显示文件名", if snap.show_filename { "开".into() } else { "关".into() }, "点击切换"),
@@ -2345,10 +2351,11 @@ impl GlassRenderer {
             // knob slides with a short ease). Sub-page rows get a
             // bold glass chevron button. Others keep the pill.
             let toggle_on: Option<bool> = match (snap.settings_page, i) {
-                (0, 2) => Some(snap.amf_frc_enabled),
-                (0, 5) => Some(snap.show_filename),
-                (0, 6) => Some(snap.show_file_size),
-                (0, 9) => Some(snap.start_fullscreen),
+                (0, ui::AMF_ROW) => Some(snap.amf_frc_enabled),
+                (0, ui::RIFE_ROW) => Some(snap.rife_enabled),
+                (0, 8) => Some(snap.show_filename),
+                (0, 9) => Some(snap.show_file_size),
+                (0, 12) => Some(snap.start_fullscreen),
                 (2, ui::MEDIA_SUB_TOGGLE_ROW) => Some(snap.subtitle_enabled),
                 (2, ui::MEDIA_MAG_TOGGLE_ROW) => Some(snap.magnifier_enabled),
                 _ => None,
@@ -2590,6 +2597,7 @@ impl GlassRenderer {
             ("下一个".into(), String::new()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
             ("AMD 插帧".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
+            ("RIFE 插帧".into(), if snap.rife_enabled { "开".into() } else { "关".into() }),
             ("播放模式".into(), snap.playback_mode.label().into()),
             ("设置…".into(), String::new()),
             (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, String::new()),
@@ -2618,7 +2626,7 @@ impl GlassRenderer {
                 self.text(hint, hint_rect, &fmt.small_ellipsis, hint_c);
             }
             // Separator after open-file group and before exit.
-            if i == 1 || i == 7 {
+            if i == 1 || i == 8 {
                 self.line(
                     16.0 * s,
                     y + ui::MENU_ITEM_H * s,

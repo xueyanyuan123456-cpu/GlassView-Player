@@ -149,6 +149,12 @@ pub struct Settings {
     pub amf_frc_enabled: bool,
     /// amf_frc quality profile: auto | low | high | super.
     pub amf_frc_profile: String,
+    /// RIFE frame generation (rife/rife.vpy). Exclusive with amf_frc.
+    pub rife_enabled: bool,
+    /// Frame-rate multiplier: 2 or 3.
+    pub rife_multiplier: u32,
+    /// Model: "4.6" or "lite".
+    pub rife_model: String,
     /// Right sidebar (folder playlist) visibility and ordering.
     pub sidebar_visible: bool,
     pub sidebar_sort: SidebarSort,
@@ -256,6 +262,9 @@ impl Default for Settings {
             click_seek_seconds: 5.0,
             amf_frc_enabled: false,
             amf_frc_profile: "auto".to_string(),
+            rife_enabled: false,
+            rife_multiplier: 2,
+            rife_model: "lite".to_string(),
             sidebar_visible: true,
             sidebar_sort: SidebarSort::default(),
             sidebar_width_px: 320,
@@ -466,6 +475,15 @@ impl Settings {
         } else { 0.35 };
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
+        }
+        if !matches!(self.rife_multiplier, 2 | 3) {
+            self.rife_multiplier = 2;
+        }
+        if !matches!(self.rife_model.as_str(), "4.6" | "lite") {
+            self.rife_model = "lite".to_string();
+        }
+        if self.rife_enabled {
+            self.amf_frc_enabled = false;
         }
         self
     }

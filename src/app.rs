@@ -480,6 +480,8 @@ struct App {
     framedrop_mode: &'static str,
     /// Active hold-speed ramp: 12 steps x 8 ms (build-new 10).
     speed_ramp: Option<SpeedRamp>,
+    /// RIFE is enabled but its filter is removed while speed > 1x.
+    rife_suspended: bool,
     /// Actual-rate measurement sample (wall instant, time-pos,
     /// frame-drop-count) for the once-a-second rate log that
     /// proves whether real playback rate matches the speed
@@ -1032,6 +1034,7 @@ impl App {
             base_speed: 1.0,
             framedrop_mode: ui::framedrop_mode(1.0),
             speed_ramp: None,
+            rife_suspended: false,
             rate_sample: None,
             last_speed_change: None,
             seek_preview: None,
@@ -1130,7 +1133,13 @@ impl App {
             &self.paths.root.join("screenshots").to_string_lossy(),
         );
         set_option(&api, handle, "vo", "libmpv");
-        set_option(&api, handle, "hwdec", "d3d11va");
+        // VapourSynth needs frames in system memory: copy-back decode
+        // whenever RIFE is switched on.
+        if self.settings.rife_enabled && !self.paths.rife_script().is_file() {
+            self.settings.rife_enabled = false;
+        }
+        set_option(&api, handle, "hwdec",
+            if self.settings.rife_enabled { "d3d11va-copy" } else { "d3d11va" });
         set_option(&api, handle, "d3d11va-zero-copy", "yes");
         // Frame pacing: video-sync=audio (mpv default). The
         // display-resample experiment (builds #13-#18) is
@@ -1208,7 +1217,13 @@ impl App {
         set_option(&api, handle, "sub-auto", "fuzzy");
         set_option(&api, handle, "sub-visibility",
             if self.settings.subtitle_enabled { "yes" } else { "no" });
-        if self.settings.amf_frc_enabled {
+        if self.settings.rife_enabled {
+            if self.speed > 1.001 {
+                self.rife_suspended = true;
+            } else {
+                set_option(&api, handle, "vf", &self.rife_filter());
+            }
+        } else if self.settings.amf_frc_enabled {
             set_option(
                 &api,
                 handle,
@@ -1846,6 +1861,8 @@ impl App {
             self.framedrop_mode = mode;
         }
         self.speed = speed;
+        // Before raising speed (and after the ramp is back at 1x).
+        self.sync_rife_for_speed();
         self.last_speed_change = Some(Instant::now());
         self.rate_sample = None;
         self.set_property_double("speed", speed);
@@ -3437,13 +3454,14 @@ impl App {
             // removed from menu only; functions kept elsewhere.
             4 => ("cycle_speed", true),
             5 => ("toggle_amf_frc", true),
-            6 => ("toggle_playback_mode", true),
-            7 => ("settings", false),
-            8 => ("toggle_fullscreen", false),
-            9 => ("exit", false),
+            6 => ("toggle_rife", true),
+            7 => ("toggle_playback_mode", true),
+            8 => ("settings", false),
+            9 => ("toggle_fullscreen", false),
+            10 => ("exit", false),
             _ => ("unknown", false),
         };
-        if index == 7 {
+        if index == 8 {
             // Menu -> settings is a popup switch, not a close:
             // no dust flash before settings opens.
             self.close_menu_without_dust();
@@ -3456,11 +3474,12 @@ impl App {
             2 => self.play_relative(-1),
             3 => self.play_relative(1),
             4 => self.cycle_speed(),
-            5 => self.settings_row_activate(2),
-            6 => self.toggle_playback_mode(),
-            7 => self.toggle_settings(),
-            8 => self.toggle_fullscreen(),
-            9 => unsafe {
+            5 => self.settings_row_activate(ui::AMF_ROW),
+            6 => self.settings_row_activate(ui::RIFE_ROW),
+            7 => self.toggle_playback_mode(),
+            8 => self.toggle_settings(),
+            9 => self.toggle_fullscreen(),
+            10 => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             _ => {}
@@ -3974,6 +3993,9 @@ impl App {
                 .unwrap_or(1.0),
             favorites_mode: self.favorites_mode,
             amf_frc_enabled: self.settings.amf_frc_enabled,
+            rife_enabled: self.settings.rife_enabled,
+            rife_multiplier: self.settings.rife_multiplier,
+            rife_model: &self.settings.rife_model,
             start_fullscreen: self.settings.start_fullscreen,
             ui_hide_seconds: self.settings.ui_hide_seconds,
             glass_opacity: self.settings.glass_opacity,
@@ -5643,6 +5665,79 @@ impl App {
         self.save_settings();
     }
 
+    fn rife_filter(&self) -> String {
+        let script = self.paths.rife_script().to_string_lossy().into_owned();
+        let data = format!("{}_{}", self.settings.rife_multiplier, self.settings.rife_model);
+        format!("@rife:vapoursynth=file=%{}%{}:user-data=%{}%{}",
+            script.len(), script, data.len(), data)
+    }
+
+    fn remove_rife_filter(&self) {
+        let vf = self.get_property_string("vf").unwrap_or_default();
+        if vf.contains("vapoursynth") {
+            self.command("vf remove @rife");
+        }
+    }
+
+    /// Speed above 1x: drop the RIFE filter. Back to 1x or below:
+    /// add it again. The saved switch stays on. AMF is not touched.
+    fn sync_rife_for_speed(&mut self) {
+        let suspend = self.settings.rife_enabled && self.speed > 1.001;
+        if suspend && !self.rife_suspended {
+            self.remove_rife_filter();
+            self.rife_suspended = true;
+            self.log("rife suspended (speed > 1x)");
+        } else if !suspend && self.rife_suspended {
+            self.rife_suspended = false;
+            if self.settings.rife_enabled {
+                let cmd = format!("vf set {}", self.rife_filter());
+                let ok = self.command(&cmd);
+                self.log(&format!("rife resumed ok={ok}"));
+            }
+        }
+    }
+
+    fn apply_rife(&mut self, enabled: bool) {
+        if enabled && self.settings.amf_frc_enabled {
+            self.apply_amf_frc(false);
+        }
+        let script = self.paths.rife_script();
+        if enabled && !script.is_file() {
+            self.log(&format!("rife script missing: {}", script.display()));
+            self.set_title("RIFE 插帧开启失败：缺少 rife.vpy");
+            return;
+        }
+        self.settings.rife_enabled = enabled;
+        self.rife_suspended = false;
+        if enabled {
+            self.command("set hwdec d3d11va-copy");
+            if self.speed > 1.001 {
+                self.rife_suspended = true;
+            } else {
+                let cmd = format!("vf set {}", self.rife_filter());
+                if !self.command(&cmd) {
+                    self.settings.rife_enabled = false;
+                    self.command("set hwdec d3d11va");
+                    self.set_title("RIFE 插帧开启失败，详见 data/logs/app.log");
+                }
+            }
+        } else {
+            self.remove_rife_filter();
+            self.command("set hwdec d3d11va");
+        }
+        self.log(&format!("rife target={enabled} now={} suspended={}",
+            self.settings.rife_enabled, self.rife_suspended));
+        self.save_settings();
+    }
+
+    /// Re-create the filter after a multiplier or model change.
+    fn reload_rife(&mut self) {
+        if self.settings.rife_enabled && !self.rife_suspended {
+            let cmd = format!("vf set {}", self.rife_filter());
+            self.command(&cmd);
+        }
+    }
+
     fn hover_level(&self) -> f32 {
         let x = (self.hover_since.elapsed().as_secs_f32() / HOVER_IN).min(1.0);
         let eased = 1.0 - (1.0 - x).powi(3);
@@ -5662,8 +5757,8 @@ impl App {
         match (page,row) {
             (0,0)=>Some((0.25,3.0,s.hold_speed)),
             (0,1)=>Some((1.0,120.0,s.click_seek_seconds)),
-            (0,8)=>Some((0.1,10.0,s.wheel_scroll_multiplier)),
-            (0,10)=>Some((0.5,30.0,s.ui_hide_seconds)),
+            (0,11)=>Some((0.1,10.0,s.wheel_scroll_multiplier)),
+            (0,13)=>Some((0.5,30.0,s.ui_hide_seconds)),
             (1,1)=>Some((0.0,95.0,s.glass_opacity*100.0)),
             (1,2)=>Some((0.0,100.0,s.glass_frost*100.0)),
             (1,3)=>Some((0.0,200.0,s.glass_refraction*100.0)),
@@ -5742,8 +5837,8 @@ impl App {
             match (page,row) {
                 (0,0)=>self.settings.hold_speed=v,
                 (0,1)=>self.settings.click_seek_seconds=v,
-                (0,8)=>self.settings.wheel_scroll_multiplier=v,
-                (0,10)=>{self.settings.ui_hide_seconds=v;self.show_ui();}
+                (0,11)=>self.settings.wheel_scroll_multiplier=v,
+                (0,13)=>{self.settings.ui_hide_seconds=v;self.show_ui();}
                 (1,1)=>self.settings.glass_opacity=v/100.0,
                 (1,2)=>self.settings.glass_frost=v/100.0,
                 (1,3)=>self.settings.glass_refraction=v/100.0,
@@ -6244,11 +6339,28 @@ impl App {
                 let i = V.iter().position(|v| (*v - self.settings.click_seek_seconds).abs() < 0.01).unwrap_or(1);
                 self.settings.click_seek_seconds = V[(i + 1) % V.len()];
             }
-            2 => {
+            ui::AMF_ROW => {
                 let target = !self.settings.amf_frc_enabled;
+                // Both generators cannot share the filter chain.
+                if target && self.settings.rife_enabled {
+                    self.apply_rife(false);
+                }
                 self.apply_amf_frc(target);
             }
-            3 => {
+            ui::RIFE_ROW => {
+                let target = !self.settings.rife_enabled;
+                self.apply_rife(target);
+            }
+            ui::RIFE_MULTIPLIER_ROW => {
+                self.settings.rife_multiplier = if self.settings.rife_multiplier == 2 { 3 } else { 2 };
+                self.reload_rife();
+            }
+            ui::RIFE_MODEL_ROW => {
+                let next = if self.settings.rife_model == "lite" { "4.6" } else { "lite" };
+                self.settings.rife_model = next.to_string();
+                self.reload_rife();
+            }
+            6 => {
                 self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
                 ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
                 self.refresh_sidebar_row_heights();
@@ -6258,32 +6370,32 @@ impl App {
                 self.thumb_window_key = None;
                 self.request_thumbs();
             }
-            4 => {
+            7 => {
                 self.settings.thumb_size = self.settings.thumb_size.next();
                 self.refresh_sidebar_row_heights();
                 self.thumb_window_key = None;
                 self.request_thumbs();
             }
-            5 => {
+            8 => {
                 self.settings.show_filename = !self.settings.show_filename;
                 self.refresh_sidebar_row_heights();
             }
-            6 => {
+            9 => {
                 self.settings.show_file_size = !self.settings.show_file_size;
                 self.refresh_sidebar_row_heights();
             }
-            7 => {
+            10 => {
                 self.settings.playback_mode = self.settings.playback_mode.toggled();
                 self.apply_playback_mode();
             }
-            8 => {
+            11 => {
                 self.settings.wheel_scroll_multiplier =
                     crate::settings::next_wheel_scroll(self.settings.wheel_scroll_multiplier);
             }
-            9 => {
+            12 => {
                 self.settings.start_fullscreen = !self.settings.start_fullscreen;
             }
-            10 => {
+            13 => {
                 self.settings.ui_hide_seconds =
                     crate::settings::next_ui_hide(self.settings.ui_hide_seconds);
                 // Re-arm with the new delay right away.

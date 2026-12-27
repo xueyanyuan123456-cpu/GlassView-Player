@@ -40,8 +40,11 @@ fn add_portable_dll_dirs(paths: &PortablePaths) {
         let _ = SetDefaultDllDirectories(
             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS,
         );
-        let dir = paths.dll_dir();
-        if dir.is_dir() {
+        let vs = paths.rife_dir().join("vapoursynth");
+        for dir in [paths.dll_dir(), vs.clone(), vs.join("vapoursynth64").join("plugins")] {
+            if !dir.is_dir() {
+                continue;
+            }
             let wide: Vec<u16> = dir
                 .to_string_lossy()
                 .encode_utf16()
@@ -49,6 +52,13 @@ fn add_portable_dll_dirs(paths: &PortablePaths) {
                 .collect();
             let _ = AddDllDirectory(PCWSTR(wide.as_ptr()));
         }
+    }
+    // mpv snapshots the environment on first use, so set these before
+    // libmpv loads. Nothing is written outside the program folder.
+    let vs = paths.rife_dir().join("vapoursynth");
+    if vs.is_dir() {
+        std::env::set_var("VSSCRIPT_PATH", vs.join("VSScript.dll"));
+        std::env::set_var("PYTHONDONTWRITEBYTECODE", "1");
     }
 }
 
