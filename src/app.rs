@@ -322,15 +322,19 @@ struct App {
     /// Sidebar glass backdrop (blur+tint) BELOW the content
     /// layer; mirrors the sidebar frame's offset/opacity.
     panel_sidebar_backdrop: Option<Panel>,
+    /// build-new 60: single merged sidebar panel used ONLY
+    /// while drag-resizing (backdrop+content+frame+knob in
+    /// one Present, true-width realtime layout). Hidden in
+    /// normal state; trio keeps compositor scrolling.
+    panel_sidebar_merged: Option<Panel>,
     /// Single parent visual for backdrop+content+frame: one
     /// offset/opacity animation moves all three, so their
     /// geometry can never diverge into a double layer (#28).
     sidebar_root: Option<IDCompositionVisual>,
-    /// build-new 59: frozen sidebar-resize drag state:
-    /// (panel width at drag start, settings width at drag
-    /// start). While Some, layout/panels stay at the start
-    /// geometry and only the root visual is scaled; release
-    /// settles with one relayout, cancel reverts the width.
+    /// Sidebar-resize drag state: (panel width at drag
+    /// start, settings width at drag start). While Some,
+    /// the merged panel renders realtime at the true width
+    /// (build-new 60); release settles, cancel reverts.
     sidebar_drag_base: Option<(f32, u32)>,
     /// Last backdrop capture instant (throttle ~25Hz).
     last_backdrop_capture: Option<Instant>,
@@ -923,6 +927,10 @@ impl App {
         };
         let panel_sidebar = make_sidebar_panel("sidebar");
         let panel_scroll_knob = make_sidebar_panel("scroll-knob");
+        let panel_sidebar_merged = make_sidebar_panel("sidebar-merged");
+        if let Some(panel) = &panel_sidebar_merged {
+            panel.set_visible(false);
+        }
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
         let panel_settings_btn = make_panel("settings-btn", layout.settings_btn);
@@ -1000,6 +1008,7 @@ impl App {
             panel_sidebar_content,
             panel_scroll_knob: std::cell::RefCell::new(panel_scroll_knob),
             panel_sidebar_backdrop,
+            panel_sidebar_merged,
             sidebar_root,
             sidebar_drag_base: None,
             last_backdrop_capture: None,
@@ -2213,74 +2222,112 @@ impl App {
         !self.fullscreen && unsafe { IsZoomed(self.hwnd) }.as_bool()
     }
 
-    /// build-new 59: sidebar-resize drag preview, FROZEN.
-    /// The three layers + knob keep their start geometry and
-    /// swap chains untouched (no ResizeBuffers, no redraw, no
-    /// Present); only the shared sidebar_root visual gets a
-    /// horizontal scale transform anchored at the fixed right
-    /// edge, so all layers move atomically on the compositor.
-    /// Layout also stays frozen, so backdrop/hit geometry can
-    /// never diverge mid-drag. Release clears the transform
-    /// and settles with one full relayout at the final width.
+    /// build-new 60: sidebar-resize drag, NATIVE realtime.
+    /// Every width change re-lays-out at the true width and
+    /// renders the sidebar as ONE merged panel (backdrop +
+    /// rows + frame + knob, single Present): text/thumbs are
+    /// re-rendered, never stretched (59 frozen scale), and
+    /// DWM cannot composite mixed-width layers (58 ghost).
+    /// Trio+knob hide for the drag; visibility/offset commit
+    /// AFTER the merged Present, so the switch is atomic.
     fn sidebar_drag_preview(&mut self) {
-        let (base_w, _) = *self.sidebar_drag_base.get_or_insert(
+        let _ = *self.sidebar_drag_base.get_or_insert(
             (self.layout.sidebar.w, self.settings.sidebar_width_px));
-        if base_w <= 0.0 { return; }
-        // Clamped target rect only; do NOT assign layout.
-        let target = ui::compute_layout(
+        self.layout.sidebar = ui::compute_layout(
             self.width as f32,
             self.height as f32,
             self.settings.sidebar_width_px as f32,
             self.scale,
         ).sidebar;
+        self.refresh_sidebar_row_heights();
+        self.sidebar_scroll = ui::clamp_scroll(
+            self.layout.sidebar, self.sidebar_scroll,
+            &self.sidebar_row_heights, self.scale);
+        self.sidebar_scroll_display = self.sidebar_scroll;
         if let Some(root) = &self.sidebar_root {
-            // Offset x pinned to 0: the matrix carries the new
-            // left edge, avoiding offset/transform order doubt.
             glass::set_visual_offset(
-                root, 0.0, self.layout.sidebar.y,
+                root, self.layout.sidebar.x, self.layout.sidebar.y,
                 &self.paths.logs.join("app.log"));
-            glass::set_visual_scale_x(root, target.w / base_w, target.x);
+            glass::set_visual_opacity(root, 1.0);
         }
-        self.commit_dcomp("sidebar drag preview");
+        self.set_sidebar_layers_visible(false);
+        let local = ui::Rect::new(
+            0.0, 0.0, self.layout.sidebar.w, self.layout.sidebar.h);
+        let mut resize_err = None;
+        if let Some(panel) = &mut self.panel_sidebar_merged {
+            if let Err(e) = panel.resize(local) {
+                resize_err = Some(e.to_string());
+            }
+            panel.set_offset(0.0, 0.0);
+            panel.set_visible(true);
+        }
+        if let Some(e) = resize_err {
+            self.log(&format!("sidebar merged resize failed: {e}"));
+        }
+        self.draw_sidebar_merged();
+        self.commit_dcomp("sidebar drag merged");
     }
 
-    /// Settle the frozen preview at the final width: clear
-    /// the transform (uncommitted; relayout's offset commit
-    /// publishes final geometry in the same batch), persist,
-    /// one full relayout. MUST run before ReleaseCapture on
-    /// the normal release path: releasing synchronously fires
-    /// WM_CAPTURECHANGED -> cancel_pointer_drag, which would
-    /// otherwise revert the width (build-new 51 trap).
+    /// Trio+knob visibility (merged panel is the inverse).
+    fn set_sidebar_layers_visible(&self, visible: bool) {
+        if let Some(panel) = &self.panel_sidebar_backdrop { panel.set_visible(visible); }
+        if let Some(panel) = &self.panel_sidebar_content { panel.set_visible(visible); }
+        if let Some(panel) = &self.panel_sidebar { panel.set_visible(visible); }
+        if let Some(panel) = self.panel_scroll_knob.borrow().as_ref() {
+            panel.set_visible(visible);
+        }
+    }
+
+    fn draw_sidebar_merged(&self) {
+        let (Some(glass), Some(panel)) = (&self.glass, &self.panel_sidebar_merged)
+        else { return };
+        let snap = self.snapshot();
+        let knob = self.scroll_knob_rect(self.sidebar_display_scroll());
+        glass.draw_sidebar_merged(
+            panel, self.layout.sidebar, &snap,
+            self.sidebar_display_scroll(), knob);
+    }
+
+    /// Settle at the final width. Trio redraws (hidden) via
+    /// relayout first, then visibility flips in one commit:
+    /// merged -> trio with no mixed frame. MUST run before
+    /// ReleaseCapture (51 trap: capture-changed cancel).
     fn sidebar_drag_settle(&mut self) {
         if self.sidebar_drag_base.take().is_some() {
-            if let Some(root) = &self.sidebar_root {
-                glass::clear_visual_transform(root);
-            }
             self.save_settings();
             self.relayout();
+            if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
+            }
+            self.set_sidebar_layers_visible(true);
+            self.commit_dcomp("sidebar drag settle");
+            self.redraw_scroll_knob();
         }
     }
 
-    /// End the frozen preview without settling (cancel path):
-    /// revert the settings width and restore root geometry;
-    /// layout never changed, so no relayout is needed.
+    /// Cancel: revert width, relayout trio hidden, flip back.
     fn sidebar_drag_cancel(&mut self) {
         if let Some((_, base_px)) = self.sidebar_drag_base.take() {
             self.settings.sidebar_width_px = base_px;
-            if let Some(root) = &self.sidebar_root {
-                glass::clear_visual_transform(root);
+            self.relayout();
+            if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
             }
-            self.apply_panel_offsets();
+            self.set_sidebar_layers_visible(true);
+            self.commit_dcomp("sidebar drag cancel");
+            self.redraw_scroll_knob();
         }
     }
 
     fn relayout(&mut self) {
-        // build-new 59: settling supersedes a frozen drag
-        // preview; drop its transform before geometry moves.
+        // A relayout supersedes any drag preview state; if a
+        // drag was live (window resize mid-drag), restore the
+        // trio so the merged panel never sticks.
         if self.sidebar_drag_base.take().is_some() {
-            if let Some(root) = &self.sidebar_root {
-                glass::clear_visual_transform(root);
+            if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
             }
+            self.set_sidebar_layers_visible(true);
         }
         // build-new 27: shared textures are size-bound.
         self.cancel_dust();
@@ -2313,6 +2360,7 @@ impl App {
             ("control", &mut self.panel_control, self.layout.control_bar),
             ("sidebar", &mut self.panel_sidebar, sidebar_local),
             ("sidebar-backdrop", &mut self.panel_sidebar_backdrop, sidebar_local),
+            ("sidebar-merged", &mut self.panel_sidebar_merged, sidebar_local),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("favorite", &mut self.panel_favorite, self.layout.favorite_btn),
             ("settings-btn", &mut self.panel_settings_btn, self.layout.settings_btn),
@@ -4220,8 +4268,11 @@ impl App {
             }
         }
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
-        // build-new 59: frozen sidebar drag: trio+knob not redrawn.
-        if self.sidebar_drag_base.is_none() {
+        // build-new 60: during resize drag the merged panel
+        // is the sidebar; otherwise the trio.
+        if self.sidebar_drag_base.is_some() {
+            self.draw_sidebar_merged();
+        } else {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
             if let Some(panel) = &self.panel_sidebar_content {
                 glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
@@ -4288,10 +4339,14 @@ impl App {
         if !self.ui_visible && self.window_on_screen() {
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
-        // build-new 59: frozen drag: backdrop/knob stay put too.
-        if self.sidebar_on_screen() && self.sidebar_drag_base.is_none() {
-            if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
-            self.redraw_scroll_knob();
+        if self.sidebar_on_screen() {
+            if self.sidebar_drag_base.is_some() {
+                // Live glass while dragging: merged redraw.
+                self.draw_sidebar_merged();
+            } else {
+                if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+                self.redraw_scroll_knob();
+            }
         }
         self.redraw_settings();
         self.redraw_stats();
@@ -4512,7 +4567,7 @@ impl App {
             }
         }
         if let Some(root) = &self.sidebar_root {
-            // build-new 59: frozen drag owns root offset/transform.
+            // build-new 60: merged drag owns root offset.
             if self.sidebar_drag_base.is_none() {
             let x = if self.sidebar_revealed {
                 self.layout.sidebar.x
@@ -7196,9 +7251,8 @@ impl App {
             DragMode::SidebarResize => {
                 // 1:1 tracking (apple-design): width follows the
                 // pointer exactly, persist on release.
-                // build-new 59: FROZEN preview: layers keep start
-                // geometry, only the root visual scales (see
-                // sidebar_drag_preview). No ResizeBuffers/redraw.
+                // build-new 60: merged single-panel realtime
+                // render at the true width (sidebar_drag_preview).
                 let w = ui::sidebar_width_from_drag(self.width as f32, x as f32, self.scale);
                 if w != self.settings.sidebar_width_px {
                     self.settings.sidebar_width_px = w;

@@ -1743,10 +1743,14 @@ impl GlassRenderer {
         if !self.begin(panel) {
             return;
         }
+        self.draw_sidebar_backdrop_inner(sidebar, snap);
+        self.end(panel);
+    }
+
+    fn draw_sidebar_backdrop_inner(&self, sidebar: Rect, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
         self.glass_panel(sidebar, local, 30.0 * s, s, snap.glass_opacity);
-        self.end(panel);
     }
 
     /// build-new 53: glass scrollbar knob. `client` is its
@@ -1757,18 +1761,28 @@ impl GlassRenderer {
         if !self.begin(panel) {
             return;
         }
-        let s = ui::sane_scale(snap.scale);
-        let r = Rect::new(1.0, 1.0, client.w - 2.0, client.h - 2.0);
-        self.glass_panel(client, r, r.w / 2.0, s, snap.glass_opacity);
-        self.fill_rounded(r, r.w / 2.0, white(0.05));
+        self.draw_scroll_knob_inner(client, 0.0, 0.0, snap);
         self.end(panel);
     }
 
+    /// Knob at panel-local (ox, oy); client is window px.
+    fn draw_scroll_knob_inner(&self, client: Rect, ox: f32, oy: f32, snap: &UiSnapshot) {
+        let s = ui::sane_scale(snap.scale);
+        let r = Rect::new(ox + 1.0, oy + 1.0, client.w - 2.0, client.h - 2.0);
+        self.glass_panel_at(client, r, r.w / 2.0, s, snap.glass_opacity, ox, oy);
+        self.fill_rounded(r, r.w / 2.0, white(0.05));
+    }
+
     pub fn draw_sidebar(&self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot) {
-        let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
         }
+        self.draw_sidebar_inner(sidebar, snap);
+        self.end(panel);
+    }
+
+    fn draw_sidebar_inner(&self, sidebar: Rect, snap: &UiSnapshot) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
         let s = ui::sane_scale(snap.scale);
         let header_h = ui::sidebar_header_h(s);
         let local = Rect::new(1.0, 1.0, sidebar.w - 2.0, sidebar.h - 2.0);
@@ -1895,7 +1909,6 @@ impl GlassRenderer {
                 muted(0.95),
             );
         }
-        self.end(panel);
     }
 
 
@@ -1908,16 +1921,22 @@ impl GlassRenderer {
         &self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot,
         base_scroll: f32, overscan: f32,
     ) {
-        let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
             return;
         }
+        self.draw_sidebar_content_inner(sidebar, snap, base_scroll, overscan);
+        self.end(panel);
+    }
+
+    fn draw_sidebar_content_inner(
+        &self, sidebar: Rect, snap: &UiSnapshot,
+        base_scroll: f32, overscan: f32,
+    ) {
+        let Some(fmt) = self.formats(snap.scale) else { return };
         let s = ui::sane_scale(snap.scale);
         let fg = ink(0.92);
-        // No background fill: the backdrop panel below carries
-        // the glass; rows float on it. (panel.rect.h is the
-        // overscan buffer height, kept for geometry only.)
-        let _ = panel.rect.h;
+        // No background fill: the backdrop below carries
+        // the glass; rows float on it.
         // Only rows intersecting the viewport: a 1000+ item folder
         // must not walk (or thumbnail-lookup) the whole playlist on
         // every redraw/scroll tick.
@@ -2040,6 +2059,45 @@ impl GlassRenderer {
                     muted(0.92),
                 );
             }
+        }
+    }
+
+    /// build-new 60: sidebar as ONE panel, one begin/end, one
+    /// Present: glass backdrop + rows + frame + scrollbar knob
+    /// drawn back-to-front into a single swap chain. Used while
+    /// drag-resizing so every mouse move re-lays-out and
+    /// re-renders at the true width (native, no stretch) and
+    /// DWM can never composite mixed-width layers (no ghost).
+    /// Normal state keeps the trio (compositor scroll).
+    pub fn draw_sidebar_merged(
+        &self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot,
+        display_scroll: f32, knob: Option<Rect>,
+    ) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        self.draw_sidebar_backdrop_inner(sidebar, snap);
+        // Rows clipped to the content viewport (below header);
+        // overscan = header height shifts row origin to match.
+        let header_h = ui::sidebar_header_h(s);
+        unsafe {
+            self.d2d.PushAxisAlignedClip(
+                &d2d_rect(Rect::new(
+                    2.0 * s, header_h,
+                    (sidebar.w - 4.0 * s).max(0.0),
+                    (sidebar.h - header_h - 8.0 * s).max(0.0),
+                )),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        self.draw_sidebar_content_inner(sidebar, snap, display_scroll, header_h);
+        unsafe { self.d2d.PopAxisAlignedClip() };
+        self.draw_sidebar_inner(sidebar, snap);
+        if let Some(k) = knob {
+            let client = Rect::new(sidebar.x + k.x, sidebar.y + k.y, k.w, k.h);
+            self.draw_scroll_knob_inner(client, k.x, k.y, snap);
         }
         self.end(panel);
     }
@@ -2862,24 +2920,6 @@ pub fn set_visual_offset(visual: &IDCompositionVisual, x: f32, y: f32, _log_path
         let _ = visual.SetOffsetX2(x);
         let _ = visual.SetOffsetY2(y);
     }
-}
-/// build-new 59: frozen sidebar-resize preview. Scale the ONE
-/// sidebar root visual horizontally (tx = new left edge, root
-/// offset x pinned to 0 by the caller) so backdrop+content+
-/// frame+knob move as a single compositor transform: no
-/// ResizeBuffers, no per-layer redraw/Present during the drag,
-/// so DWM can never composite mixed widths (the ghosting).
-pub fn set_visual_scale_x(visual: &IDCompositionVisual, scale_x: f32, tx: f32) {
-    let m = windows_numerics::Matrix3x2 {
-        M11: scale_x, M12: 0.0, M21: 0.0, M22: 1.0, M31: tx, M32: 0.0,
-    };
-    unsafe { let _ = visual.SetTransform2(&m); }
-}
-pub fn clear_visual_transform(visual: &IDCompositionVisual) {
-    let m = windows_numerics::Matrix3x2 {
-        M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0,
-    };
-    unsafe { let _ = visual.SetTransform2(&m); }
 }
 pub fn set_visual_opacity(visual: &IDCompositionVisual, opacity: f32) {
     if let Ok(v3) = visual.cast::<IDCompositionVisual3>() {
