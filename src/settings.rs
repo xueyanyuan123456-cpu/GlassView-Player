@@ -253,6 +253,10 @@ pub struct Settings {
     pub cache_secs: f64,
     /// Thumbnail disk cache budget in MB (100-500).
     pub thumb_cache_mb: f64,
+    /// Letterbox/pillarbox fill colour as hex "#RRGGBB"
+    /// (build-new 55). Hand-edited in settings.json only;
+    /// invalid values fall back to black. Restart to apply.
+    pub letterbox_color: String,
 }
 
 impl Default for Settings {
@@ -306,6 +310,7 @@ impl Default for Settings {
             thumb_disk_cache: true,
             cache_secs: 60.0,
             thumb_cache_mb: 500.0,
+            letterbox_color: "#000000".to_string(),
         }
     }
 }
@@ -330,6 +335,16 @@ pub fn next_wheel_scroll(current: f64) -> f64 {
         .position(|v| (*v - current).abs() < 0.01)
         .unwrap_or(0);
     WHEEL_SCROLL_STEPS[(i + 1) % WHEEL_SCROLL_STEPS.len()]
+}
+
+/// Parse "#RRGGBB" or "RRGGBB" (build-new 55).
+pub fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
+    let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
 impl Settings {
@@ -478,6 +493,10 @@ impl Settings {
         if !matches!(self.amf_frc_profile.as_str(), "auto" | "low" | "high" | "super") {
             self.amf_frc_profile = "auto".to_string();
         }
+        self.letterbox_color = match parse_hex_color(&self.letterbox_color) {
+            Some((r, g, b)) => format!("#{r:02x}{g:02x}{b:02x}"),
+            None => "#000000".to_string(),
+        };
         self
     }
 }
@@ -528,6 +547,19 @@ mod tests {
         assert_eq!(s.sidebar_width_px, 200);
         assert_eq!(s.volume, 130.0);
         assert_eq!(s.amf_frc_profile, "auto");
+    }
+
+    #[test]
+    fn letterbox_color_parse_and_fallback() {
+        assert_eq!(parse_hex_color("#1a1a2e"), Some((0x1a, 0x1a, 0x2e)));
+        assert_eq!(parse_hex_color("FF8800"), Some((255, 136, 0)));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("red"), None);
+        let s = Settings { letterbox_color: "#ABCDEF".into(), ..Settings::default() }.sanitized();
+        assert_eq!(s.letterbox_color, "#abcdef");
+        let s = Settings { letterbox_color: "bogus".into(), ..Settings::default() }.sanitized();
+        assert_eq!(s.letterbox_color, "#000000");
+        assert_eq!(Settings::default().letterbox_color, "#000000");
     }
 
     #[test]

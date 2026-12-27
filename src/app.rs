@@ -1211,6 +1211,11 @@ impl App {
             ("demuxer-hysteresis-secs", format!("{:.0}", cache_hysteresis(self.settings.cache_secs))),
             ("demuxer-max-bytes", demuxer_max.to_string()),
             ("demuxer-max-back-bytes", demuxer_back.to_string()),
+            // build-new 55: letterbox/pillarbox fill colour
+            // from settings.json letterbox_color (hex, already
+            // sanitized to #rrggbb, invalid = black).
+            ("background-color", self.settings.letterbox_color.clone()),
+            ("border-background", "color".to_string()),
         ] {
             let rc = set_option(&api, handle, name, &value);
             if rc < 0 {
