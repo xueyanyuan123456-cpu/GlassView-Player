@@ -257,6 +257,8 @@ pub struct Settings {
     /// (build-new 55). Hand-edited in settings.json only;
     /// invalid values fall back to black. Restart to apply.
     pub letterbox_color: String,
+    /// Live rewind memory cap in GB (2-20, build-new 61).
+    pub live_rewind_gb: f64,
 }
 
 impl Default for Settings {
@@ -311,6 +313,7 @@ impl Default for Settings {
             cache_secs: 60.0,
             thumb_cache_mb: 500.0,
             letterbox_color: "#000000".to_string(),
+            live_rewind_gb: 10.0,
         }
     }
 }
@@ -410,6 +413,7 @@ impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.thumb_cache_mb = if self.thumb_cache_mb.is_finite() { self.thumb_cache_mb.clamp(100.0, 500.0) } else { 500.0 };
         self.cache_secs = if self.cache_secs.is_finite() { self.cache_secs.clamp(10.0, 600.0) } else { 60.0 };
+        self.live_rewind_gb = if self.live_rewind_gb.is_finite() { self.live_rewind_gb.clamp(2.0, 20.0) } else { 10.0 };
         // Speed cap is 3x (user decision build #13: 4x could not be
         // made smooth on this hardware); old configs with 4.0
         // migrate down here on load.

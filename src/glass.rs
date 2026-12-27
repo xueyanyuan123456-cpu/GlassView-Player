@@ -143,6 +143,7 @@ pub struct UiSnapshot<'a> {
     pub thumb_disk_cache: bool,
     pub cache_secs: f64,
     pub thumb_cache_mb: f64,
+    pub live_rewind_gb: f64,
     pub popup_anim_mode: crate::settings::PopupAnimMode,
     pub normal_anim_duration: f64,
     pub dust_duration: f64,
@@ -230,6 +231,8 @@ pub struct Panel {
     clip: Option<IDCompositionRectangleClip>,
     clip_bottom_radius: (f32, f32),
     swap_chain: IDXGISwapChain1,
+    chain_w: f32,
+    chain_h: f32,
     pub rect: Rect, // current layout rect in client coordinates
     name: &'static str,
     log_path: std::path::PathBuf,
@@ -2077,6 +2080,17 @@ impl GlassRenderer {
         if !self.begin(panel) {
             return;
         }
+        // build-new 61: chain is preallocated to max width;
+        // draw right-aligned so the right edge never moves.
+        let ox = (panel.chain_w() - sidebar.w).max(0.0);
+        if ox > 0.0 {
+            unsafe {
+                self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                    M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0,
+                    M31: ox, M32: 0.0,
+                });
+            }
+        }
         let s = ui::sane_scale(snap.scale);
         self.draw_sidebar_backdrop_inner(sidebar, snap);
         // Rows clipped to the content viewport (below header);
@@ -2098,6 +2112,14 @@ impl GlassRenderer {
         if let Some(k) = knob {
             let client = Rect::new(sidebar.x + k.x, sidebar.y + k.y, k.w, k.h);
             self.draw_scroll_knob_inner(client, k.x, k.y, snap);
+        }
+        if ox > 0.0 {
+            unsafe {
+                self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+                    M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0,
+                    M31: 0.0, M32: 0.0,
+                });
+            }
         }
         self.end(panel);
     }
@@ -2356,6 +2378,7 @@ impl GlassRenderer {
             ("缩略图缓存", if snap.thumb_disk_cache { "开".into() } else { "关".into() }, "存到程序目录"),
             ("播放缓存", format!("{:.0}秒", snap.cache_secs), "拖动滑块 · 中键输入"),
             ("缩略图上限", format!("{:.0}MB", snap.thumb_cache_mb), "100–500MB"),
+            ("直播回看上限", format!("{:.0}GB", snap.live_rewind_gb), "2–20GB · 内存"),
         ];
         let rows: &[(&str, String, &str)] = match snap.settings_page {
             1 => &glass_rows,
@@ -2417,6 +2440,7 @@ impl GlassRenderer {
                     (2, ui::MEDIA_MAG_ZOOM_ROW) => (snap.magnifier_zoom - 1.5) / 2.5,
                     (2, ui::MEDIA_CACHE_SECS_ROW) => (snap.cache_secs - 10.0) / 590.0,
                     (2, ui::MEDIA_THUMB_CAP_ROW) => (snap.thumb_cache_mb - 100.0) / 400.0,
+                    (2, ui::MEDIA_LIVE_REWIND_ROW) => (snap.live_rewind_gb - 2.0) / 18.0,
                     (_, ui::REFRACTION_SLIDER_ROW) => snap.glass_refraction / 2.0,
                     (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
                     (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
@@ -2970,6 +2994,8 @@ pub fn create_panel(
             clip: None,
             clip_bottom_radius: (0.0, 0.0),
             swap_chain,
+            chain_w: rect.w.max(2.0),
+            chain_h: rect.h.max(2.0),
             rect,
             name,
             log_path,
@@ -3058,6 +3084,8 @@ pub fn create_panel_clipped(
             clip,
             clip_bottom_radius,
             swap_chain,
+            chain_w: rect.w.max(2.0),
+            chain_h: content_h.max(2.0),
             rect,
             name,
             log_path,
@@ -3091,8 +3119,8 @@ impl Panel {
                 }
             }
         }
-        let size_changed = (rect.w - self.rect.w).abs() > 0.5
-            || (content_h - self.rect.h).abs() > 0.5;
+        let size_changed = (rect.w - self.chain_w).abs() > 0.5
+            || (content_h - self.chain_h).abs() > 0.5;
         if size_changed {
             unsafe {
                 self.swap_chain.ResizeBuffers(
@@ -3101,13 +3129,17 @@ impl Panel {
                 )?;
             }
         }
+        if size_changed {
+            self.chain_w = rect.w.max(2.0);
+            self.chain_h = content_h.max(2.0);
+        }
         self.rect = Rect::new(rect.x, rect.y, rect.w, content_h);
         Ok(())
     }
 
     pub fn resize(&mut self, rect: Rect) -> windows::core::Result<()> {
         let size_changed =
-            (rect.w - self.rect.w).abs() > 0.5 || (rect.h - self.rect.h).abs() > 0.5;
+            (rect.w - self.chain_w).abs() > 0.5 || (rect.h - self.chain_h).abs() > 0.5;
         if size_changed {
             unsafe {
                 self.swap_chain.ResizeBuffers(
@@ -3118,10 +3150,40 @@ impl Panel {
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
             }
+            self.chain_w = rect.w.round().max(2.0);
+            self.chain_h = rect.h.round().max(2.0);
         }
         self.rect = rect;
         Ok(())
     }
+
+    /// build-new 61: grow-only preallocation. The swap chain
+    /// is sized once to the maximum the drag can reach and
+    /// never shrinks during the drag, so per-frame previews
+    /// do ZERO ResizeBuffers. Content is drawn right-aligned
+    /// in the chain and the visual offset compensates.
+    pub fn resize_prealloc(&mut self, rect: Rect, alloc_w: f32, alloc_h: f32)
+        -> windows::core::Result<()>
+    {
+        let want_w = alloc_w.round().max(rect.w).max(2.0);
+        let want_h = alloc_h.round().max(rect.h).max(2.0);
+        if want_w > self.chain_w + 0.5 || want_h > self.chain_h + 0.5 {
+            let new_w = want_w.max(self.chain_w);
+            let new_h = want_h.max(self.chain_h);
+            unsafe {
+                self.swap_chain.ResizeBuffers(
+                    0, new_w as u32, new_h as u32,
+                    DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+            }
+            self.chain_w = new_w;
+            self.chain_h = new_h;
+        }
+        self.rect = rect;
+        Ok(())
+    }
+
+    pub fn chain_w(&self) -> f32 { self.chain_w }
     /// Log a DComp failure once per kind per panel. Silent
     /// failure here is what made ghost panels undiagnosable:
     /// logic closed, pixels stayed, nothing in the log.

@@ -108,6 +108,8 @@ const WM_PAGE_TICK: u32 = WM_APP + 5;
 /// build-new 49: star/gear Apple pop tick, same DwmFlush
 /// compositor clock as morph/page (240 Hz), not WM_TIMER.
 const WM_FLOAT_TICK: u32 = WM_APP + 6;
+/// build-new 61: sidebar drag frame tick (DwmFlush coalescing).
+const WM_SIDEBAR_TICK: u32 = WM_APP + 7;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -336,6 +338,13 @@ struct App {
     /// the merged panel renders realtime at the true width
     /// (build-new 60); release settles, cancel reverts.
     sidebar_drag_base: Option<(f32, u32)>,
+    /// build-new 61: latest drag width awaiting the next
+    /// DwmFlush frame; mouse moves only record, tick renders.
+    sidebar_drag_pending: Option<u32>,
+    sidebar_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// Live rewind window tracking (build-new 61).
+    live_start_pos: std::cell::Cell<Option<f64>>,
+    live_edge_pos: std::cell::Cell<f64>,
     /// Last backdrop capture instant (throttle ~25Hz).
     last_backdrop_capture: Option<Instant>,
     /// Magnifier lens panel (build-new 16), created FIRST so
@@ -618,6 +627,44 @@ fn pending_seek_settled(target: f64, old: f64, pos: f64, seeking: bool, elapsed:
     elapsed >= 2.5
         || (pos - target).abs() < 1.0
         || (!seeking && elapsed > 0.15 && (pos - old).abs() > 1.0)
+}
+
+/// build-new 61: parse mpv demuxer-cache-state seekable-ranges
+/// (node string form varies: [{start=1.0, end=2.0}] or JSON).
+/// Returns the widest (start, end) window found.
+fn parse_seekable_ranges(text: &str) -> Option<(f64, f64)> {
+    fn numbers_after(text: &str, key: &str) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(i) = rest.find(key) {
+            let after = &rest[i + key.len()..];
+            let after = after.trim_start_matches(|c: char| {
+                c == '"' || c == ':' || c == '=' || c.is_whitespace()
+            });
+            let num: String = after.chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            if let Ok(v) = num.parse::<f64>() { out.push(v); }
+            rest = &rest[i + key.len()..];
+        }
+        out
+    }
+    let starts = numbers_after(text, "start");
+    let ends = numbers_after(text, "end");
+    let start = starts.into_iter().fold(f64::INFINITY, f64::min);
+    let end = ends.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    if start.is_finite() && end.is_finite() && end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Clamp a live seek target into the retained window: a
+/// target in already-evicted territory lands on the nearest
+/// retained point (window start + small keyframe margin).
+fn clamp_live_target(target: f64, window: (f64, f64)) -> f64 {
+    target.clamp(window.0 + 0.5, (window.1 - 0.5).max(window.0 + 0.5))
 }
 
 struct RightKeyState {
@@ -1011,6 +1058,10 @@ impl App {
             panel_sidebar_merged,
             sidebar_root,
             sidebar_drag_base: None,
+            sidebar_drag_pending: None,
+            sidebar_tick: None,
+            live_start_pos: std::cell::Cell::new(None),
+            live_edge_pos: std::cell::Cell::new(0.0),
             last_backdrop_capture: None,
             panel_capsule,
             panel_favorite,
@@ -1754,8 +1805,22 @@ impl App {
     fn load_channel(&mut self, index: usize) {
         let Some(item) = self.playlist.get(index).cloned() else { return };
         let Some(url) = item.url.clone() else { return };
-        // No cache for live: no demuxer cache, no resume state.
-        self.command("set cache no");
+        // build-new 61: live rewind cache in RAM only.
+        // demuxer-max-back-bytes is the retained-window cap
+        // (settings 2-20 GB); mpv evicts oldest packets past
+        // it. Forward cache stays small. No resume/favorites.
+        self.live_start_pos.set(None);
+        self.live_edge_pos.set(0.0);
+        self.command("set cache yes");
+        self.command("set cache-on-disk no");
+        self.command(&format!(
+            "set demuxer-max-back-bytes {}",
+            (self.settings.live_rewind_gb * 1_073_741_824.0) as u64));
+        self.command("set demuxer-max-bytes 419430400");
+        self.command("set cache-secs 10");
+        self.command("set demuxer-readahead-secs 10");
+        self.command("set demuxer-hysteresis-secs 0");
+        self.command("set demuxer-seekable-cache yes");
         self.command("set resume-playback no");
         self.pending_seek.set(None);
         let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1780,9 +1845,13 @@ impl App {
             return;
         }
         if self.live_mode {
-            // Leaving live: restore local-file cache behaviour.
+            // Leaving live: restore local-file cache behaviour
+            // incl. the 100 MiB back-bytes cap (61).
             self.live_mode = false;
+            self.live_start_pos.set(None);
             self.command("set cache yes");
+            self.command("set demuxer-max-back-bytes 104857600");
+            self.command("set demuxer-seekable-cache auto");
             self.apply_cache_secs();
         }
         let name = file
@@ -1890,10 +1959,37 @@ impl App {
         self.redraw_ui();
     }
 
+    /// build-new 61: retained live window (start, end) in
+    /// stream time. Prefers mpv seekable-ranges; falls back
+    /// to tracked start/edge (edge = pos + cache duration).
+    fn live_window(&self) -> (f64, f64) {
+        let pos = self.get_property_double("time-pos").unwrap_or(0.0);
+        if pos > 0.0 && self.live_start_pos.get().is_none() {
+            self.live_start_pos.set(Some(pos));
+        }
+        let cache_dur = self.get_property_double("demuxer-cache-duration")
+            .unwrap_or(0.0).max(0.0);
+        let edge = (pos + cache_dur).max(self.live_edge_pos.get()).max(pos);
+        self.live_edge_pos.set(edge);
+        if let Some(state) = self.get_property_string("demuxer-cache-state") {
+            if let Some((s, e)) = parse_seekable_ranges(&state) {
+                return (s.min(pos), e.max(edge).max(pos));
+            }
+        }
+        let start = self.live_start_pos.get().unwrap_or(pos).min(pos);
+        (start, edge.max(pos + 1.0))
+    }
+
     fn seek_relative(&mut self, seconds: f64) {
         self.pending_seek.set(None);
         self.eof_seen = false;
-        self.command(&format!("seek {seconds} relative exact"));
+        if self.live_mode {
+            let pos = self.get_property_double("time-pos").unwrap_or(0.0);
+            let target = clamp_live_target(pos + seconds, self.live_window());
+            self.command(&format!("seek {target:.3} absolute+exact"));
+        } else {
+            self.command(&format!("seek {seconds} relative exact"));
+        }
         self.redraw_control();
     }
 
@@ -2253,12 +2349,20 @@ impl App {
         self.set_sidebar_layers_visible(false);
         let local = ui::Rect::new(
             0.0, 0.0, self.layout.sidebar.w, self.layout.sidebar.h);
+        // build-new 61: preallocate merged chain ONCE to the
+        // max drag width (640 logical, capped by layout) and
+        // never ResizeBuffers again during the drag. Content
+        // draws right-aligned; visual offset compensates so
+        // the right edge stays pinned.
+        let alloc_w = (640.0 * self.scale)
+            .min((self.width as f32 * 0.6).max(local.w))
+            .max(local.w);
         let mut resize_err = None;
         if let Some(panel) = &mut self.panel_sidebar_merged {
-            if let Err(e) = panel.resize(local) {
+            if let Err(e) = panel.resize_prealloc(local, alloc_w, local.h) {
                 resize_err = Some(e.to_string());
             }
-            panel.set_offset(0.0, 0.0);
+            panel.set_offset(-(panel.chain_w() - local.w).max(0.0), 0.0);
             panel.set_visible(true);
         }
         if let Some(e) = resize_err {
@@ -2293,6 +2397,12 @@ impl App {
     /// merged -> trio with no mixed frame. MUST run before
     /// ReleaseCapture (51 trap: capture-changed cancel).
     fn sidebar_drag_settle(&mut self) {
+        self.stop_sidebar_tick();
+        // Apply the newest recorded width even if its frame
+        // tick never ran before release.
+        if let Some(w) = self.sidebar_drag_pending.take() {
+            self.settings.sidebar_width_px = w;
+        }
         if self.sidebar_drag_base.take().is_some() {
             self.save_settings();
             self.relayout();
@@ -2307,6 +2417,8 @@ impl App {
 
     /// Cancel: revert width, relayout trio hidden, flip back.
     fn sidebar_drag_cancel(&mut self) {
+        self.stop_sidebar_tick();
+        self.sidebar_drag_pending = None;
         if let Some((_, base_px)) = self.sidebar_drag_base.take() {
             self.settings.sidebar_width_px = base_px;
             self.relayout();
@@ -2319,11 +2431,65 @@ impl App {
         }
     }
 
+    /// build-new 61: DwmFlush frame tick for sidebar drag.
+    /// Mouse moves only record the latest width; this tick
+    /// renders at most once per compositor frame (240 Hz),
+    /// dropping intermediate widths instead of queueing
+    /// full redraws behind the pointer.
+    fn ensure_sidebar_tick(&mut self) {
+        if self.sidebar_tick.is_some() {
+            return;
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicBool::new(false));
+        let (run, pen, hwnd) = (running.clone(), pending.clone(), self.hwnd.0 as usize);
+        std::thread::spawn(move || {
+            while run.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !pen.swap(true, Ordering::AcqRel)
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_SIDEBAR_TICK,
+                                     WPARAM(0), LPARAM(0))
+                    }.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.sidebar_tick = Some((running, pending));
+    }
+
+    fn stop_sidebar_tick(&mut self) {
+        if let Some((running, _)) = self.sidebar_tick.take() {
+            running.store(false, Ordering::Release);
+        }
+    }
+
+    fn on_sidebar_tick(&mut self) {
+        if let Some((_, pending)) = &self.sidebar_tick {
+            pending.store(false, Ordering::Release);
+        }
+        if self.drag_mode != DragMode::SidebarResize {
+            self.stop_sidebar_tick();
+            return;
+        }
+        if let Some(w) = self.sidebar_drag_pending.take() {
+            if w != self.settings.sidebar_width_px {
+                self.settings.sidebar_width_px = w;
+                self.sidebar_drag_preview();
+            }
+        }
+    }
+
     fn relayout(&mut self) {
         // A relayout supersedes any drag preview state; if a
         // drag was live (window resize mid-drag), restore the
         // trio so the merged panel never sticks.
         if self.sidebar_drag_base.take().is_some() {
+            self.stop_sidebar_tick();
+            self.sidebar_drag_pending = None;
             if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
             }
@@ -2360,7 +2526,6 @@ impl App {
             ("control", &mut self.panel_control, self.layout.control_bar),
             ("sidebar", &mut self.panel_sidebar, sidebar_local),
             ("sidebar-backdrop", &mut self.panel_sidebar_backdrop, sidebar_local),
-            ("sidebar-merged", &mut self.panel_sidebar_merged, sidebar_local),
             ("capsule", &mut self.panel_capsule, self.layout.capsule),
             ("favorite", &mut self.panel_favorite, self.layout.favorite_btn),
             ("settings-btn", &mut self.panel_settings_btn, self.layout.settings_btn),
@@ -4171,8 +4336,17 @@ impl App {
             // While dragging the progress bar the bar/label show
             // the pointer's preview position, not mpv's (the
             // seek only fires on release).
-            pos: self.display_pos(),
-            dur: self.get_property_double("duration").unwrap_or(0.0),
+            pos: if self.live_mode {
+                (self.display_pos() - self.live_window().0).max(0.0)
+            } else {
+                self.display_pos()
+            },
+            dur: if self.live_mode {
+                let w = self.live_window();
+                (w.1 - w.0).max(1.0)
+            } else {
+                self.get_property_double("duration").unwrap_or(0.0)
+            },
             volume: self.settings.volume,
             muted: self.settings.muted,
             speed: self.speed,
@@ -4195,6 +4369,7 @@ impl App {
             thumb_disk_cache: self.settings.thumb_disk_cache,
             cache_secs: self.settings.cache_secs,
             thumb_cache_mb: self.settings.thumb_cache_mb,
+            live_rewind_gb: self.settings.live_rewind_gb,
             popup_anim_mode: self.settings.popup_anim_mode,
             normal_anim_duration: self.settings.normal_anim_duration,
             dust_duration: self.settings.dust_duration,
@@ -4341,8 +4516,11 @@ impl App {
         }
         if self.sidebar_on_screen() {
             if self.sidebar_drag_base.is_some() {
-                // Live glass while dragging: merged redraw.
-                self.draw_sidebar_merged();
+                // build-new 61: merged redraws ONLY on the
+                // DwmFlush drag tick (latest backdrop sample
+                // is picked up there); the 12 ms backdrop
+                // path no longer presents merged on its own
+                // unsynchronised rhythm.
             } else {
                 if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
                 self.redraw_scroll_knob();
@@ -6020,6 +6198,7 @@ impl App {
             (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
             (2,9)=>Some((10.0,600.0,s.cache_secs)),
             (2,10)=>Some((100.0,500.0,s.thumb_cache_mb)),
+            (2,11)=>Some((2.0,20.0,s.live_rewind_gb)),
             _=>None,
         }
     }
@@ -6102,6 +6281,7 @@ impl App {
                 (2,7)=>{self.settings.magnifier_zoom=v;}
                 (2,9)=>{self.settings.cache_secs=v.round();self.apply_cache_secs();}
                 (2,10)=>{self.settings.thumb_cache_mb=v.round();self.apply_thumb_cap();}
+                (2,11)=>{self.settings.live_rewind_gb=v.round();self.apply_live_rewind();}
                 _=>{}
             }
             self.save_settings();
@@ -6630,6 +6810,9 @@ impl App {
                 ui::MEDIA_THUMB_CAP_ROW => {
                     self.settings.thumb_cache_mb = ((100.0 + 400.0 * f) / 10.0).round() * 10.0;
                 }
+                ui::MEDIA_LIVE_REWIND_ROW => {
+                    self.settings.live_rewind_gb = (2.0 + 18.0 * f).round();
+                }
                 _ => {}
             }
             return;
@@ -6670,6 +6853,9 @@ impl App {
         }
         if self.settings_page == 2 && row == ui::MEDIA_THUMB_CAP_ROW {
             self.apply_thumb_cap();
+        }
+        if self.settings_page == 2 && row == ui::MEDIA_LIVE_REWIND_ROW {
+            self.apply_live_rewind();
         }
         self.save_settings();
         self.log(&format!("slider drag end page={} row={row}", self.settings_page));
@@ -6938,6 +7124,11 @@ impl App {
                 // the HDD head.
                 match seek_target {
                     Some(target) => {
+                        let target = if self.live_mode {
+                            clamp_live_target(target, self.live_window())
+                        } else {
+                            target
+                        };
                         self.eof_seen = false;
                         let mode = if self.get_property_flag("pause") { "exact" } else { "keyframes" };
                         let cmd = format!("seek {target:.3} absolute+{mode}");
@@ -7022,9 +7213,17 @@ impl App {
     fn drag_progress(&mut self, x: f32) {
         let c = ui::control_layout(self.layout.control_bar, self.scale);
         let frac = ui::track_fraction(c.progress, x);
-        let dur = self.get_property_double("duration").unwrap_or(0.0);
-        if dur > 0.0 {
-            self.seek_preview = Some(frac * dur);
+        if self.live_mode {
+            // Bar spans the retained window; dragging into
+            // evicted territory clamps to its nearest point.
+            let w = self.live_window();
+            let target = w.0 + frac * (w.1 - w.0);
+            self.seek_preview = Some(clamp_live_target(target, w));
+        } else {
+            let dur = self.get_property_double("duration").unwrap_or(0.0);
+            if dur > 0.0 {
+                self.seek_preview = Some(frac * dur);
+            }
         }
         self.redraw_control();
     }
@@ -7249,14 +7448,20 @@ impl App {
             DragMode::Progress => { self.drag_progress(x as f32); return; }
             DragMode::Volume => { self.drag_volume(x as f32); return; }
             DragMode::SidebarResize => {
-                // 1:1 tracking (apple-design): width follows the
-                // pointer exactly, persist on release.
-                // build-new 60: merged single-panel realtime
-                // render at the true width (sidebar_drag_preview).
+                // build-new 61: record latest width only; the
+                // DwmFlush tick renders once per frame with
+                // the newest width (frame coalescing). First
+                // move renders immediately so the merged panel
+                // replaces the trio without a frame of lag.
                 let w = ui::sidebar_width_from_drag(self.width as f32, x as f32, self.scale);
-                if w != self.settings.sidebar_width_px {
+                if self.sidebar_drag_base.is_some()
+                    && self.sidebar_tick.is_none()
+                {
                     self.settings.sidebar_width_px = w;
                     self.sidebar_drag_preview();
+                    self.ensure_sidebar_tick();
+                } else {
+                    self.sidebar_drag_pending = Some(w);
                 }
                 return;
             }
@@ -7442,6 +7647,15 @@ impl App {
             self.thumb_retry_at = None;
             self.thumb_window_key = None;
             self.request_thumbs();
+        }
+    }
+
+    /// build-new 61: live cap applies immediately if live.
+    fn apply_live_rewind(&self) {
+        if self.live_mode {
+            self.command(&format!(
+                "set demuxer-max-back-bytes {}",
+                (self.settings.live_rewind_gb * 1_073_741_824.0) as u64));
         }
     }
 
@@ -8168,7 +8382,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -8300,6 +8514,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_FLOAT_TICK => {
             app.on_float_tick();
+            LRESULT(0)
+        }
+        WM_SIDEBAR_TICK => {
+            app.on_sidebar_tick();
             LRESULT(0)
         }
         WM_MPV_EVENT => {
@@ -9016,5 +9234,28 @@ mod pending_seek_tests {
         assert!(pending_seek_settled(240.0, 120.0, 234.0, false, 0.4));
         // Failed seek: timeout frees the bar.
         assert!(pending_seek_settled(240.0, 120.0, 120.0, false, 2.5));
+    }
+}
+
+#[cfg(test)]
+mod live_rewind_tests {
+    use super::{clamp_live_target, parse_seekable_ranges};
+
+    #[test]
+    fn parses_node_and_json_ranges() {
+        assert_eq!(
+            parse_seekable_ranges("[{start=100.5, end=400.25}]"),
+            Some((100.5, 400.25)));
+        assert_eq!(
+            parse_seekable_ranges(r#"{"seekable-ranges":[{"start":10,"end":90}]}"#),
+            Some((10.0, 90.0)));
+        assert_eq!(parse_seekable_ranges("[]"), None);
+    }
+
+    #[test]
+    fn evicted_target_clamps_to_nearest_retained() {
+        assert_eq!(clamp_live_target(50.0, (100.0, 400.0)), 100.5);
+        assert_eq!(clamp_live_target(999.0, (100.0, 400.0)), 399.5);
+        assert_eq!(clamp_live_target(200.0, (100.0, 400.0)), 200.0);
     }
 }

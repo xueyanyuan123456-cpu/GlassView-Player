@@ -288,9 +288,10 @@ pub const MEDIA_MAG_ZOOM_ROW: usize = 7;
 pub const MEDIA_THUMB_CACHE_ROW: usize = 8;
 pub const MEDIA_CACHE_SECS_ROW: usize = 9;
 pub const MEDIA_THUMB_CAP_ROW: usize = 10;
-pub const MEDIA_PAGE_ROWS: usize = 11;
+pub const MEDIA_LIVE_REWIND_ROW: usize = 11;
+pub const MEDIA_PAGE_ROWS: usize = 12;
 pub fn is_media_slider_row(row: usize) -> bool {
-    matches!(row, MEDIA_MAG_SIZE_ROW | MEDIA_MAG_ZOOM_ROW | MEDIA_CACHE_SECS_ROW | MEDIA_THUMB_CAP_ROW)
+    matches!(row, MEDIA_MAG_SIZE_ROW | MEDIA_MAG_ZOOM_ROW | MEDIA_CACHE_SECS_ROW | MEDIA_THUMB_CAP_ROW | MEDIA_LIVE_REWIND_ROW)
 }
 /// Effective lens diameter (physical px): slider size scaled,
 /// capped at the larger client dimension so a very large lens
