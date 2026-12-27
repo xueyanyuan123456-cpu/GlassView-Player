@@ -251,6 +251,8 @@ pub struct Settings {
     pub thumb_disk_cache: bool,
     /// Seconds of video the player may buffer ahead in RAM.
     pub cache_secs: f64,
+    /// Thumbnail disk cache budget in MB (100-500).
+    pub thumb_cache_mb: f64,
 }
 
 impl Default for Settings {
@@ -303,6 +305,7 @@ impl Default for Settings {
             magnifier_zoom: 2.0,
             thumb_disk_cache: true,
             cache_secs: 60.0,
+            thumb_cache_mb: 500.0,
         }
     }
 }
@@ -390,6 +393,7 @@ impl Settings {
 
     /// Clamp values coming from disk / UI into sane ranges.
     pub fn sanitized(mut self) -> Self {
+        self.thumb_cache_mb = if self.thumb_cache_mb.is_finite() { self.thumb_cache_mb.clamp(100.0, 500.0) } else { 500.0 };
         self.cache_secs = if self.cache_secs.is_finite() { self.cache_secs.clamp(10.0, 600.0) } else { 60.0 };
         // Speed cap is 3x (user decision build #13: 4x could not be
         // made smooth on this hardware); old configs with 4.0

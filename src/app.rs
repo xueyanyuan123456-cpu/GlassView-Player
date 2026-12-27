@@ -317,6 +317,8 @@ struct App {
     /// clipping parent: scroll animates the child offset on
     /// the compositor, redraws only on rebase/thumb arrival.
     panel_sidebar_content: Option<Panel>,
+    /// Scrollbar knob (RefCell: resized from &self redraws).
+    panel_scroll_knob: std::cell::RefCell<Option<Panel>>,
     /// Sidebar glass backdrop (blur+tint) BELOW the content
     /// layer; mirrors the sidebar frame's offset/opacity.
     panel_sidebar_backdrop: Option<Panel>,
@@ -911,6 +913,7 @@ impl App {
             None => None,
         };
         let panel_sidebar = make_sidebar_panel("sidebar");
+        let panel_scroll_knob = make_sidebar_panel("scroll-knob");
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
         let panel_settings_btn = make_panel("settings-btn", layout.settings_btn);
@@ -986,6 +989,7 @@ impl App {
             panel_control,
             panel_sidebar,
             panel_sidebar_content,
+            panel_scroll_knob: std::cell::RefCell::new(panel_scroll_knob),
             panel_sidebar_backdrop,
             sidebar_root,
             last_backdrop_capture: None,
@@ -4006,6 +4010,7 @@ impl App {
             settings_page: self.settings_page,
             thumb_disk_cache: self.settings.thumb_disk_cache,
             cache_secs: self.settings.cache_secs,
+            thumb_cache_mb: self.settings.thumb_cache_mb,
             popup_anim_mode: self.settings.popup_anim_mode,
             normal_anim_duration: self.settings.normal_anim_duration,
             dust_duration: self.settings.dust_duration,
@@ -4085,6 +4090,7 @@ impl App {
                 self.sidebar_scroll_base, sidebar_overscan(self.scale));
         }
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
+        self.redraw_scroll_knob();
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
         if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
         if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
@@ -4145,6 +4151,7 @@ impl App {
         }
         if self.sidebar_on_screen() {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+            self.redraw_scroll_knob();
         }
         self.redraw_settings();
         self.redraw_stats();
@@ -4158,6 +4165,50 @@ impl App {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
+        self.redraw_scroll_knob();
+    }
+
+    /// Knob rect (sidebar-local, 1px padded) for a scroll offset.
+    fn scroll_knob_rect(&self, scroll: f32) -> Option<ui::Rect> {
+        let sb = self.layout.sidebar;
+        let (_, thumb, _) = ui::sidebar_scrollbar(
+            ui::Rect::new(0.0, 0.0, sb.w, sb.h), scroll,
+            &self.sidebar_row_heights, self.scale)?;
+        Some(ui::Rect::new(thumb.x - 1.0, thumb.y - 1.0,
+            (thumb.w + 2.0).round(), (thumb.h + 2.0).round()))
+    }
+
+    /// Draw the knob; move it only when no compositor
+    /// animation owns its position.
+    fn redraw_scroll_knob(&self) {
+        let Some(glass) = &self.glass else { return };
+        let mut slot = self.panel_scroll_knob.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        let Some(rect) = self.scroll_knob_rect(self.sidebar_display_scroll()) else {
+            panel.set_visible(false);
+            return;
+        };
+        if let Err(e) = panel.resize(rect) {
+            self.log(&format!("scroll knob resize failed: {e}"));
+        }
+        if self.sidebar_scroll_anim.is_none() {
+            panel.set_offset(rect.x, rect.y);
+        }
+        panel.set_visible(true);
+        let sb = self.layout.sidebar;
+        let snap = self.snapshot();
+        glass.draw_scroll_knob(panel,
+            ui::Rect::new(sb.x + rect.x, sb.y + rect.y, rect.w, rect.h), &snap);
+    }
+
+    /// Same curve and duration as the list, on the compositor.
+    fn animate_scroll_knob(&self, from: f32, to: f32, duration: u32, linear: bool) {
+        let (Some(a), Some(b)) = (self.scroll_knob_rect(from), self.scroll_knob_rect(to)) else { return };
+        let slot = self.panel_scroll_knob.borrow();
+        let Some(panel) = slot.as_ref() else { return };
+        let log = self.paths.logs.join("app.log");
+        let run = if linear { glass::animate_linear } else { glass::animate };
+        run(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, a.y, b.y, duration, &log);
     }
 
     fn redraw_sidebar_content(&self) {
@@ -4291,10 +4342,11 @@ impl App {
                 -(over + (target - self.sidebar_scroll_base)),
                 duration, &self.paths.logs.join("app.log"));
         }
+        self.animate_scroll_knob(from, target, duration, false);
         self.sidebar_scroll_anim = Some(AnimState {
             started: Instant::now(), from, to: target, duration_ms: duration, linear: false });
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
-        self.redraw_sidebar_frame();
+        self.redraw_scroll_knob();
     }
 
     fn apply_panel_offsets(&self) {
@@ -5716,6 +5768,12 @@ impl App {
         self.save_settings();
     }
 
+    fn toggle_amf_hotkey(&mut self) {
+        let target = !self.settings.amf_frc_enabled;
+        self.apply_amf_frc(target);
+        self.redraw_ui();
+    }
+
     fn hover_level(&self) -> f32 {
         let x = (self.hover_since.elapsed().as_secs_f32() / HOVER_IN).min(1.0);
         let eased = 1.0 - (1.0 - x).powi(3);
@@ -5748,6 +5806,7 @@ impl App {
             (2,6)=>Some((160.0,1600.0,s.magnifier_size)),
             (2,7)=>Some((1.5,4.0,s.magnifier_zoom)),
             (2,9)=>Some((10.0,600.0,s.cache_secs)),
+            (2,10)=>Some((100.0,500.0,s.thumb_cache_mb)),
             _=>None,
         }
     }
@@ -5829,6 +5888,7 @@ impl App {
                 (2,6)=>{self.settings.magnifier_size=v;self.sync_magnifier(true);}
                 (2,7)=>{self.settings.magnifier_zoom=v;}
                 (2,9)=>{self.settings.cache_secs=v.round();self.apply_cache_secs();}
+                (2,10)=>{self.settings.thumb_cache_mb=v.round();self.apply_thumb_cap();}
                 _=>{}
             }
             self.save_settings();
@@ -6182,8 +6242,13 @@ impl App {
             let cap = GetCapture();
             let ours = match owner {
                 CaptureOwner::Main => cap == self.hwnd,
+                // build-new 53: an OPEN popup's capture is its
+                // modal capture, not a drag capture. Releasing
+                // it here fired WM_CAPTURECHANGED and closed
+                // the settings page after a slider drag.
                 CaptureOwner::Popup(kind) =>
-                    self.popup_ref(kind).map(|p| p.hwnd) == Some(cap),
+                    self.popup_open() != Some(kind)
+                        && self.popup_ref(kind).map(|p| p.hwnd) == Some(cap),
                 CaptureOwner::All => cap == self.hwnd
                     || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
                         .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap)),
@@ -6347,6 +6412,9 @@ impl App {
                     // 5 s steps; applied to mpv on release.
                     self.settings.cache_secs = ((10.0 + 590.0 * f) / 5.0).round() * 5.0;
                 }
+                ui::MEDIA_THUMB_CAP_ROW => {
+                    self.settings.thumb_cache_mb = ((100.0 + 400.0 * f) / 10.0).round() * 10.0;
+                }
                 _ => {}
             }
             return;
@@ -6373,6 +6441,30 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn finish_slider_drag(&mut self) {
+        let Some(row) = self.slider_drag.take() else { return };
+        if self.settings_page == 1 && row == ui::RENDER_SCALE_SLIDER_ROW {
+            self.refresh_backdrop_force();
+            self.redraw_settings();
+            self.redraw_ui();
+        }
+        if self.settings_page == 2 && row == ui::MEDIA_CACHE_SECS_ROW {
+            self.apply_cache_secs();
+        }
+        if self.settings_page == 2 && row == ui::MEDIA_THUMB_CAP_ROW {
+            self.apply_thumb_cap();
+        }
+        self.save_settings();
+        self.log(&format!("slider drag end page={} row={row}", self.settings_page));
+    }
+
+    /// Publish the thumbnail disk budget and trim off the UI thread.
+    fn apply_thumb_cap(&self) {
+        crate::thumb_cache::set_cap_mb(self.settings.thumb_cache_mb);
+        let dir = self.paths.cache.join("thumbs");
+        std::thread::spawn(move || crate::thumb_cache::prune(&dir, crate::thumb_cache::cap_bytes()));
     }
 
     fn settings_row_activate(&mut self, row: usize) {
@@ -7138,6 +7230,7 @@ impl App {
         }
         self.thumb_window_key = Some(key);
         if self.thumb_worker.is_none() {
+            crate::thumb_cache::set_cap_mb(self.settings.thumb_cache_mb);
             let worker = ThumbWorker::start(
                 self.paths.libmpv_dll(),
                 self.paths.cache.join("thumbs"),
@@ -7490,8 +7583,10 @@ impl App {
                 -(over + (to - self.sidebar_scroll_base)),
                 32, &self.paths.logs.join("app.log"));
         }
+        self.animate_scroll_knob(from, to, 32, true);
         self.sidebar_scroll_anim = Some(AnimState {
             started: Instant::now(), from, to, duration_ms: 32, linear: true });
+        self.redraw_scroll_knob();
         // Scrollbar thumb refresh throttled to ~10Hz; rows move
         // on the compositor regardless.
         let frame_due = self.autoscroll.as_ref()
@@ -7556,9 +7651,9 @@ impl App {
                 self.sync_sidebar_scroll(false);
             } else {
                 active = true;
-                // Scrollbar thumb follows the presented scroll;
-                // rows themselves move on the compositor.
-                self.redraw_sidebar_frame();
+                // Knob and rows move on the compositor; only
+                // refresh the knob's glass sample.
+                self.redraw_scroll_knob();
             }
             }
         }
@@ -7848,6 +7943,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     && kind == PopupKind::Stats
                     && (lparam.0 >> 30) & 1 == 0) => {
                 app.close_popup(kind);
+                return LRESULT(0);
+            }
+            WM_SYSKEYDOWN if wparam.0 as u16 == VK_S.0 => {
+                if (lparam.0 >> 30) & 1 == 0 {
+                    app.toggle_amf_hotkey();
+                }
                 return LRESULT(0);
             }
             WM_KEYUP | WM_SYSKEYUP => {
@@ -8157,6 +8258,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.on_wheel(pt.x, pt.y, delta);
             LRESULT(0)
         }
+        WM_SYSKEYDOWN if wparam.0 as u16 == VK_S.0 => {
+            if (lparam.0 >> 30) & 1 == 0 {
+                app.toggle_amf_hotkey();
+            }
+            LRESULT(0)
+        }
+        // No system beep for the Alt+S character.
+        WM_SYSCHAR if matches!(wparam.0 as u32, 0x53 | 0x73) => LRESULT(0),
         WM_KEYDOWN => {
             // Ignore key auto-repeat for toggles (space/F/M/O), allow it
             // for seek/volume so holding the key keeps stepping.
@@ -8257,6 +8366,12 @@ unsafe extern "system" fn popup_wnd_proc(
             return LRESULT(0);
         }
     }
+    if msg == WM_SYSKEYDOWN && wparam.0 as u16 == VK_S.0 {
+        if (lparam.0 >> 30) & 1 == 0 {
+            app.toggle_amf_hotkey();
+        }
+        return LRESULT(0);
+    }
     let rect = app.popup_rect(kind);
     let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
     match msg {
@@ -8268,11 +8383,11 @@ unsafe extern "system" fn popup_wnd_proc(
             let (x, y) = mouse_pos(lparam);
             // build-new 50: slider drag whose button-up was
             // swallowed ends on the next move.
-            if app.slider_drag.is_some()
-                && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0
-            {
-                app.cancel_pointer_drag("popup move left button up", CaptureOwner::Popup(kind));
-                app.save_settings();
+            // build-new 53: wparam carries the button state at
+            // message time; the async state ran ahead of queued
+            // moves whenever redraws lagged.
+            if app.slider_drag.is_some() && wparam.0 & 0x0001 == 0 {
+                app.finish_slider_drag();
                 return LRESULT(0);
             }
             if let (PopupKind::Settings, Some(row)) = (kind, app.slider_drag) {
@@ -8397,24 +8512,7 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some(row) = app.slider_drag.take() {
-                if row == ui::RENDER_SCALE_SLIDER_ROW {
-                    app.refresh_backdrop_force();
-                    app.redraw_settings();
-                    app.redraw_ui();
-                }
-                if app.settings_page == 2 && row == ui::MEDIA_CACHE_SECS_ROW {
-                    app.apply_cache_secs();
-                }
-                app.save_settings();
-                app.log(&format!(
-                    "glass opacity={:.2} frost={:.2} refraction={:.2} dispersion={:.2} render_scale={:.2}",
-                    app.settings.glass_opacity,
-                    app.settings.glass_frost,
-                    app.settings.glass_refraction,
-                    app.settings.glass_dispersion,
-                    app.settings.glass_render_scale));
-            }
+            app.finish_slider_drag();
             LRESULT(0)
         }
         WM_KEYDOWN => {

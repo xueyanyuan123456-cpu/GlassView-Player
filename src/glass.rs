@@ -48,7 +48,7 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -142,6 +142,7 @@ pub struct UiSnapshot<'a> {
     pub settings_page: u8,
     pub thumb_disk_cache: bool,
     pub cache_secs: f64,
+    pub thumb_cache_mb: f64,
     pub popup_anim_mode: crate::settings::PopupAnimMode,
     pub normal_anim_duration: f64,
     pub dust_duration: f64,
@@ -252,6 +253,7 @@ struct TextFormats {
     time_bold: IDWriteTextFormat,
     settings_label: IDWriteTextFormat,
     menu_label: IDWriteTextFormat,
+    menu_hint: IDWriteTextFormat,
 }
 
 struct Backdrop {
@@ -452,6 +454,7 @@ impl GlassRenderer {
                 settings_label: make(15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
                 // build-new 40: menu labels 14.5 semibold (user).
                 menu_label: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
+                menu_hint: make(13.0, DWRITE_FONT_WEIGHT_BOLD, false, true)?,
             })
         }
     }
@@ -1726,6 +1729,22 @@ impl GlassRenderer {
         self.end(panel);
     }
 
+    /// build-new 53: glass scrollbar knob. `client` is its
+    /// presented rect in window px (backdrop sampling). One
+    /// look in every state: no colour change while dragging.
+    pub fn draw_scroll_knob(&self, panel: &Panel, client: Rect, snap: &UiSnapshot) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let r = Rect::new(1.0, 1.0, client.w - 2.0, client.h - 2.0);
+        self.glass_panel(client, r, r.w / 2.0, s, snap.glass_opacity);
+        self.fill_rounded(r, r.w / 2.0, white(0.38));
+        self.stroke_rounded(r, r.w / 2.0, white(0.70), 1.0 * s);
+        self.end(panel);
+    }
+
     pub fn draw_sidebar(&self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot) {
         let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
@@ -1814,24 +1833,14 @@ impl GlassRenderer {
         );
         // Scrollbar: slim glass track + pill thumb on the
         // right edge, draggable (hit geometry shared via ui.rs).
-        // Press/hover feedback is immediate color only — the drag
-        // itself tracks the pointer 1:1 with no animation.
-        if let Some((track, thumb, _hit)) = ui::sidebar_scrollbar(
+        // The knob is its own panel (draw_scroll_knob).
+        if let Some((track, _thumb, _hit)) = ui::sidebar_scrollbar(
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h),
             snap.scroll_px,
             snap.sidebar_row_heights,
             s,
         ) {
             self.fill_rounded(track, track.w / 2.0, ink(0.08));
-            let thumb_color = if snap.pressed == Hit::SidebarScrollbar {
-                accent(0.85)
-            } else if snap.hover == Hit::SidebarScrollbar {
-                ink(0.48)
-            } else {
-                ink(0.30)
-            };
-            self.fill_rounded(thumb, thumb.w / 2.0, thumb_color);
-            self.stroke_rounded(thumb, thumb.w / 2.0, white(0.55), 1.0 * s);
         }
         unsafe { self.d2d.PopAxisAlignedClip() };
         // Middle-click autoscroll: translucent mask over the
@@ -2264,6 +2273,7 @@ impl GlassRenderer {
             ("放大倍率", format!("{:.1}x", snap.magnifier_zoom), "拖动滑块 · 中键输入"),
             ("缩略图缓存", if snap.thumb_disk_cache { "开".into() } else { "关".into() }, "存到程序目录"),
             ("播放缓存", format!("{:.0}秒", snap.cache_secs), "拖动滑块 · 中键输入"),
+            ("缩略图上限", format!("{:.0}MB", snap.thumb_cache_mb), "100–500MB"),
         ];
         let rows: &[(&str, String, &str)] = match snap.settings_page {
             1 => &glass_rows,
@@ -2325,6 +2335,7 @@ impl GlassRenderer {
                     (2, ui::MEDIA_MAG_SIZE_ROW) => (snap.magnifier_size - 160.0) / 1440.0,
                     (2, ui::MEDIA_MAG_ZOOM_ROW) => (snap.magnifier_zoom - 1.5) / 2.5,
                     (2, ui::MEDIA_CACHE_SECS_ROW) => (snap.cache_secs - 10.0) / 590.0,
+                    (2, ui::MEDIA_THUMB_CAP_ROW) => (snap.thumb_cache_mb - 100.0) / 400.0,
                     (_, ui::REFRACTION_SLIDER_ROW) => snap.glass_refraction / 2.0,
                     (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
                     (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
@@ -2621,7 +2632,7 @@ impl GlassRenderer {
                 // Right-aligned hint via center format in a narrow box
                 // would misalign; draw with small format, right edge
                 // approximated by the box.
-                self.text(hint, hint_rect, &fmt.small_ellipsis, hint_c);
+                self.text(hint, hint_rect, &fmt.menu_hint, hint_c);
             }
             // Separator after open-file group and before exit.
             if i == 1 || i == 7 {

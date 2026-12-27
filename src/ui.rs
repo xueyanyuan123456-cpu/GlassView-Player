@@ -287,9 +287,10 @@ pub const MEDIA_MAG_SIZE_ROW: usize = 6;
 pub const MEDIA_MAG_ZOOM_ROW: usize = 7;
 pub const MEDIA_THUMB_CACHE_ROW: usize = 8;
 pub const MEDIA_CACHE_SECS_ROW: usize = 9;
-pub const MEDIA_PAGE_ROWS: usize = 10;
+pub const MEDIA_THUMB_CAP_ROW: usize = 10;
+pub const MEDIA_PAGE_ROWS: usize = 11;
 pub fn is_media_slider_row(row: usize) -> bool {
-    matches!(row, MEDIA_MAG_SIZE_ROW | MEDIA_MAG_ZOOM_ROW | MEDIA_CACHE_SECS_ROW)
+    matches!(row, MEDIA_MAG_SIZE_ROW | MEDIA_MAG_ZOOM_ROW | MEDIA_CACHE_SECS_ROW | MEDIA_THUMB_CAP_ROW)
 }
 /// Effective lens diameter (physical px): slider size scaled,
 /// capped at the larger client dimension so a very large lens
@@ -961,9 +962,9 @@ pub fn sidebar_scrollbar(
         return None;
     }
     let track = Rect::new(
-        sidebar.right() - 10.0 * s,
+        sidebar.right() - 13.0 * s,
         sidebar.y + sidebar_header_h(scale) + 8.0 * s,
-        6.0 * s,
+        10.0 * s,
         (sidebar.h - sidebar_header_h(scale) - 16.0 * s).max(0.0),
     );
     if track.h <= 0.0 {

@@ -4,10 +4,18 @@
 
 use crate::thumbs::ThumbImage;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Size budget; pruning removes oldest files down to 80%.
-pub const CAP_BYTES: u64 = 500 * 1024 * 1024;
+static CAP: AtomicU64 = AtomicU64::new(500 * 1024 * 1024);
+
+pub fn set_cap_mb(mb: f64) {
+    CAP.store(mb.clamp(100.0, 500.0) as u64 * 1024 * 1024, Ordering::Relaxed);
+}
+
+pub fn cap_bytes() -> u64 {
+    CAP.load(Ordering::Relaxed)
+}
 const PRUNE_EVERY: usize = 200;
 static STORES: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,7 +64,10 @@ pub fn store(file: &Path, img: &ThumbImage) {
         return;
     }
     let mut out = Vec::new();
-    if jpeg_encoder::Encoder::new(&mut out, 85)
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, 85);
+    // Per-image Huffman tables: same pixels, smaller file.
+    encoder.set_optimized_huffman_tables(true);
+    if encoder
         .encode(&img.bgra, w, h, jpeg_encoder::ColorType::Bgra)
         .is_err()
     {
@@ -67,7 +78,7 @@ pub fn store(file: &Path, img: &ThumbImage) {
         let _ = std::fs::remove_file(&tmp);
     }
     if STORES.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == PRUNE_EVERY - 1 {
-        prune(dir, CAP_BYTES);
+        prune(dir, cap_bytes());
     }
 }
 

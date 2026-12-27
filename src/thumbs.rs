@@ -483,7 +483,7 @@ mod win {
 
         let mut extractor = Extractor::new(dll_path);
         if prune_first {
-            crate::thumb_cache::prune(&shared.cache_dir, crate::thumb_cache::CAP_BYTES);
+            crate::thumb_cache::prune(&shared.cache_dir, crate::thumb_cache::cap_bytes());
         }
         loop {
             let path = {
