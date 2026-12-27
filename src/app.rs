@@ -81,7 +81,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
+    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LBUTTON, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -2836,6 +2836,7 @@ impl App {
             return;
         }
         self.popup_anims[kind.index()] = None;
+        self.cancel_pointer_drag("popup exit done");
         if let Some(popup) = self.popup_ref(kind) {
             popup.panel.set_offset(0.0, 14.0 * self.scale);
             popup.panel.set_opacity(0.0);
@@ -3271,9 +3272,15 @@ impl App {
             PopupKind::Stats => std::mem::replace(&mut self.stats_open, false),
         };
         if !was_open || self.closing_popup == Some(kind) {
+            // build-new 50: even a stale close must not leave
+            // capture parked on a hidden popup.
+            self.cancel_pointer_drag("popup close stale");
             return;
         }
         self.closing_popup = Some(kind);
+        // build-new 50: popup close force-releases capture
+        // and drops any half-finished drag (gear-stick fix).
+        self.cancel_pointer_drag("popup close");
         if kind == PopupKind::Settings {
             // Page spring owns the panel pixels; end it so the
             // morph/dust capture below redraws the logical page
@@ -6060,12 +6067,53 @@ impl App {
         self.redraw_ui();
     }
 
+    /// build-new 50: single cleanup for a half-finished
+    /// pointer press/drag. The gear could stick to the
+    /// pointer when the button-up was swallowed by the
+    /// popup modal gate / morph handoff: drag_mode stayed
+    /// SettingsBtn, so every later move dragged the gear
+    /// and clicks died until Alt-Tab hard-dismissed.
+    /// Clear state BEFORE ReleaseCapture (it synchronously
+    /// delivers WM_CAPTURECHANGED, which re-enters here;
+    /// already-cleared state makes that a no-op).
+    /// swallow_left_up is deliberately untouched: an
+    /// outside click that closes a popup must still
+    /// swallow its matching button-up.
+    fn cancel_pointer_drag(&mut self, why: &str) {
+        let had = self.press.is_some()
+            || self.pressed_hit != Hit::None
+            || self.drag_mode != DragMode::None
+            || self.fav_grab.is_some()
+            || self.slider_drag.is_some();
+        self.press = None;
+        self.pressed_hit = Hit::None;
+        self.drag_mode = DragMode::None;
+        self.fav_grab = None;
+        self.fav_dragged = false;
+        self.slider_drag = None;
+        self.cancel_seek_preview();
+        unsafe {
+            let cap = GetCapture();
+            if cap == self.hwnd
+                || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+                    .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap))
+            {
+                let _ = ReleaseCapture();
+            }
+        }
+        if had {
+            self.log(&format!("pointer drag cancelled ({why})"));
+            self.redraw_ui();
+        }
+    }
+
     /// build-new 39: occlusion / deactivation hard dismiss.
     /// Covered windows stop getting compositor ticks, so a
     /// fading shell or morph can hang with capture held and
     /// the window unclosable. Clear logic, hide every popup
     /// HWND, release capture, cancel morph/dust at once.
     fn hard_dismiss_popups(&mut self, why: &str) {
+        self.cancel_pointer_drag("hard dismiss popups");
         let had = self.popup_open().is_some()
             || self.popup_anims.iter().any(|a| a.is_some());
         self.stop_page_anim(false);
@@ -6658,6 +6706,18 @@ impl App {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.last_mouse = (x, y);
+        // build-new 50: if the physical left button is up
+        // but a drag/press is still armed, its button-up
+        // was swallowed somewhere — end the drag now
+        // instead of sticking the gear to the pointer.
+        if (self.drag_mode != DragMode::None
+            || self.pressed_hit != Hit::None
+            || self.slider_drag.is_some()
+            || matches!(self.press, Some(p) if p.button == Button::Left))
+            && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0
+        {
+            self.cancel_pointer_drag("mouse move left button up");
+        }
         // Magnifier follows before every early return below
         // (autohide-away / autoscroll), throttled inside.
         if self.magnifier_enabled && self.popup_open().is_none() {
@@ -7641,6 +7701,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                // build-new 50: was swallowed bare, leaving
+                // drag_mode armed (gear stuck to pointer).
+                app.cancel_pointer_drag("popup gate capture/focus lost");
                 return LRESULT(0);
             }
             WM_DROPFILES => {
@@ -7875,14 +7938,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // half-finished press/drag so it cannot swallow the
             // next click. Our own ReleaseCapture also lands here;
             // by then the state is already cleared.
-            app.press = None;
-            app.pressed_hit = Hit::None;
-            app.drag_mode = DragMode::None;
+            app.cancel_pointer_drag("capture changed");
             if app.autoscroll.is_some() && GetCapture() != hwnd {
                 app.autoscroll = None;
                 app.redraw_sidebar();
             }
-            app.cancel_seek_preview();
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -8007,7 +8067,12 @@ unsafe extern "system" fn popup_wnd_proc(
         return LRESULT(0);
     };
     if app.popup_open() != Some(kind) {
-        // Stale message after close: never act on a hidden popup.
+        // Stale message after close: never act on a hidden
+        // popup, but capture/focus loss still clears any
+        // armed drag (build-new 50 gear-stick fix).
+        if matches!(msg, WM_CAPTURECHANGED | WM_KILLFOCUS) {
+            app.cancel_pointer_drag("stale popup capture/focus lost");
+        }
         return LRESULT(0);
     }
     // Dust assemble in flight: panel invisible, input captured
@@ -8044,6 +8109,15 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
         WM_MOUSEMOVE => {
             let (x, y) = mouse_pos(lparam);
+            // build-new 50: slider drag whose button-up was
+            // swallowed ends on the next move.
+            if app.slider_drag.is_some()
+                && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0
+            {
+                app.cancel_pointer_drag("popup move left button up");
+                app.save_settings();
+                return LRESULT(0);
+            }
             if let (PopupKind::Settings, Some(row)) = (kind, app.slider_drag) {
                 // 1:1 slider tracking, instant effect on all glass.
                 app.set_slider(row, local, x as f32);
@@ -8214,11 +8288,13 @@ unsafe extern "system" fn popup_wnd_proc(
             // clears the logical state first, so this only
             // fires on external loss.
             if GetCapture() != hwnd {
+                app.cancel_pointer_drag("popup capture changed");
                 app.close_popup_without_dust(kind);
             }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            app.cancel_pointer_drag("popup kill focus");
             app.close_popup_without_dust(kind);
             LRESULT(0)
         }
