@@ -3923,7 +3923,7 @@ impl App {
     /// Static-pixel dust with hosted mount, legacy overlay
     /// retry on failure (pixels cloned only when hosted).
     fn dust_play_pixels(&mut self, pixels: Vec<u8>, rect: ui::Rect,
-                        radius: f32, duration: f32) -> bool {
+                        radius: f32, duration: f32, reverse: bool) -> bool {
         let mut origin = windows::Win32::Foundation::POINT {
             x: rect.x.round() as i32, y: rect.y.round() as i32,
         };
@@ -3935,13 +3935,13 @@ impl App {
         let log = self.paths.logs.join("app.log");
         let ok = self.dust
             .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
-            .play_pixels(pixels, screen, self.scale, radius, duration, host);
+            .play_pixels(pixels, screen, self.scale, radius, duration, reverse, host);
         if ok { return true; }
         self.unmount_dust_host();
         match retry {
             Some(pixels) => self.dust
                 .get_or_insert_with(|| crate::dust::Dust::start(log))
-                .play_pixels(pixels, screen, self.scale, radius, duration, None),
+                .play_pixels(pixels, screen, self.scale, radius, duration, reverse, None),
             None => false,
         }
     }
@@ -4128,7 +4128,7 @@ impl App {
         };
         let _ = (w, h);
         let duration = self.dust_duration_s();
-        let ok = self.dust_play_pixels(pixels, rect, radius, duration);
+        let ok = self.dust_play_pixels(pixels, rect, radius, duration, true);
         if ok { Some(duration) } else { None }
     }
 
@@ -5910,7 +5910,7 @@ impl App {
                 if let Some((_w, _h, pixels)) = captured {
                     let duration = self.dust_duration_s();
                     assembled = self.dust_play_pixels(
-                        pixels, rect, rect.h / 2.0, duration);
+                        pixels, rect, rect.h / 2.0, duration, true);
                     if assembled {
                         self.float_dust_until[which] = Some(
                             Instant::now()
@@ -6164,7 +6164,7 @@ impl App {
                 };
                 if let Some((_w, _h, pixels)) = captured {
                     assembled = self.dust_play_pixels(
-                        pixels, union, radius, duration);
+                        pixels, union, radius, duration, true);
                     if assembled {
                         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     }

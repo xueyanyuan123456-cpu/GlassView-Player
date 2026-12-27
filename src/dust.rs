@@ -137,17 +137,20 @@ impl Dust {
         self.submit(Source::Static(pixels), rect, scale, radius, duration, true, host)
     }
 
-    /// Assemble (open): caller supplies premultiplied BGRA panel
-    /// pixels rendered offscreen, sized exactly to `rect`.
-    /// Returns true once the first frame is on screen.
+    /// Caller supplies premultiplied BGRA pixels rendered
+    /// offscreen, sized exactly to `rect`. `reverse` true =
+    /// assemble (open), false = dissolve (build-new 81 star
+    /// unfavorite reuses this, no new effect). Returns true
+    /// once the first frame is on screen.
     pub fn play_pixels(&self, pixels: Vec<u8>, rect: (i32, i32, i32, i32),
-                       scale: f32, radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
+                       scale: f32, radius: f32, duration: f32, reverse: bool,
+                       host: Option<(usize, u64)>) -> bool {
         let (_, _, w, h) = rect;
         if w < 1 || h < 1 || pixels.len() != (w * h * 4) as usize {
             release_host(host);
             return false;
         }
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, host)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, reverse, host)
     }
 
 

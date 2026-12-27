@@ -2038,7 +2038,8 @@ impl GlassRenderer {
         let r = Rect::new(0.0, 0.0, w, h);
         self.fill_rounded(r, 9.0 * s, color(0.16, 0.17, 0.20, 1.0));
         self.fill_rounded(Rect::new(0.0, 0.0, w, h * 0.45), 9.0 * s, white(0.10));
-        self.stroke_rounded(r, 9.0 * s, white(0.16), 1.0 * s);
+        // build-new 81: no thumbnail stroke (double line with
+        // the current-row frame).
         self.end(panel);
     }
 
@@ -2272,7 +2273,8 @@ impl GlassRenderer {
                     white(0.10),
                 );
             }
-            self.stroke_rounded(thumb, 9.0 * s, white(0.16), 1.0 * s);
+            // build-new 81: thumbnail stroke removed entirely;
+            // only the current-row frame outlines the row.
             if is_current {
                 // Playing/paused badge on the thumbnail corner.
                 let (tcx, tcy) = (thumb.x + 14.0 * s, thumb.bottom() - 14.0 * s);

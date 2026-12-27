@@ -50,8 +50,16 @@ impl App {
     // ---- favorite star -------------------------------------
 
     /// Favorite: the yellow star pops with a ring burst.
-    /// Unfavorite: it sinks and fades, the white one rises in.
+    /// Unfavorite (build-new 81): the white star sits static
+    /// underneath from the first frame; the yellow star over
+    /// it dissolves via the existing dust (Thanos) effect,
+    /// 0.6 s, revealing the white where the yellow crumbles.
+    /// Dust failure falls back to the old sink-and-rise.
     pub(super) fn start_star_anim(&mut self, favorited: bool) {
+        // One dust host only: a re-click supersedes particles
+        // still flying from the previous toggle.
+        if let Some(dust) = &self.dust { dust.cancel(); }
+        self.unmount_dust_host();
         let rect = self.layout.favorite_btn;
         let side = (rect.w * 2.0).round().max(2.0);
         let (ox, oy) = (((rect.w - side) / 2.0).round(), ((rect.h - side) / 2.0).round());
@@ -79,15 +87,47 @@ impl App {
             self.scale_layer(ring, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
             self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)]);
         } else {
-            self.scale_layer(on, &[(0.0, 1.0), (0.08, 1.12), (0.26, 0.45)]);
-            self.fade_layer(on, &[(0.0, 1.0), (0.08, 1.0), (0.26, 0.0)]);
-            if let Err(e) = self.dcomp_device.animate_offset_y(
-                &on.visual, &[(0.0, oy), (0.08, oy - 3.0), (0.26, oy + rect.h * 0.22)]) {
-                self.log(&format!("native drop failed: {e}"));
-            }
-            self.scale_layer(off, &spring_keys(0.5, 1.0, 0.16, 0.36, 0.72, 0.50));
-            self.fade_layer(off, &[(0.0, 0.0), (0.16, 0.0), (0.28, 1.0)]);
             ring.set_visible(false);
+            // White underneath, static and full opacity; kept
+            // hidden only until the dust first frame covers
+            // it, so it never flashes over the yellow star.
+            self.scale_layer(off, &[(0.0, 1.0), (0.01, 1.0)]);
+            off.set_opacity(1.0);
+            off.set_visible(false);
+            self.scale_layer(on, &[(0.0, 1.0), (0.01, 1.0)]);
+            on.set_opacity(1.0);
+            on.set_visible(true);
+            // Capture only the yellow star (transparent
+            // around it); glass and white stay out of the
+            // particles.
+            glass.begin_capture_sized(side as u32, side as u32);
+            glass.draw_star_layer(on, side, radius, 0);
+            let captured = glass.take_capture();
+            let dust_rect = ui::Rect::new(rect.x + ox, rect.y + oy, side, side);
+            let dissolved = match captured {
+                Some((_w, _h, pixels)) => self.dust_play_pixels(
+                    pixels, dust_rect, side / 2.0, 0.6, false),
+                None => false,
+            };
+            if dissolved {
+                // Dust first frame is on screen covering the
+                // white star; swap entity for white beneath.
+                self.native.star[1].set_visible(true);
+                self.native.star[0].set_visible(false);
+            } else {
+                // Fallback: old sink-and-rise.
+                let on = &self.native.star[0];
+                let off = &self.native.star[1];
+                off.set_visible(true);
+                self.scale_layer(on, &[(0.0, 1.0), (0.08, 1.12), (0.26, 0.45)]);
+                self.fade_layer(on, &[(0.0, 1.0), (0.08, 1.0), (0.26, 0.0)]);
+                if let Err(e) = self.dcomp_device.animate_offset_y(
+                    &on.visual, &[(0.0, oy), (0.08, oy - 3.0), (0.26, oy + rect.h * 0.22)]) {
+                    self.log(&format!("native drop failed: {e}"));
+                }
+                self.scale_layer(off, &spring_keys(0.5, 1.0, 0.16, 0.36, 0.72, 0.50));
+                self.fade_layer(off, &[(0.0, 0.0), (0.16, 0.0), (0.28, 1.0)]);
+            }
         }
         self.favorite_anim = Some(Instant::now());
         self.redraw_float_buttons();
