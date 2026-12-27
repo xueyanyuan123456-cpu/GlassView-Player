@@ -1079,12 +1079,18 @@ impl GlassRenderer {
     /// matches the stroked outline exactly.
     fn pill_button_bg(&self, r: Rect, hit: Hit, snap: &UiSnapshot) {
         let s = ui::sane_scale(snap.scale);
-        if snap.pressed == hit {
-            let inset = 1.0 * s;
+        // build-new 67: fill alpha + inset follow the press
+        // spring depth instead of jumping 0.30 -> 0.40 in
+        // one frame (pill flash over live blurred video).
+        let base = 0.30 * snap.level(hit);
+        if snap.press_hit == hit {
+            let depth = ((1.0 - snap.press_scale) / 0.08).clamp(0.0, 1.0);
+            let inset = 1.0 * s * depth;
             let rr = r.inset(inset, inset);
-            self.fill_rounded(rr, rr.h / 2.0, white(0.40));
-        } else if snap.level(hit) > 0.0 {
-            self.fill_rounded(r, r.h / 2.0, white(0.30 * snap.level(hit)));
+            self.fill_rounded(rr, rr.h / 2.0,
+                white(base + (0.40 - base) * depth));
+        } else if base > 0.0 {
+            self.fill_rounded(r, r.h / 2.0, white(base));
         }
     }
 
@@ -1756,16 +1762,15 @@ impl GlassRenderer {
         self.stroke_rounded(c.speed, c.speed.h / 2.0, white(0.25), 1.0 * s);
         {
             let (cx, cy) = (c.speed.x + c.speed.w / 2.0, c.speed.y + c.speed.h / 2.0);
+            // build-new 67: always hover_icon, press scale
+            // multiplied in. The old branch dropped glow +
+            // hover magnification the instant pk left 1.0
+            // and toggled back as the rebound oscillated
+            // across 1.0: repeated flash.
             let pk = self.press_k(snap, Hit::Speed);
-            if (pk - 1.0).abs() > 0.001 {
-                self.set_scale_transform(cx, cy, pk);
+            self.hover_icon(cx, cy, snap.level(Hit::Speed), s, pk, &|fg| {
                 self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
-                self.reset_transform();
-            } else {
-                self.hover_icon(cx, cy, snap.level(Hit::Speed), s, 1.0, &|fg| {
-                    self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
-                });
-            }
+            });
         }
         // Sidebar switch active state: filled accent disc,
         // same as the auto-hide eye (build-new 15; HIG state

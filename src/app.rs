@@ -368,6 +368,13 @@ struct App {
     /// the hidden trio; merged stays the visible owner until
     /// the atomic flip, so no commit can show both.
     sidebar_settling: bool,
+    /// build-new 67: merged panel is actually on screen
+    /// (drag preview or page slide). Ownership follows
+    /// pixels, not the armed drag state: button-down arms
+    /// sidebar_drag_base before the first preview shows
+    /// merged, and guards keyed on the armed state alone
+    /// left the visible trio stale / let mixed frames out.
+    sidebar_merged_shown: bool,
     sidebar_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     /// Live rewind window tracking (build-new 61).
     live_start_pos: std::cell::Cell<Option<f64>>,
@@ -607,6 +614,10 @@ struct App {
     pressed_at: Option<Instant>,
     released_hit: Hit,
     released_at: Option<Instant>,
+    /// build-new 67: press scale at the moment of release;
+    /// rebound starts here, not hard-coded 0.92, so a quick
+    /// tap no longer flash-shrinks on release.
+    released_from: f32,
     /// Failed extractions: (attempts, last failure). Retried
     /// after a cool-down so a slow HDD does not blank a row forever.
     thumb_failed: std::collections::HashMap<PathBuf, (u8, Instant)>,
@@ -1117,6 +1128,7 @@ impl App {
             sidebar_drag_base: None,
             sidebar_drag_pending: None,
             sidebar_settling: false,
+            sidebar_merged_shown: false,
             sidebar_tick: None,
             live_start_pos: std::cell::Cell::new(None),
             live_edge_pos: std::cell::Cell::new(0.0),
@@ -1218,6 +1230,7 @@ impl App {
             pressed_at: None,
             released_hit: Hit::None,
             released_at: None,
+            released_from: 0.92,
             thumb_failed: std::collections::HashMap::new(),
             thumb_hold: None,
             thumb_retry_at: None,
@@ -1485,6 +1498,16 @@ impl App {
     /// DComp Commit with failure logging. A silently failed
     /// Commit is exactly how closed panels stayed on screen.
     fn commit_dcomp(&self, context: &str) {
+        // build-new 67: during sidebar settle the merged
+        // panel is still the sole visible owner while
+        // relayout mutates root offset / trio geometry.
+        // Any commit in that window (apply_panel_offsets,
+        // float animate paths) submitted the misaligned
+        // intermediate state = split sidebar. Defer every
+        // commit; the settle flip commits once, atomically.
+        if self.sidebar_settling {
+            return;
+        }
         if let Err(e) = self.dcomp_device.commit() {
             self.log(&format!("dcomp Commit failed ({context}): {e}"));
         }
@@ -2464,6 +2487,7 @@ impl App {
         if let Some(e) = resize_err {
             self.log(&format!("sidebar merged resize failed: {e}"));
         }
+        self.sidebar_merged_shown = true;
         self.draw_sidebar_merged();
         self.commit_dcomp("sidebar drag merged");
     }
@@ -2508,6 +2532,7 @@ impl App {
                 panel.set_visible(false);
             }
             self.set_sidebar_layers_visible(true);
+            self.sidebar_merged_shown = false;
             self.commit_dcomp("sidebar drag settle");
             self.redraw_scroll_knob();
         }
@@ -2526,6 +2551,7 @@ impl App {
                 panel.set_visible(false);
             }
             self.set_sidebar_layers_visible(true);
+            self.sidebar_merged_shown = false;
             self.commit_dcomp("sidebar drag cancel");
             self.redraw_scroll_knob();
         }
@@ -2597,10 +2623,11 @@ impl App {
                 panel.set_visible(false);
             }
             self.set_sidebar_layers_visible(true);
+            self.sidebar_merged_shown = false;
         }
         // build-new 66: outside drag/page/settle the merged
         // host is idle: hidden, offset pinned to zero.
-        if !self.sidebar_settling {
+        if !self.sidebar_settling && !self.sidebar_merged_shown {
             if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
                 panel.set_offset(0.0, 0.0);
@@ -2677,8 +2704,13 @@ impl App {
         // re-judges eye-mode visibility against the NEW
         // layout at the last pointer position (guards inside
         // freeze it during drags/popups).
-        self.update_float_edge(self.last_mouse.0, self.last_mouse.1);
-        self.update_eye_suite(self.last_mouse.0, self.last_mouse.1);
+        // build-new 67: float/eye updates animate via glass
+        // (own internal commit); during settle that commit
+        // would submit the intermediate split state.
+        if !self.sidebar_settling {
+            self.update_float_edge(self.last_mouse.0, self.last_mouse.1);
+            self.update_eye_suite(self.last_mouse.0, self.last_mouse.1);
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -4495,7 +4527,8 @@ impl App {
         } else if let Some(at) = self.released_at {
             // Underdamped spring: overshoots past 1.0, rebound.
             let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.32, 0.55);
-            (self.released_hit, 0.92 + 0.08 * e)
+            (self.released_hit,
+             self.released_from + (1.0 - self.released_from) * e)
         } else { (Hit::None, 1.0) };
         UiSnapshot {
             paused: paused_now,
@@ -4618,7 +4651,8 @@ impl App {
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
         // build-new 60: during resize drag the merged panel
         // is the sidebar; otherwise the trio.
-        if self.sidebar_drag_base.is_some() {
+        if self.sidebar_merged_shown && !self.sidebar_settling
+            && self.sidebar_page_anim.is_none() {
             self.draw_sidebar_merged();
         } else if let Some(anim) = &self.sidebar_page_anim {
             let _ = self.render_sidebar_page_frame(anim);
@@ -4694,7 +4728,7 @@ impl App {
                 // build-new 63: PSPage re-samples backdrop per
                 // frame, glass stays live during the slide.
                 let _ = self.render_sidebar_page_frame(anim);
-            } else if self.sidebar_drag_base.is_some() {
+            } else if self.sidebar_merged_shown {
                 // build-new 61: merged redraws ONLY on the
                 // DwmFlush drag tick (latest backdrop sample
                 // is picked up there); the 12 ms backdrop
@@ -4715,7 +4749,7 @@ impl App {
 
     fn redraw_sidebar_frame(&self) {
         if self.sidebar_page_anim.is_some()
-            || self.sidebar_drag_base.is_some() { return; }
+            || (self.sidebar_merged_shown && !self.sidebar_settling) { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
@@ -4738,7 +4772,7 @@ impl App {
         // build-new 66: merged host owns the knob during
         // drag/page/settle; never force the trio knob visible.
         if self.sidebar_page_anim.is_some()
-            || self.sidebar_drag_base.is_some()
+            || self.sidebar_merged_shown
             || self.sidebar_settling { return; }
         let Some(glass) = &self.glass else { return };
         let mut slot = self.panel_scroll_knob.borrow_mut();
@@ -4772,7 +4806,7 @@ impl App {
 
     fn redraw_sidebar_content(&self) {
         if self.sidebar_page_anim.is_some()
-            || self.sidebar_drag_base.is_some() { return; }
+            || (self.sidebar_merged_shown && !self.sidebar_settling) { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar_content {
@@ -4934,7 +4968,9 @@ impl App {
         }
         if let Some(root) = &self.sidebar_root {
             // build-new 60: merged drag owns root offset.
-            if self.sidebar_drag_base.is_none() {
+            // build-new 67: during settle root may reset to
+            // final geometry; commit is deferred to flip.
+            if !self.sidebar_merged_shown || self.sidebar_settling {
             let x = if self.sidebar_revealed {
                 self.layout.sidebar.x
             } else {
@@ -4960,7 +4996,7 @@ impl App {
         if let Some(panel) = &self.panel_sidebar { panel.set_offset(0.0, 0.0); }
         // build-new 66: idle merged host pinned hidden at
         // (0,0) on every commit; drag/page/settle own it.
-        if self.sidebar_drag_base.is_none()
+        if !self.sidebar_merged_shown
             && self.sidebar_page_anim.is_none()
             && !self.sidebar_settling {
             if let Some(panel) = &self.panel_sidebar_merged {
@@ -5937,8 +5973,10 @@ impl App {
             // check made opening animate 1.0 -> 1.0 (invisible).
             None => if self.magnifier_enabled && !self.magnifier_closing { 1.0 } else { 0.0 },
             Some((at, opening, from)) => {
+                // build-new 67: response 0.32 -> 0.45,
+                // ~40% slower open/close (xue request).
                 let e = crate::morph::spring_progress(
-                    at.elapsed().as_secs_f32(), 0.32, 0.85);
+                    at.elapsed().as_secs_f32(), 0.45, 0.85);
                 let target = if opening { 1.0 } else { 0.0 };
                 (from + (target - from) * e).clamp(0.0, 1.0)
             }
@@ -7303,6 +7341,13 @@ impl App {
             return false;
         }
         let pressed = self.pressed_hit;
+        // build-new 67: rebound from the scale actually
+        // reached, not hard-coded 0.92 (quick-tap flash).
+        self.released_from = self.pressed_at.map(|at| {
+            let e = crate::morph::spring_progress(
+                at.elapsed().as_secs_f32(), 0.22, 0.90);
+            1.0 - 0.08 * e.clamp(0.0, 1.0)
+        }).unwrap_or(0.92);
         self.pressed_hit = Hit::None;
         self.pressed_at = None;
         self.released_hit = pressed;
@@ -8294,12 +8339,14 @@ impl App {
                     panel.set_visible(false);
                 }
                 self.set_sidebar_layers_visible(true);
+                self.sidebar_merged_shown = false;
                 self.commit_dcomp("sidebar page settle");
                 self.redraw_scroll_knob();
             } else if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
                 panel.set_offset(0.0, 0.0);
                 self.set_sidebar_layers_visible(true);
+                self.sidebar_merged_shown = false;
                 // build-new 66: flip + commit together; an
                 // uncommitted flip let a later commit show
                 // trio and merged side by side.
@@ -8402,6 +8449,7 @@ impl App {
         if let Some(panel) = &self.panel_sidebar_merged {
             panel.set_visible(true);
         }
+        self.sidebar_merged_shown = true;
         self.commit_dcomp("sidebar page slide");
         let (running, pending, hwnd) =
             (anim.running.clone(), anim.pending.clone(), self.hwnd.0 as usize);
@@ -8578,7 +8626,7 @@ impl App {
         let mut content = false;
         let mut frame = false;
         if let Some((at, opening, _)) = self.magnifier_anim {
-            if at.elapsed().as_secs_f32() >= 0.55 {
+            if at.elapsed().as_secs_f32() >= 0.80 {
                 self.magnifier_anim = None;
                 if !opening {
                     self.magnifier_enabled = false;
@@ -8740,7 +8788,7 @@ impl App {
             self.ensure_spring_tick();
         }
         if let Some((at, opening, _)) = self.magnifier_anim {
-            if at.elapsed().as_secs_f32() >= 0.55 {
+            if at.elapsed().as_secs_f32() >= 0.80 {
                 self.magnifier_anim = None;
                 if !opening {
                     self.magnifier_enabled = false;
