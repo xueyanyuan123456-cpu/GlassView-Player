@@ -19,9 +19,6 @@ pub(super) struct NativeLayers {
 }
 
 /// Spring samples (time, value) from `from` to `to`, starting at `delay`.
-pub(super) fn spring_keys_pub(from: f32, to: f32, response: f32, damping: f32, dur: f32)
-    -> Vec<(f32, f32)> { spring_keys(from, to, 0.0, response, damping, dur) }
-
 fn spring_keys(from: f32, to: f32, delay: f32, response: f32, damping: f32, dur: f32) -> Vec<(f32, f32)> {
     const N: usize = 24;
     let mut keys = Vec::with_capacity(N + 2);

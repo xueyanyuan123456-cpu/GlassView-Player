@@ -2115,35 +2115,46 @@ impl GlassRenderer {
         self.end(panel);
     }
 
-    /// build-new 73: search capsule (own compositor layer;
-    /// drawn once per keystroke, expansion is a spring
-    /// scale animation). White capsule like the reference,
-    /// alpha follows the glass opacity setting.
-    pub fn draw_search_bar(&self, panel: &Panel, w: f32, h: f32,
+    /// build-new 74: search capsule below the header. Glass
+    /// is the SAME glass_panel path as the right-click menu
+    /// and the control bar (backdrop blur + glass_tint_alpha
+    /// concentration from settings) -- no separate alpha
+    /// formula. Content capture (morph) skips the glass and
+    /// keeps only icon/text, exactly like menu/settings.
+    pub fn draw_search_bar(&self, panel: &Panel, client: Rect,
                            text: &str, scale: f32, glass_opacity: f64) {
         if !self.begin(panel) { return; }
         let Some(fmt) = self.formats(scale) else { return };
         let s = ui::sane_scale(scale);
-        let r = Rect::new(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
-        let alpha = (0.72 + 0.28 * glass_opacity.clamp(0.0, 1.0)) as f32;
-        self.fill_rounded(r, h / 2.0, color(0.97, 0.97, 0.98, alpha));
-        self.stroke_rounded(r, h / 2.0, white(0.35), 1.0 * s);
-        let dark = color(0.08, 0.08, 0.10, 0.92);
+        let (w, h) = (client.w, client.h);
+        let local = Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0));
+        self.glass_panel(client, local, local.h / 2.0, s, glass_opacity);
+        let fg = ink(0.92);
         let (cx, cy) = (30.0 * s, h / 2.0 - 1.0 * s);
         self.stroke_rounded(Rect::new(cx - 8.0 * s, cy - 8.0 * s, 16.0 * s, 16.0 * s),
-            8.0 * s, dark, 2.6 * s);
-        self.line(cx + 5.5 * s, cy + 5.5 * s, cx + 11.5 * s, cy + 11.5 * s, dark, 3.2 * s);
+            8.0 * s, fg, 2.6 * s);
+        self.line(cx + 5.5 * s, cy + 5.5 * s, cx + 11.5 * s, cy + 11.5 * s, fg, 3.2 * s);
         let shown = if text.is_empty() { "搜索" } else { text };
-        let tc = if text.is_empty() {
-            color(0.35, 0.35, 0.38, 0.85)
-        } else { dark };
+        let tc = if text.is_empty() { muted(0.85) } else { fg };
         self.text(shown, Rect::new(56.0 * s, (h - 28.0 * s) / 2.0, (w - 110.0 * s).max(10.0), 28.0 * s),
             &fmt.title_ellipsis, tc);
-        // Clear/close affordance at the right end.
         let (xx, xy) = (w - 24.0 * s, h / 2.0);
-        let xc = color(0.35, 0.35, 0.38, 0.9);
+        let xc = muted(0.9);
         self.line(xx - 5.0 * s, xy - 5.0 * s, xx + 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);
         self.line(xx + 5.0 * s, xy - 5.0 * s, xx - 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);
+        self.end(panel);
+    }
+
+    /// build-new 74: search button glyph alone, captured as
+    /// the morph source icon (the button the neck joins to).
+    pub fn draw_search_icon(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
+        if !self.begin(panel) { return; }
+        let s = ui::sane_scale(scale);
+        let fg = ink(0.92);
+        let (cx, cy) = (w / 2.0 - 1.0 * s, h / 2.0 - 1.0 * s);
+        self.stroke_rounded(Rect::new(cx - 6.5 * s, cy - 6.5 * s, 13.0 * s, 13.0 * s),
+            6.5 * s, fg, 2.2 * s);
+        self.line(cx + 4.5 * s, cy + 4.5 * s, cx + 9.5 * s, cy + 9.5 * s, fg, 2.6 * s);
         self.end(panel);
     }
 
@@ -3199,22 +3210,6 @@ impl DcompDevice {
             transform.SetCenterY2(0.0)?;
             transform.SetScaleX2(1.0)?;
             transform.SetScaleY2(value)?;
-            visual.SetTransform(&transform)
-        }
-    }
-
-    /// build-new 73: independent X/Y spring scale about a point.
-    pub fn animate_scale_xy(&self, visual: &IDCompositionVisual, cx: f32, cy: f32,
-                            keys_x: &[(f32, f32)], keys_y: &[(f32, f32)])
-        -> windows::core::Result<()> {
-        let ax = self.keyframes(keys_x)?;
-        let ay = self.keyframes(keys_y)?;
-        let transform = self.create_scale_transform()?;
-        unsafe {
-            transform.SetCenterX2(cx)?;
-            transform.SetCenterY2(cy)?;
-            transform.SetScaleX(&ax)?;
-            transform.SetScaleY(&ay)?;
             visual.SetTransform(&transform)
         }
     }

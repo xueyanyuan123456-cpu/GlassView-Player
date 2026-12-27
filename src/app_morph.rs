@@ -15,6 +15,10 @@ const OVERLAP_FRAMES: u8 = 2;
 
 pub(super) struct MorphRun {
     pub kind: PopupKind,
+    /// build-new 74: non-modal sidebar search morph (kind is
+    /// a dummy then; handoff shows/hides the resting search
+    /// capsule instead of a popup HWND).
+    pub search: bool,
     /// Popup rect in client pixels.
     rect: ui::Rect,
     overlay: ui::Rect,
@@ -204,40 +208,11 @@ impl App {
         let x1 = (target.right().max(pivot.right()) + margin).ceil();
         let y1 = (target.bottom().max(pivot.bottom()) + margin).ceil();
         let overlay = ui::Rect::new(x0, y0, x1 - x0, y1 - y0);
-        let mounted = (|| -> windows::core::Result<(IDCompositionVisual, IDXGISwapChain1)> {
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: overlay.w as u32,
-                Height: overlay.h as u32,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-            unsafe {
-                let dxgi: IDXGIDevice = self.device.cast()?;
-                let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-                let chain = factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
-                let visual = self.dcomp_device.create_visual()?;
-                visual.SetContent(&chain)?;
-                visual.SetOffsetX2(overlay.x)?;
-                visual.SetOffsetY2(overlay.y)?;
-                Ok((visual, chain))
-            }
-        })();
-        let (visual, swap_chain) = match mounted {
-            Ok(v) => v,
-            Err(e) => {
-                self.log(&format!("morph: overlay failed: {e}"));
-                return false;
-            }
-        };
+        let Some((visual, swap_chain)) = self.mount_morph_overlay(overlay)
+        else { return false };
         let run = MorphRun {
             kind,
+            search: false,
             rect,
             overlay,
             geometry: Geometry { target, pivot, has_source, target_radius: radius, scale: s },
@@ -267,6 +242,150 @@ impl App {
             }
         }
         self.commit_dcomp("morph mount");
+        self.spawn_morph_tick(&run);
+        self.log(&format!("morph: start kind={} opening={opening}", kind.name()));
+        self.morph = Some(run);
+        true
+    }
+
+
+    /// build-new 74: true liquid neck for search, reusing the
+    /// settings-menu morph host (Motion spring + PSMorph SDF
+    /// smooth-min field + DwmFlush tick). Pivot = search
+    /// button, target = capsule below the header. False =
+    /// caller shows/hides the resting capsule directly.
+    pub(super) fn start_search_morph(&mut self, opening: bool) -> bool {
+        if !self.glass.as_ref().map(|g| g.has_backdrop()).unwrap_or(false) {
+            return false;
+        }
+        let rect = whole(ui::sidebar_search_bar(self.layout.sidebar, self.scale));
+        // Turn around a live search morph from current spring.
+        if matches!(&self.morph, Some(m) if m.search) {
+            let _ = self.refresh_search_content(rect);
+            if let Some(m) = self.morph.as_mut() {
+                m.motion.retarget(opening);
+                m.retire = None;
+                m.hide_popup = None;
+                m.last = Instant::now();
+            }
+            self.hide_search_resting();
+            return true;
+        }
+        self.cancel_dust();
+        let s = self.scale;
+        let btn = whole(ui::sidebar_search_button(self.layout.sidebar, s));
+        let target = ui::Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0);
+        let pivot = ui::Rect::new(btn.x + 1.0, btn.y + 1.0, btn.w - 2.0, btn.h - 2.0);
+        // Content (icon/text only; glass_panel skips in capture).
+        let Some(glass) = &self.glass else { return false };
+        glass.begin_content(rect.w as u32, rect.h as u32);
+        self.draw_search_resting_capture(rect);
+        let Some(content) = self.glass.as_ref().and_then(|g| g.take_content())
+        else { return false };
+        let Some(glass) = &self.glass else { return false };
+        glass.begin_content(btn.w as u32, btn.h as u32);
+        if let Some(panel) = self.panel_search.borrow().as_ref() {
+            glass.draw_search_icon(panel, btn.w, btn.h, s);
+        }
+        let Some(icon) = self.glass.as_ref().and_then(|g| g.take_content())
+        else { return false };
+        let margin = 64.0 * s;
+        let x0 = (target.x.min(pivot.x) - margin).floor();
+        let y0 = (target.y.min(pivot.y) - margin).floor();
+        let x1 = (target.right().max(pivot.right()) + margin).ceil();
+        let y1 = (target.bottom().max(pivot.bottom()) + margin).ceil();
+        let overlay = ui::Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let Some((visual, swap_chain)) = self.mount_morph_overlay(overlay)
+        else { return false };
+        let run = MorphRun {
+            kind: PopupKind::Settings,
+            search: true,
+            rect,
+            overlay,
+            geometry: Geometry {
+                target, pivot, has_source: true,
+                target_radius: target.h / 2.0, scale: s,
+            },
+            motion: Motion::new(opening, self.settings.apple_anim_duration as f32),
+            visual,
+            swap_chain,
+            content,
+            knobs: Vec::new(),
+            icon,
+            icon_size: (btn.w, btn.h),
+            last: Instant::now(),
+            hide_popup: None,
+            retire: None,
+            running: Arc::new(AtomicBool::new(true)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        if self.render_morph_frame(&run).is_err() { return false; }
+        if unsafe { self.root_visual.AddVisual(&run.visual, false, None) }.is_err() {
+            return false;
+        }
+        // Overlay's first frame is up; resting capsule leaves
+        // in the same commit (no empty frame, no double).
+        self.hide_search_resting();
+        self.commit_dcomp("search morph mount");
+        self.spawn_morph_tick(&run);
+        self.log(&format!("morph: search opening={opening}"));
+        self.morph = Some(run);
+        true
+    }
+
+    fn refresh_search_content(&mut self, rect: ui::Rect) -> bool {
+        let Some(glass) = &self.glass else { return false };
+        glass.begin_content(rect.w as u32, rect.h as u32);
+        self.draw_search_resting_capture(rect);
+        let Some(content) = self.glass.as_ref().and_then(|g| g.take_content())
+        else { return false };
+        match self.morph.as_mut() {
+            Some(m) if m.search => { m.content = content; true }
+            _ => false,
+        }
+    }
+
+    pub(super) fn hide_search_resting(&self) {
+        if let Some(panel) = self.panel_search.borrow().as_ref() {
+            panel.set_visible(false);
+        }
+    }
+
+
+    fn mount_morph_overlay(&self, overlay: ui::Rect)
+        -> Option<(IDCompositionVisual, IDXGISwapChain1)> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: overlay.w as u32,
+            Height: overlay.h as u32,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let mounted = (|| -> windows::core::Result<(IDCompositionVisual, IDXGISwapChain1)> {
+            unsafe {
+                let dxgi: IDXGIDevice = self.device.cast()?;
+                let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+                let chain = factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+                let visual = self.dcomp_device.create_visual()?;
+                visual.SetContent(&chain)?;
+                visual.SetOffsetX2(overlay.x)?;
+                visual.SetOffsetY2(overlay.y)?;
+                Ok((visual, chain))
+            }
+        })();
+        match mounted {
+            Ok(v) => Some(v),
+            Err(e) => { self.log(&format!("morph: overlay failed: {e}")); None }
+        }
+    }
+
+    fn spawn_morph_tick(&self, run: &MorphRun) {
         // One message per compositor frame (240 Hz here);
         // WM_TIMER tops out near 64 Hz.
         let (running, pending, hwnd) =
@@ -286,9 +405,6 @@ impl App {
                 }
             }
         });
-        self.log(&format!("morph: start kind={} opening={opening}", kind.name()));
-        self.morph = Some(run);
-        true
     }
 
     fn render_morph_frame(&self, run: &MorphRun) -> Result<(), String> {
@@ -363,10 +479,16 @@ impl App {
         if opening && (done || !drawn) {
             run.retire = Some(OVERLAP_FRAMES);
             let rect = run.rect;
+            let search = run.search;
             self.morph = Some(run);
-            // Same video frame on the real panel as on the overlay.
-            self.draw_morph_real(kind, rect);
-            self.finish_popup_assemble(kind);
+            if search {
+                // Resting capsule under the overlay, same frame.
+                self.show_search_resting();
+            } else {
+                // Same video frame on the real panel as on the overlay.
+                self.draw_morph_real(kind, rect);
+                self.finish_popup_assemble(kind);
+            }
         } else if done || !drawn {
             self.drop_morph(run);
         } else {
@@ -380,7 +502,7 @@ impl App {
         run.running.store(false, Ordering::Release);
         unsafe { let _ = self.root_visual.RemoveVisual(&run.visual); }
         // Like iOS, the button stays absorbed while settings is open.
-        let absorbed = run.kind == PopupKind::Settings && self.settings_open;
+        let absorbed = !run.search && run.kind == PopupKind::Settings && self.settings_open;
         if let Some(panel) = self.panel_settings_btn.as_ref().filter(|_| !absorbed) {
             panel.set_visible(true);
         }
@@ -396,7 +518,7 @@ impl App {
 
     pub(super) fn cancel_morph(&mut self) {
         if let Some(run) = self.morph.take() {
-            let closing = !run.motion.opening();
+            let closing = !run.motion.opening() && !run.search;
             let kind = run.kind;
             if closing {
                 self.hide_morph_popup(kind);

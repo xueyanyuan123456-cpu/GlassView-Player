@@ -655,12 +655,11 @@ struct App {
     pending_top_click: Option<(Instant, i32, i32)>,
     favorites: FavoritesStore,
     favorites_mode: bool,
-    /// build-new 73: sidebar search.
+    /// build-new 74: sidebar search.
     search_open: bool,
     search_text: String,
     search_backup: Option<Vec<PlaylistItem>>,
     panel_search: std::cell::RefCell<Option<Panel>>,
-    search_close_at: Option<Instant>,
     /// build-new 58: playlist is m3u live channels (read-only:
     /// no cache, no favorites, no thumbnails, no resume).
     live_mode: bool,
@@ -1110,7 +1109,7 @@ impl App {
         if let Some(panel) = &panel_sidebar_merged {
             panel.set_visible(false);
         }
-        // build-new 73: search capsule, child of sidebar frame
+        // build-new 74: search capsule, child of sidebar frame
         // so it covers the header and follows sidebar motion.
         let panel_search = panel_sidebar.as_ref().and_then(|frame| {
             glass::create_panel(
@@ -1333,7 +1332,6 @@ impl App {
             search_text: String::new(),
             search_backup: None,
             panel_search: std::cell::RefCell::new(panel_search),
-            search_close_at: None,
             live_mode: false,
             gap_index: None,
             load_failed: false,
@@ -4401,7 +4399,7 @@ impl App {
         if self.popup_open().is_some() && vk != VK_ESCAPE.0 {
             return;
         }
-        // build-new 73: while searching, keys belong to the
+        // build-new 74: while searching, keys belong to the
         // search field (WM_CHAR); only Esc closes.
         if self.search_open {
             if vk == VK_ESCAPE.0 { self.close_search(); }
@@ -4770,6 +4768,7 @@ impl App {
             self.redraw_scroll_knob();
         }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+        self.redraw_search_resting();
         if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
         if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
@@ -4840,6 +4839,7 @@ impl App {
                 // unsynchronised rhythm.
             } else {
                 if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+                self.redraw_search_resting();
                 self.redraw_scroll_knob();
             }
         }
@@ -8647,7 +8647,7 @@ impl App {
     }
 
 
-    // ---- build-new 73: sidebar search --------------------
+    // ---- build-new 74: sidebar search --------------------
 
     fn toggle_search(&mut self) {
         if self.search_open { self.close_search(); } else { self.open_search(); }
@@ -8655,7 +8655,6 @@ impl App {
 
     fn open_search(&mut self) {
         self.search_open = true;
-        self.search_close_at = None;
         self.search_text.clear();
         if self.search_backup.is_none() {
             self.search_backup = Some(self.playlist.clone());
@@ -8678,47 +8677,53 @@ impl App {
             self.request_thumbs();
         }
         self.animate_search(false);
-        self.search_close_at = Some(Instant::now());
-        self.ensure_spring_tick();
         self.redraw_ui();
     }
 
-    /// Native compositor spring expansion from the search
-    /// button centre (Apple response from the settings
-    /// slider, damping 0.75 open / 0.8 close). The capsule
-    /// surface is drawn once; no per-frame redraw.
+    /// build-new 74: true liquid neck via the settings-menu
+    /// morph host (app_morph::start_search_morph). Fallback
+    /// (no backdrop yet): resting capsule shows/hides plain.
     fn animate_search(&mut self, opening: bool) {
+        if self.start_search_morph(opening) { return; }
+        if opening { self.show_search_resting(); }
+        else { self.hide_search_resting(); self.commit_dcomp("search off"); }
+    }
+
+    /// Position + draw the resting capsule (below header).
+    /// Also the morph content capture target: when content
+    /// capture is armed, glass_panel skips and only the
+    /// icon/text land in the texture.
+    pub(super) fn draw_search_resting_capture(&self, rect: ui::Rect) {
         let sb = self.layout.sidebar;
-        let bar = ui::sidebar_search_bar(sb, self.scale);
-        let btn = ui::sidebar_search_button(sb, self.scale);
-        let local = ui::Rect::new(bar.x - sb.x, bar.y - sb.y, bar.w, bar.h);
+        let local = ui::Rect::new(rect.x - sb.x, rect.y - sb.y, rect.w, rect.h);
         let mut slot = self.panel_search.borrow_mut();
-        let Some(panel) = slot.as_mut() else { return };
-        if panel.resize(local).is_err() { return; }
-        panel.set_offset(local.x, local.y);
-        if let Some(glass) = &self.glass {
-            glass.draw_search_bar(panel, bar.w, bar.h, &self.search_text,
-                                  self.scale, self.settings.glass_opacity);
+        if let Some(panel) = slot.as_mut() {
+            let _ = panel.resize(local);
+            panel.set_offset(local.x, local.y);
+            if let Some(glass) = &self.glass {
+                glass.draw_search_bar(panel, rect, &self.search_text,
+                                      self.scale, self.settings.glass_opacity);
+            }
         }
-        panel.set_visible(true);
-        let cx = btn.x + btn.w / 2.0 - bar.x;
-        let cy = bar.h / 2.0;
-        let from_x = (btn.w / bar.w).clamp(0.02, 1.0);
-        let from_y = (btn.h / bar.h).clamp(0.1, 1.0);
-        let resp = (self.settings.apple_anim_duration as f32).clamp(0.1, 1.0);
-        let (rx, ry, op) = if opening {
-            (app_native::spring_keys_pub(from_x, 1.0, resp, 0.75, 0.62),
-             app_native::spring_keys_pub(from_y, 1.0, resp, 0.75, 0.62),
-             app_native::spring_keys_pub(0.0, 1.0, 0.18, 1.0, 0.30))
-        } else {
-            (app_native::spring_keys_pub(1.0, from_x, resp * 1.4, 0.8, 0.55),
-             app_native::spring_keys_pub(1.0, from_y, resp * 1.4, 0.8, 0.55),
-             app_native::spring_keys_pub(1.0, 0.0, 0.22, 1.0, 0.34))
-        };
-        let _ = self.dcomp_device.animate_scale_xy(&panel.visual, cx, cy, &rx, &ry);
-        let _ = self.dcomp_device.animate_opacity(&panel.visual, &op);
-        drop(slot);
-        self.commit_dcomp("search anim");
+    }
+
+    pub(super) fn show_search_resting(&self) {
+        let rect = ui::sidebar_search_bar(self.layout.sidebar, self.scale);
+        self.draw_search_resting_capture(rect);
+        if let Some(panel) = self.panel_search.borrow().as_ref() {
+            panel.set_visible(true);
+        }
+        self.commit_dcomp("search resting");
+    }
+
+    /// Backdrop-tick redraw so the capsule glass tracks the
+    /// video like menu/control (same glass_panel formula).
+    fn redraw_search_resting(&self) {
+        if self.search_open
+            && !matches!(&self.morph, Some(m) if m.search) {
+            let rect = ui::sidebar_search_bar(self.layout.sidebar, self.scale);
+            self.draw_search_resting_capture(rect);
+        }
     }
 
     fn search_char(&mut self, ch: char) {
@@ -8755,14 +8760,7 @@ impl App {
         self.cancel_row_anim();
         self.sync_sidebar_scroll(true);
         self.request_thumbs();
-        // Redraw capsule text only (not per animation frame).
-        let sb = self.layout.sidebar;
-        let bar = ui::sidebar_search_bar(sb, self.scale);
-        if let (Some(glass), Some(panel)) =
-            (&self.glass, self.panel_search.borrow().as_ref()) {
-            glass.draw_search_bar(panel, bar.w, bar.h, &self.search_text,
-                                  self.scale, self.settings.glass_opacity);
-        }
+        self.redraw_search_resting();
         self.redraw_ui();
     }
 
@@ -8996,7 +8994,6 @@ impl App {
             || self.pressed_hit != Hit::None
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
             || self.favorite_anim.is_some()
-            || self.search_close_at.is_some()
     }
 
     /// One compositor frame of the small spring animations.
@@ -9013,13 +9010,6 @@ impl App {
         let mut control = false;
         let mut content = false;
         let mut frame = false;
-        if matches!(self.search_close_at, Some(at) if at.elapsed().as_secs_f32() >= 0.60) {
-            self.search_close_at = None;
-            if let Some(panel) = self.panel_search.borrow().as_ref() {
-                panel.set_visible(false);
-            }
-            self.commit_dcomp("search off");
-        }
         if let Some((at, opening, _)) = self.magnifier_anim {
             if at.elapsed().as_secs_f32() >= 0.80 {
                 self.magnifier_anim = None;

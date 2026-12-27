@@ -477,16 +477,18 @@ pub fn settings_row_at(settings: Rect, px: f32, py: f32, scale: f32) -> Option<u
     })
 }
 
-/// build-new 73: search button between Saved pill and pin.
+/// build-new 74: search button between Saved pill and pin.
 pub fn sidebar_search_button(sidebar: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
     Rect::new(sidebar.right() - 176.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s)
 }
 
-/// build-new 73: expanded search capsule covering the header.
+/// build-new 74: expanded search capsule BELOW the header
+/// (xue's marked position), long ellipse over the list top.
 pub fn sidebar_search_bar(sidebar: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
-    Rect::new(sidebar.x + 12.0 * s, sidebar.y + 10.0 * s,
+    Rect::new(sidebar.x + 12.0 * s,
+              sidebar.y + sidebar_header_h(scale) + 6.0 * s,
               (sidebar.w - 24.0 * s).max(80.0 * s), 44.0 * s)
 }
 
