@@ -262,7 +262,7 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     // spacing/target size; same style for same action).
     let auto_hide = btn(sidebar_toggle.x - 28.0 * s, 40.0 * s);
     let speed = Rect::new(auto_hide.x - 66.0 * s, btn_cy - 16.0 * s, 58.0 * s, 32.0 * s);
-    let favorites = Rect::new(speed.x - 84.0 * s, btn_cy - 18.0 * s, 76.0 * s, 36.0 * s);
+    let favorites = Rect::new(speed.x - 88.0 * s, btn_cy - 18.0 * s, 80.0 * s, 36.0 * s);
     ControlLayout {
         title, time_left, time_right, play, prev, next, progress,
         volume, favorites, speed, auto_hide, sidebar_toggle, fullscreen,
@@ -439,7 +439,7 @@ pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
     // Wide pill with star + label: a bare 36px star in the
     // header was not discoverable as the favorites entry
     // (build #22: user reported favorites mode missing).
-    Rect::new(sidebar.right() - 216.0 * s, sidebar.y + 14.0 * s, 76.0 * s, 36.0 * s)
+    Rect::new(sidebar.right() - 220.0 * s, sidebar.y + 14.0 * s, 80.0 * s, 36.0 * s)
 }
 
 /// Settings row rect (panel-local or client, matching `settings`),

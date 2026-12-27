@@ -4811,7 +4811,6 @@ impl App {
     /// glides it from wherever it is now; None keeps a running
     /// glide (retargeted if rows or buffer moved) or snaps.
     fn place_highlight(&self, slide_ms: Option<u32>) {
-        if self.highlight_hold.get() { return; }
         let mut slot = self.panel_highlight.borrow_mut();
         let Some(panel) = slot.as_mut() else { return };
         let Some(glass) = &self.glass else { return };
@@ -4835,6 +4834,22 @@ impl App {
             glass.draw_highlight(panel, w, h, self.scale);
         }
         let prev = self.highlight.get();
+        // build-new 71: while a switch is being set up, only pin the
+        // frame to its OLD row under the new buffer base. Skipping
+        // this left it shifted by (new base - old base), cutting
+        // across a neighbouring thumbnail. No commit here: the
+        // caller's content offset commits both together.
+        if self.highlight_hold.get() {
+            if let Some(m) = prev {
+                let t = m.started.elapsed().as_secs_f32();
+                let at = glass::ease_out_value(m.from, m.to, t, m.ms as f32 / 1000.0);
+                panel.set_offset((10.0 * s).round(),
+                    sidebar_overscan(self.scale) + at + 3.0 * s - base);
+                self.highlight.set(Some(HighlightMove { from: at, to: at, base, ms: 0, ..m }));
+            }
+            return;
+        }
+        let rebased = prev.is_some_and(|m| (m.base - base).abs() >= 0.5);
         if slide_ms.is_none() && !size_changed
             && prev.is_some_and(|m| (m.to - to).abs() < 0.5 && (m.base - base).abs() < 0.5) {
             panel.set_visible(true);
@@ -4858,7 +4873,10 @@ impl App {
                 y(current), y(to), ms, &self.paths.logs.join("app.log"));
         } else {
             panel.set_offset(x, y(to));
-            self.commit_dcomp("highlight place");
+            // A rebase commits together with the content offset.
+            if !rebased {
+                self.commit_dcomp("highlight place");
+            }
         }
         self.highlight.set(Some(HighlightMove {
             from: current, to, base, started: Instant::now(), ms,

@@ -1733,7 +1733,7 @@ impl GlassRenderer {
             if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
         self.reset_transform();
         {
-            let label = Rect::new(c.favorites.x + 29.0 * s, c.favorites.y, c.favorites.w - 31.0 * s, c.favorites.h);
+            let label = Rect::new(c.favorites.x + 29.0 * s, c.favorites.y, 45.0 * s, c.favorites.h);
             self.hover_icon(label.x + label.w / 2.0, label.y + label.h / 2.0,
                 snap.level(Hit::ControlFavorites), s, self.press_k(snap, Hit::ControlFavorites), &|fg| {
                     self.text("Saved", label, &fmt.center, fg);
@@ -1858,14 +1858,14 @@ impl GlassRenderer {
         let fg = ink(0.92);
         self.text_shadowed(
             if snap.favorites_mode { "收藏夹" } else { "当前文件夹" },
-            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 236.0 * s, 28.0 * s),
+            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 240.0 * s, 28.0 * s),
             &fmt.title_ellipsis,
             fg,
             s,
         );
         self.text(
             &format!("{} 个视频 · {}", snap.playlist.len(), snap.sort_label),
-            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 236.0 * s, 22.0 * s),
+            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 240.0 * s, 22.0 * s),
             &fmt.small_ellipsis,
             muted(0.95),
         );
@@ -1881,7 +1881,7 @@ impl GlassRenderer {
             if snap.favorites_mode { 1.0 } else { 0.0 });
         self.reset_transform();
         {
-            let label = Rect::new(fav_btn.x + 29.0 * s, fav_btn.y, fav_btn.w - 31.0 * s, fav_btn.h);
+            let label = Rect::new(fav_btn.x + 29.0 * s, fav_btn.y, 45.0 * s, fav_btn.h);
             self.hover_icon(label.x + label.w / 2.0, label.y + label.h / 2.0,
                 snap.level(Hit::SidebarFavorites), s, self.press_k(snap, Hit::SidebarFavorites), &|fg| {
                     self.text("Saved", label, &fmt.center, fg);
