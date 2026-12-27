@@ -602,6 +602,15 @@ struct App {
     /// reply bookkeeping (userdata -> command text for error logs).
     prop_cache: std::cell::RefCell<PropCache>,
     cmd_pending: std::cell::RefCell<std::collections::HashMap<u64, String>>,
+    /// build-new 80: AMF toggle reply ids -> optimistic target.
+    /// The vf command is async; calibrating from a vf readback
+    /// in the same instant read the OLD chain and overwrote
+    /// the toggle back (menu looked broken, state inverted).
+    amf_pending: std::cell::RefCell<std::collections::HashMap<u64, bool>>,
+    /// build-new 80: optimistic track selection (kind -> id)
+    /// so rapid cycle clicks advance instead of re-reading the
+    /// not-yet-applied selected flag.
+    track_pending: std::cell::RefCell<std::collections::HashMap<&'static str, i64>>,
     sidebar_anim: Option<AnimState>,
     settle_at: Option<Instant>,
     logged_no_glass: std::cell::Cell<bool>,
@@ -1341,6 +1350,8 @@ impl App {
             stats_rc_logged: std::cell::RefCell::new(std::collections::HashSet::new()),
             prop_cache: std::cell::RefCell::new(PropCache::default()),
             cmd_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
+            amf_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
+            track_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
             sidebar_anim: None,
             settle_at: None,
             logged_no_glass: std::cell::Cell::new(false),
@@ -1635,14 +1646,20 @@ impl App {
     /// "queued", not "executed"; failures surface as
     /// COMMAND_REPLY in drain_events.
     fn command_args(&self, args: &[&str]) -> bool {
+        self.command_args_id(args).is_some()
+    }
+
+    /// Same, but returns the reply userdata so callers that
+    /// must calibrate after execution can match COMMAND_REPLY.
+    fn command_args_id(&self, args: &[&str]) -> Option<u64> {
         use std::sync::atomic::AtomicU64;
         static NEXT_REPLY: AtomicU64 = AtomicU64::new(1);
-        let Some(mpv) = &self.mpv else { return false };
+        let Some(mpv) = &self.mpv else { return None };
         let mut cargs: Vec<CString> = Vec::with_capacity(args.len());
         for a in args {
             match CString::new(*a) {
                 Ok(c) => cargs.push(c),
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
         let mut ptrs: Vec<*const std::ffi::c_char> =
@@ -1656,12 +1673,12 @@ impl App {
         if rc < 0 {
             self.log(&format!("mpv command '{label}' queue rejected rc={rc} {}",
                 error_text(&mpv.loaded.api, rc)));
-            return false;
+            return None;
         }
         let mut pending = self.cmd_pending.borrow_mut();
         if pending.len() > 256 { pending.clear(); }
         pending.insert(id, label);
-        true
+        Some(id)
     }
 
     /// String form for low-frequency commands: split into
@@ -1672,6 +1689,13 @@ impl App {
         let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
         if refs.is_empty() { return false; }
         self.command_args(&refs)
+    }
+
+    fn command_id(&self, cmd: &str) -> Option<u64> {
+        let args = split_mpv_command(cmd);
+        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        if refs.is_empty() { return None; }
+        self.command_args_id(&refs)
     }
 
     fn log(&self, msg: &str) {
@@ -2512,6 +2536,12 @@ impl App {
                 MPV_EVENT_NONE => return,
                 MPV_EVENT_COMMAND_REPLY => {
                     let cmd = self.cmd_pending.borrow_mut().remove(&reply);
+                    // build-new 80: AMF calibration happens here,
+                    // after mpv actually executed the vf command.
+                    let amf_target = self.amf_pending.borrow_mut().remove(&reply);
+                    if let Some(target) = amf_target {
+                        self.calibrate_amf(target, error);
+                    }
                     if error < 0 {
                         let text = match &self.mpv {
                             Some(mpv) => error_text(&mpv.loaded.api, error),
@@ -6386,7 +6416,13 @@ impl App {
                     "点击切换".to_string()
                 }
             });
-            let selected = self.get_property_flag(&format!("track-list/{i}/selected"));
+            let mut selected = self.get_property_flag(&format!("track-list/{i}/selected"));
+            // build-new 80: an async set aid/sid may not be
+            // applied yet; the optimistic pick wins so rapid
+            // cycle clicks keep advancing.
+            if let Some(pending) = self.track_pending.borrow().get(kind) {
+                selected = *pending == id;
+            }
             out.push((id, label, hint, selected));
         }
         out
@@ -6416,6 +6452,8 @@ impl App {
         };
         let prop = if kind == "sub" { "sid" } else { "aid" };
         self.command(&format!("set {prop} {}", next.0));
+        let kind_key: &'static str = if kind == "sub" { "sub" } else { "audio" };
+        self.track_pending.borrow_mut().insert(kind_key, next.0);
         if kind == "sub" && !self.settings.subtitle_enabled {
             // Picking a track implies wanting to see it.
             self.settings.subtitle_enabled = true;
@@ -6892,27 +6930,61 @@ impl App {
     /// whole chain if the label is somehow absent.
     fn apply_amf_frc(&mut self, enabled: bool) {
         let profile = self.settings.amf_frc_profile.clone();
-        let (cmd, ok) = if enabled {
-            let cmd = format!("vf set @amf:amf_frc=profile={profile}");
-            let ok = self.command(&cmd);
-            (cmd, ok)
+        let cmd = if enabled {
+            format!("vf set @amf:amf_frc=profile={profile}")
         } else {
-            let cmd = "vf del @amf".to_string();
-            let mut ok = self.command(&cmd);
-            let vf_now = self.get_property_string("vf").unwrap_or_default();
-            if vf_now.contains("amf_frc") {
-                ok = self.command("vf clr \"\"") && ok;
-            }
-            (cmd, ok)
+            "vf del @amf".to_string()
         };
+        // build-new 80: optimistic update. The command is
+        // async (queued, not executed); reading vf back in
+        // the same instant returned the OLD chain and
+        // overwrote the toggle, so the menu/Alt+S looked
+        // broken and the state inverted. Show the target
+        // now; calibrate_amf verifies on COMMAND_REPLY.
+        self.settings.amf_frc_enabled = enabled;
+        self.save_settings();
+        match self.command_id(&cmd) {
+            Some(id) => {
+                self.amf_pending.borrow_mut().insert(id, enabled);
+                self.log(&format!(
+                    "amf_frc target={enabled} cmd={cmd:?} queued (optimistic)"));
+            }
+            None => {
+                // Queue rejected outright: roll back now.
+                self.settings.amf_frc_enabled = !enabled;
+                self.save_settings();
+                self.log(&format!(
+                    "amf_frc target={enabled} cmd={cmd:?} queue rejected, rolled back"));
+            }
+        }
+    }
+
+    /// Runs on COMMAND_REPLY for an AMF vf command: mpv has
+    /// executed it, so a vf readback now tells the truth.
+    fn calibrate_amf(&mut self, target: bool, error: i32) {
         let vf = self.get_property_string("vf").unwrap_or_default();
         let active = vf.contains("amf_frc");
-        // State syncs to reality: if mpv refused, the toggle
-        // in settings/menu must not claim the opposite.
-        self.settings.amf_frc_enabled = active;
-        self.log(&format!(
-            "amf_frc target={enabled} cmd={cmd:?} ok={ok} vf={vf:?} active={active}"));
-        self.save_settings();
+        if !target && active {
+            // del executed but filter still present: only now
+            // is the vf clr fallback justified (79 fired it
+            // on a stale readback and cleared other filters).
+            self.log(&format!(
+                "amf_frc del left filter in vf={vf:?}, clearing chain"));
+            if let Some(id) = self.command_id("vf clr \"\"") {
+                self.amf_pending.borrow_mut().insert(id, false);
+            }
+            return;
+        }
+        if active != target {
+            self.log(&format!(
+                "amf_frc calibrate target={target} error={error} vf={vf:?} active={active}, rolling back"));
+            self.settings.amf_frc_enabled = active;
+            self.save_settings();
+            self.redraw_ui();
+        } else {
+            self.log(&format!(
+                "amf_frc calibrated target={target} vf={vf:?}"));
+        }
     }
 
     fn toggle_amf_hotkey(&mut self) {
