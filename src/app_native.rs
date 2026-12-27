@@ -1,0 +1,239 @@
+//! build-new 69: small animations as compositor layers. Each
+//! element is drawn once into its own surface; DirectComposition
+//! moves/scales/fades it, the UI thread does nothing per frame.
+use super::*;
+
+pub(super) const COVER_LAYERS: usize = 12;
+pub(super) const ROW_LAYERS: usize = 32;
+const STAR_SECONDS: f32 = 0.75;
+
+#[derive(Default)]
+pub(super) struct NativeLayers {
+    /// Placeholder covers that fade off newly drawn thumbnails.
+    pub covers: std::cell::RefCell<Vec<(Panel, Option<(PathBuf, Instant)>)>>,
+    /// One surface per sliding row during a sort change.
+    pub rows: std::cell::RefCell<Vec<Panel>>,
+    pub rows_busy: std::cell::Cell<bool>,
+    /// Favorite transition: yellow star, white star, ring.
+    pub star: Vec<Panel>,
+}
+
+/// Spring samples (time, value) from `from` to `to`, starting at `delay`.
+fn spring_keys(from: f32, to: f32, delay: f32, response: f32, damping: f32, dur: f32) -> Vec<(f32, f32)> {
+    const N: usize = 24;
+    let mut keys = Vec::with_capacity(N + 2);
+    if delay > 0.0 { keys.push((0.0, from)); }
+    for i in 0..=N {
+        let t = dur * i as f32 / N as f32;
+        let e = if i == N { 1.0 } else { crate::morph::spring_progress(t, response, damping) };
+        keys.push((delay + t, from + (to - from) * e));
+    }
+    keys
+}
+
+impl App {
+    /// Scale a layer about its own centre along `keys`.
+    fn scale_layer(&self, panel: &Panel, keys: &[(f32, f32)]) {
+        let (cx, cy) = (panel.rect.w / 2.0, panel.rect.h / 2.0);
+        if let Err(e) = self.dcomp_device.animate_scale(&panel.visual, cx, cy, keys) {
+            self.log(&format!("native scale failed: {e}"));
+        }
+    }
+
+    fn fade_layer(&self, panel: &Panel, keys: &[(f32, f32)]) {
+        if let Err(e) = self.dcomp_device.animate_opacity(&panel.visual, keys) {
+            self.log(&format!("native fade failed: {e}"));
+            panel.set_opacity(keys.last().map_or(1.0, |k| k.1));
+        }
+    }
+
+    // ---- favorite star -------------------------------------
+
+    /// Favorite: the yellow star pops with a ring burst.
+    /// Unfavorite: it sinks and fades, the white one rises in.
+    pub(super) fn start_star_anim(&mut self, favorited: bool) {
+        let rect = self.layout.favorite_btn;
+        let side = (rect.w * 2.0).round().max(2.0);
+        let (ox, oy) = (((rect.w - side) / 2.0).round(), ((rect.h - side) / 2.0).round());
+        let radius = rect.w * (11.5 / 46.0);
+        let Some(glass) = &self.glass else { return };
+        if self.native.star.len() < 3 { return; }
+        for (i, panel) in self.native.star.iter_mut().enumerate() {
+            if let Err(e) = panel.resize(ui::Rect::new(0.0, 0.0, side, side)) {
+                glass::append_log(&self.paths.logs.join("app.log"),
+                    &format!("star layer resize failed: {e}"));
+                return;
+            }
+            glass.draw_star_layer(panel, side, radius, i);
+        }
+        let [on, off, ring] = [&self.native.star[0], &self.native.star[1], &self.native.star[2]];
+        for panel in [on, off, ring] {
+            panel.set_offset(ox, oy);
+            panel.set_visible(true);
+        }
+        if favorited {
+            self.scale_layer(on, &spring_keys(0.2, 1.0, 0.06, 0.42, 0.48, 0.65));
+            self.fade_layer(on, &[(0.0, 0.0), (0.06, 0.0), (0.12, 1.0)]);
+            self.scale_layer(off, &[(0.0, 1.0), (0.10, 0.2)]);
+            self.fade_layer(off, &[(0.0, 1.0), (0.10, 0.0)]);
+            self.scale_layer(ring, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
+            self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)]);
+        } else {
+            self.scale_layer(on, &[(0.0, 1.0), (0.08, 1.12), (0.26, 0.45)]);
+            self.fade_layer(on, &[(0.0, 1.0), (0.08, 1.0), (0.26, 0.0)]);
+            if let Err(e) = self.dcomp_device.animate_offset_y(
+                &on.visual, &[(0.0, oy), (0.08, oy - 3.0), (0.26, oy + rect.h * 0.22)]) {
+                self.log(&format!("native drop failed: {e}"));
+            }
+            self.scale_layer(off, &spring_keys(0.5, 1.0, 0.16, 0.36, 0.72, 0.50));
+            self.fade_layer(off, &[(0.0, 0.0), (0.16, 0.0), (0.28, 1.0)]);
+            ring.set_visible(false);
+        }
+        self.favorite_anim = Some(Instant::now());
+        self.redraw_float_buttons();
+        self.redraw_control();
+        self.commit_dcomp("star anim");
+        self.ensure_spring_tick();
+    }
+
+    pub(super) fn star_anim_done(&self) -> bool {
+        self.favorite_anim.map_or(true, |at| at.elapsed().as_secs_f32() >= STAR_SECONDS)
+    }
+
+    /// Hand the glyph back to the button surface.
+    pub(super) fn finish_star_anim(&mut self) {
+        self.favorite_anim = None;
+        self.redraw_float_buttons();
+        for panel in &self.native.star {
+            panel.set_visible(false);
+        }
+        self.commit_dcomp("star anim end");
+    }
+
+    // ---- thumbnail fade-in ---------------------------------
+
+    /// Placeholder rect of row `i` in content-surface pixels.
+    fn thumb_slot(&self, i: usize) -> Option<ui::Rect> {
+        let item = self.playlist.get(i)?;
+        if item.url.is_some() { return None; }
+        let s = ui::sane_scale(self.scale);
+        let h = *self.sidebar_row_heights.get(i)?;
+        let y = sidebar_overscan(self.scale) + ui::sidebar_row_top(&self.sidebar_row_heights, i)
+            - self.sidebar_scroll_base;
+        let row = ui::Rect::new(10.0 * s, y + 3.0 * s, self.layout.sidebar.w - 28.0 * s, h - 6.0 * s);
+        let aspect = self.thumbs.get(&item.path)
+            .map(|px| px.width as f32 / px.height.max(1) as f32)
+            .or_else(|| self.thumb_aspects.get(&item.path).copied());
+        Some(ui::sidebar_thumb_rect(row, self.settings.thumb_size, aspect, s))
+    }
+
+    /// Call right BEFORE the content surface is redrawn: the
+    /// cover is committed first so the thumbnail never flashes.
+    pub(super) fn place_thumb_covers(&self) {
+        let Some(glass) = &self.glass else { return };
+        let mut pending = self.thumb_fade.borrow_mut();
+        let mut covers = self.native.covers.borrow_mut();
+        let mut touched = false;
+        for (panel, owner) in covers.iter_mut() {
+            let Some((path, at)) = owner else { continue };
+            let slot = self.playlist.iter().position(|i| i.path == *path)
+                .and_then(|i| self.thumb_slot(i));
+            match slot {
+                Some(r) if at.elapsed().as_secs_f32() < 0.40 => panel.set_offset(r.x, r.y),
+                _ => { panel.set_visible(false); *owner = None; }
+            }
+            touched = true;
+        }
+        if !pending.is_empty() {
+            let range = ui::sidebar_visible_range(
+                self.layout.sidebar, self.sidebar_display_scroll(),
+                &self.sidebar_row_heights, self.scale);
+            for i in range {
+                let Some(path) = self.playlist.get(i).map(|p| p.path.clone()) else { continue };
+                if !pending.remove(&path) { continue; }
+                let Some(r) = self.thumb_slot(i) else { continue };
+                let Some((panel, owner)) = covers.iter_mut()
+                    .find(|(_, o)| o.as_ref().map_or(true, |(_, at)| at.elapsed().as_secs_f32() >= 0.40))
+                else { break };
+                if panel.resize(ui::Rect::new(0.0, 0.0, r.w.round(), r.h.round())).is_err() { continue; }
+                glass.draw_cover(panel, r.w.round(), r.h.round(), self.scale);
+                panel.set_offset(r.x, r.y);
+                panel.set_visible(true);
+                self.fade_layer(panel, &spring_keys(1.0, 0.0, 0.02, 0.30, 1.0, 0.36));
+                *owner = Some((path, Instant::now()));
+                touched = true;
+            }
+            // Off-screen arrivals need no animation.
+            pending.clear();
+        }
+        if touched { self.commit_dcomp("thumb covers"); }
+    }
+
+    // ---- sort slide ----------------------------------------
+
+    pub(super) fn cancel_row_anim(&self) {
+        if !self.native.rows_busy.replace(false) { return; }
+        for panel in self.native.rows.borrow().iter() {
+            panel.set_visible(false);
+        }
+        if let Some(content) = &self.panel_sidebar_content {
+            content.set_opacity(1.0);
+        }
+        self.commit_dcomp("row anim cancel");
+    }
+
+    /// Slide every row that is visible before or after the sort
+    /// from its old place to its new one. The real list is
+    /// hidden by a compositor step until the slide lands.
+    pub(super) fn animate_sort(&self, old_tops: &std::collections::HashMap<PathBuf, f32>) {
+        const DUR: f32 = 0.50;
+        if !self.sidebar_on_screen() { return; }
+        let (Some(glass), Some(content)) = (&self.glass, &self.panel_sidebar_content) else { return };
+        let view = sidebar_content_rect(self.layout.sidebar, self.scale).h;
+        let scroll = self.sidebar_scroll;
+        let snap = self.snapshot();
+        let mut rows = self.native.rows.borrow_mut();
+        let mut used = 0;
+        for (i, item) in self.playlist.iter().enumerate() {
+            let Some(&h) = self.sidebar_row_heights.get(i) else { break };
+            let new = ui::sidebar_row_top(&self.sidebar_row_heights, i) - scroll;
+            let Some(old) = old_tops.get(&item.path).map(|t| t - scroll) else { continue };
+            let seen = |y: f32| y + h > 0.0 && y < view;
+            if !seen(old) && !seen(new) { continue; }
+            let Some(panel) = rows.get_mut(used) else { break };
+            if panel.resize(ui::Rect::new(0.0, 0.0, self.layout.sidebar.w, h)).is_err() { continue; }
+            glass.draw_row(panel, self.layout.sidebar, &snap, i);
+            let (from, to) = (old.clamp(-h, view), new.clamp(-h, view));
+            panel.set_offset(0.0, from);
+            panel.set_visible(true);
+            if let Err(e) = self.dcomp_device.animate_offset_y(
+                &panel.visual, &spring_keys(from, to, 0.0, 0.38, 0.85, DUR)) {
+                self.log(&format!("native sort failed: {e}"));
+                panel.set_offset(0.0, to);
+            }
+            self.fade_layer(panel, &[(0.0, 1.0), (DUR, 1.0), (DUR + 0.001, 0.0)]);
+            used += 1;
+        }
+        if used == 0 { return; }
+        for panel in rows.iter().skip(used) {
+            panel.set_visible(false);
+        }
+        self.fade_layer(content, &[(0.0, 0.0), (DUR, 0.0), (DUR + 0.001, 1.0)]);
+        self.native.rows_busy.set(true);
+        self.commit_dcomp("sort slide");
+    }
+
+    // ---- magnifier -----------------------------------------
+
+    /// Open/close as a compositor scale + fade; the lens content
+    /// keeps refreshing on the normal backdrop path.
+    pub(super) fn animate_magnifier(&self, opening: bool, from_t: f32) {
+        let Some(panel) = &self.panel_magnifier else { return };
+        let to_t = if opening { 1.0 } else { 0.0 };
+        let (response, damping) = if opening { (0.42, 0.68) } else { (0.30, 1.0) };
+        let scale = |t: f32| 0.55 + 0.45 * t;
+        self.scale_layer(panel, &spring_keys(scale(from_t), scale(to_t), 0.0, response, damping, 0.60));
+        self.fade_layer(panel, &spring_keys(from_t, to_t, 0.0, 0.24, 1.0, 0.36));
+        self.commit_dcomp("magnifier anim");
+    }
+}

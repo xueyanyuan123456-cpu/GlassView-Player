@@ -98,6 +98,8 @@ pub const BUILD_ID: &str = match option_env!("GV_BUILD_ID") {
     None => "dev",
 };
 
+#[path = "app_native.rs"]
+mod app_native;
 #[path = "app_morph.rs"]
 mod app_morph;
 const WM_MPV_FRAME: u32 = WM_APP + 1;
@@ -606,9 +608,9 @@ struct App {
     thumb_order: std::collections::VecDeque<PathBuf>,
     thumb_bytes: usize,
     /// build-new 64 animation state.
-    thumb_fade: std::collections::HashMap<PathBuf, Instant>,
-    sort_anim: Option<(Instant, std::collections::HashMap<PathBuf, f32>)>,
-    sort_offsets: std::collections::HashMap<PathBuf, f32>,
+    /// Thumbnails that arrived and still need their fade-in.
+    thumb_fade: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
+    native: app_native::NativeLayers,
     panel_highlight: std::cell::RefCell<Option<Panel>>,
     scroll_ms_override: Option<u32>,
     highlight_hold: std::cell::Cell<bool>,
@@ -1052,6 +1054,20 @@ impl App {
             },
             None => None,
         };
+        // build-new 69: animation layers, created once.
+        let make_layer = |parent: &IDCompositionVisual, name: &'static str| glass::create_panel(
+            &dcomp_device, &factory, &device, parent,
+            ui::Rect::new(0.0, 0.0, 2.0, 2.0), name, log_path.clone(),
+        ).ok().inspect(|panel| panel.set_visible(false));
+        let mut native = app_native::NativeLayers::default();
+        if let Some(content) = &panel_sidebar_content {
+            native.covers.get_mut().extend((0..app_native::COVER_LAYERS)
+                .filter_map(|_| make_layer(&content.visual, "thumb-cover")).map(|p| (p, None)));
+            if let Some(parent) = content.clip_parent() {
+                native.rows.get_mut().extend((0..app_native::ROW_LAYERS)
+                    .filter_map(|_| make_layer(parent, "sort-row")));
+            }
+        }
         // build-new 68: child of the content visual, so it
         // scrolls and clips with the rows at no extra cost.
         let panel_highlight = panel_sidebar_content.as_ref().and_then(|content| {
@@ -1072,6 +1088,9 @@ impl App {
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
         let panel_settings_btn = make_panel("settings-btn", layout.settings_btn);
+        if let Some(button) = &panel_favorite {
+            native.star = (0..3).filter_map(|_| make_layer(&button.visual, "star-layer")).collect();
+        }
         // Settings/F5 are popup windows now (created lazily by
         // ensure_popup), not panels in this visual tree.
         // Created last: create_panel inserts above all siblings
@@ -1248,9 +1267,8 @@ impl App {
             sidebar_row_heights: Vec::new(),
             thumb_order: std::collections::VecDeque::new(),
             thumb_bytes: 0,
-            thumb_fade: std::collections::HashMap::new(),
-            sort_anim: None,
-            sort_offsets: std::collections::HashMap::new(),
+            thumb_fade: Default::default(),
+            native,
             panel_highlight: std::cell::RefCell::new(panel_highlight),
             highlight: std::cell::Cell::new(None),
             scroll_ms_override: None,
@@ -1989,7 +2007,9 @@ impl App {
         self.eof_seen = false;
         self.load_failed = false;
         self.gap_index = None;
-        self.favorite_anim = None;
+        if self.favorite_anim.is_some() {
+            self.finish_star_anim();
+        }
         // build-new 68: same list = animate; new list = snap.
         let same_list = self.playlist.iter().any(|i| same_path(&i.path, &file));
         let was_favorites = self.favorites_mode;
@@ -2504,6 +2524,7 @@ impl App {
     /// Trio+knob hide for the drag; visibility/offset commit
     /// AFTER the merged Present, so the switch is atomic.
     fn sidebar_drag_preview(&mut self) {
+        self.cancel_row_anim();
         // build-new 66: merged host single-owner state machine.
         // Cancel the page slide WITHOUT flipping visibility;
         // this preview hides the trio, shows merged and
@@ -4631,10 +4652,7 @@ impl App {
                 self.float_pop[0].as_ref().map(|p| p.motion.pop_scale()).unwrap_or(1.0),
                 self.float_pop[1].as_ref().map(|p| p.motion.pop_scale()).unwrap_or(1.0),
             ],
-            favorite_anim_t: self.favorite_anim
-                .map(|at| crate::morph::spring_progress(
-                    at.elapsed().as_secs_f32(), 0.35, 0.80).clamp(0.0, 1.0))
-                .unwrap_or(1.0),
+            star_animating: self.favorite_anim.is_some(),
             favorites_mode: self.favorites_mode,
             amf_frc_enabled: self.settings.amf_frc_enabled,
             start_fullscreen: self.settings.start_fullscreen,
@@ -4655,8 +4673,6 @@ impl App {
             magnifier_square: self.settings.magnifier_square,
             magnifier_size: self.settings.magnifier_size,
             magnifier_zoom: self.settings.magnifier_zoom,
-            thumb_fade: &self.thumb_fade,
-            sort_offsets: &self.sort_offsets,
             native_highlight: self.panel_highlight.borrow().is_some(),
             icon_swap_t,
             press_hit,
@@ -4690,6 +4706,7 @@ impl App {
             let _ = self.render_sidebar_page_frame(anim);
         } else {
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+            self.place_thumb_covers();
             if let Some(panel) = &self.panel_sidebar_content {
                 glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
                     self.sidebar_scroll_base, sidebar_overscan(self.scale));
@@ -4908,6 +4925,7 @@ impl App {
             || (self.sidebar_merged_shown && !self.sidebar_settling) { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
+        self.place_thumb_covers();
         if let Some(panel) = &self.panel_sidebar_content {
             glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
                 self.sidebar_scroll_base, sidebar_overscan(self.scale));
@@ -4938,6 +4956,7 @@ impl App {
     /// Pin display=target; rebase the content buffer when the
     /// target leaves the overscan window (or when forced).
     fn sync_sidebar_scroll(&mut self, force_rebase: bool) {
+        self.cancel_row_anim();
         self.sidebar_scroll_anim = None;
         self.sidebar_scroll_display = self.sidebar_scroll;
         let over = sidebar_overscan(self.scale);
@@ -5009,6 +5028,7 @@ impl App {
         if (target - self.sidebar_scroll).abs() < 0.01 && self.sidebar_scroll_anim.is_none() {
             return;
         }
+        self.cancel_row_anim();
         let dir = target - self.sidebar_scroll;
         self.sidebar_scroll = target;
         self.note_sidebar_scroll(dir);
@@ -6050,6 +6070,7 @@ impl App {
         if self.magnifier_enabled && !self.magnifier_closing {
             self.magnifier_closing = true;
             self.magnifier_anim = Some((Instant::now(), false, cur_t));
+            self.animate_magnifier(false, cur_t);
         } else {
             self.magnifier_enabled = true;
             self.magnifier_closing = false;
@@ -6058,6 +6079,7 @@ impl App {
             unsafe { SetCursor(None); }
             self.last_backdrop_capture = None;
             self.sync_magnifier(true);
+            self.animate_magnifier(true, cur_t);
             if self.current_file.is_some() && self.get_property_flag("pause") {
                 self.render_frame_forced();
             }
@@ -6105,11 +6127,10 @@ impl App {
         }
         // Quantize to 4px steps: slider drags then resize the
         // swap chain / shader target in steps, not per pixel.
-        let anim_t = self.magnifier_anim_t();
         let d = (ui::magnifier_diameter(
             self.settings.magnifier_size, self.scale,
             self.width as f32, self.height as f32) / 4.0).round() * 4.0
-            * (0.90 + 0.10 * anim_t);
+            ;
         let (mx, my) = (
             self.last_mouse.0.clamp(0, self.width as i32),
             self.last_mouse.1.clamp(0, self.height as i32),
@@ -6122,7 +6143,6 @@ impl App {
                 resize_err = Some(e.to_string());
             }
             panel.set_offset(rect.x, rect.y);
-            panel.set_opacity(anim_t);
             panel.set_visible(true);
         }
         if let Some(e) = resize_err {
@@ -7226,6 +7246,7 @@ impl App {
     /// build-new 64: cycle sort with FLIP row slide. Capture
     /// visible row tops, reorder, offsets decay in timer.
     fn cycle_sidebar_sort(&mut self) {
+        self.cancel_row_anim();
         // build-new 65: record ALL rows' old tops. 64 recorded
         // only pre-sort visible rows; a full reorder flung them
         // off-screen and incoming rows had no offset, so the
@@ -7246,29 +7267,13 @@ impl App {
         self.sidebar_scroll = scroll;
         self.sidebar_scroll_display = scroll;
         self.sidebar_scroll_base = scroll;
-        // Offsets for post-sort visible rows, clamped to one
-        // screen so incoming rows slide in from the edge.
-        let visible = ui::sidebar_visible_range(
-            self.layout.sidebar, self.sidebar_scroll,
-            &self.sidebar_row_heights, self.scale);
-        let clamp = self.layout.sidebar.h.max(1.0);
-        let mut offsets = std::collections::HashMap::new();
-        for i in visible {
-            if let Some(item) = self.playlist.get(i) {
-                if let Some(old) = old_tops.get(&item.path) {
-                    let dy = (old - ui::sidebar_row_top(&self.sidebar_row_heights, i))
-                        .clamp(-clamp, clamp);
-                    if dy.abs() > 0.5 { offsets.insert(item.path.clone(), dy); }
-                }
-            }
-        }
-        self.sort_offsets = offsets.clone();
-        self.sort_anim = Some((Instant::now(), offsets));
-        self.ensure_spring_tick();
-        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.thumb_window_key = None;
         self.request_thumbs();
-        self.place_highlight(Some(380));
+        // Layers go up (and the list hides) before it redraws.
+        self.highlight.set(None);
+        self.animate_sort(&old_tops);
+        self.redraw_sidebar();
+        self.redraw_scroll_knob();
     }
 
     fn settings_row_activate(&mut self, row: usize) {
@@ -8195,7 +8200,7 @@ impl App {
                             .insert(path.clone(), img.width as f32 / img.height as f32);
                     }
                     self.thumb_bytes += img.bgra.len();
-                    self.thumb_fade.insert(path.clone(), Instant::now());
+                    self.thumb_fade.get_mut().insert(path.clone());
                     self.ensure_spring_tick();
                     unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     self.thumbs.insert(path.clone(), std::sync::Arc::new(ThumbPixels {
@@ -8304,8 +8309,7 @@ impl App {
         }
         self.log(&format!("favorite {} {} count={}", if now { "add" } else { "remove" },
             file.display(), self.favorites.count()));
-        self.favorite_anim = Some(Instant::now());
-        unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+        self.start_star_anim(now);
         if self.favorites_mode {
             let old = self.current_index.or(self.gap_index);
             self.playlist = self.favorites_items();
@@ -8380,6 +8384,7 @@ impl App {
     /// resized to the exact sidebar size so the right-align
     /// offset in draw_sidebar_merged is zero in the capture.
     fn capture_sidebar_content(&mut self) -> Option<(SharedTexture, Vec<[f32; 4]>)> {
+        self.cancel_row_anim();
         let rect = self.layout.sidebar;
         let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
         if let Some(panel) = &mut self.panel_sidebar_merged {
@@ -8574,6 +8579,7 @@ impl App {
     }
 
     fn start_autoscroll(&mut self, x: i32, y: i32) {
+        self.cancel_row_anim();
         self.autoscroll = Some(Autoscroll {
             anchor_x: x as f32, anchor_y: y as f32,
             cur_y: y as f32, last: Instant::now(),
@@ -8703,12 +8709,10 @@ impl App {
 
     fn spring_anims_active(&self) -> bool {
         self.magnifier_anim.is_some()
-            || !self.thumb_fade.is_empty()
-            || self.sort_anim.is_some()
             || matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45)
             || self.pressed_hit != Hit::None
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
-            || matches!(self.favorite_anim, Some(at) if at.elapsed().as_secs_f32() < 0.55)
+            || self.favorite_anim.is_some()
     }
 
     /// One compositor frame of the small spring animations.
@@ -8740,24 +8744,7 @@ impl App {
                 } else {
                     self.sync_magnifier(true);
                 }
-            } else {
-                self.sync_magnifier(true);
             }
-        }
-        if !self.thumb_fade.is_empty() {
-            self.thumb_fade.retain(|_, at| at.elapsed().as_secs_f32() < 0.45);
-            content = true;
-        }
-        if let Some((at, offsets)) = &self.sort_anim {
-            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.38, 0.85);
-            if at.elapsed().as_secs_f32() >= 0.65 {
-                self.sort_anim = None;
-                self.sort_offsets.clear();
-            } else {
-                self.sort_offsets = offsets.iter()
-                    .map(|(k, v)| (k.clone(), v * (1.0 - e))).collect();
-            }
-            content = true;
         }
         if matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45) {
             control = true;
@@ -8768,10 +8755,8 @@ impl App {
             control = true;
             frame = true;
         }
-        if let Some(at) = self.favorite_anim {
-            if at.elapsed().as_secs_f32() >= 0.55 {
-                self.favorite_anim = None;
-            }
+        if self.favorite_anim.is_some() && self.star_anim_done() {
+            self.finish_star_anim();
             control = true;
         }
         if control {

@@ -31,7 +31,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW as D2D1_BMP_NO_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_MAP_OPTIONS_READ,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
@@ -42,6 +43,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, DCompositionCreateDevice2, DCompositionCreateDevice3,
     IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionDevice,
     IDCompositionDevice2, IDCompositionDevice3, IDCompositionRectangleClip,
+    IDCompositionScaleTransform,
     IDCompositionTarget, IDCompositionVisual,
     IDCompositionVisual3,
 };
@@ -116,11 +118,10 @@ pub struct UiSnapshot<'a> {
     /// physical px; None when autoscroll is off. Drawn as a
     /// mask + anchor marker over the list.
     pub autoscroll_anchor: Option<(f32, f32)>,
-    /// Current file is favorited; `favorite_anim_t` 0..=1 is
-    /// the white->yellow star transition progress (1 = settled
-    /// yellow when favorited, 0 = settled white/ink).
+    /// Current file is favorited.
     pub current_favorited: bool,
-    pub favorite_anim_t: f32,
+    /// The star is on its own animation layers right now.
+    pub star_animating: bool,
     /// build-new 37 Apple pop scale per float button [star, gear].
     pub float_scale: [f32; 2],
     /// Sidebar shows the favorites list instead of the folder.
@@ -170,8 +171,6 @@ pub struct UiSnapshot<'a> {
     pub magnifier_size: f64,
     pub magnifier_zoom: f64,
     /// build-new 64 animation inputs.
-    pub thumb_fade: &'a std::collections::HashMap<std::path::PathBuf, std::time::Instant>,
-    pub sort_offsets: &'a std::collections::HashMap<std::path::PathBuf, f32>,
     /// build-new 68: a separate visual draws the playing frame.
     pub native_highlight: bool,
     pub icon_swap_t: f32,
@@ -551,6 +550,25 @@ impl GlassRenderer {
 
     /// Text with a soft dark shadow — legibility floor for white
     /// text on dark glass over bright frames.
+    /// Text meant to be scaled: no pixel snapping, grayscale AA,
+    /// identical at rest and mid-animation.
+    fn text_scalable(&self, s: &str, r: Rect, fmt: &IDWriteTextFormat, c: D2D1_COLOR_F, scale: f32) {
+        let w = wide(s);
+        let off = (1.0 * scale).max(0.5);
+        unsafe {
+            let previous = self.d2d.GetTextAntialiasMode();
+            self.d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            for (dy, col) in [(off, color(0.0, 0.0, 0.0, 0.45)), (0.0, c)] {
+                if let Some(b) = self.brush(col) {
+                    self.d2d.DrawText(&w, fmt, &d2d_rect(Rect::new(r.x, r.y + dy, r.w, r.h)), &b,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                        DWRITE_MEASURING_MODE_NATURAL);
+                }
+            }
+            self.d2d.SetTextAntialiasMode(previous);
+        }
+    }
+
     fn text_shadowed(&self, s: &str, r: Rect, fmt: &IDWriteTextFormat, c: D2D1_COLOR_F, scale: f32) {
         let off = (1.0 * scale).max(0.5);
         self.text(s, Rect::new(r.x, r.y + off, r.w, r.h), fmt, color(0.0, 0.0, 0.0, 0.45));
@@ -1734,8 +1752,7 @@ impl GlassRenderer {
         self.draw_star(
             c.favorites.x + 18.0 * s, btn_cy, 10.0 * s,
             if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
-        self.reset_transform();
-        self.text_shadowed(
+        self.text_scalable(
             "收藏夹",
             Rect::new(c.favorites.x + 30.0 * s, c.favorites.y,
                       c.favorites.w - 34.0 * s, c.favorites.h),
@@ -1743,6 +1760,7 @@ impl GlassRenderer {
             fg,
             s,
         );
+        self.reset_transform();
         if snap.control_autohide {
             let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
             self.fill_circle(cx, cy, 19.0 * s, accent(0.90));
@@ -1883,14 +1901,14 @@ impl GlassRenderer {
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
-        self.reset_transform();
-        self.text_shadowed(
+        self.text_scalable(
             "收藏夹",
             Rect::new(fav_btn.x + 30.0 * s, fav_btn.y, fav_btn.w - 34.0 * s, fav_btn.h),
             &fmt.pill_label,
             fg,
             s,
         );
+        self.reset_transform();
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
@@ -2008,6 +2026,51 @@ impl GlassRenderer {
         self.end(panel);
     }
 
+    /// Thumbnail placeholder, used as the fade-off cover.
+    pub fn draw_cover(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(scale);
+        let r = Rect::new(0.0, 0.0, w, h);
+        self.fill_rounded(r, 9.0 * s, color(0.16, 0.17, 0.20, 1.0));
+        self.fill_rounded(Rect::new(0.0, 0.0, w, h * 0.45), 9.0 * s, white(0.10));
+        self.stroke_rounded(r, 9.0 * s, white(0.16), 1.0 * s);
+        self.end(panel);
+    }
+
+    /// One list row on its own surface (sort slide).
+    pub fn draw_row(&self, panel: &Panel, sidebar: Rect, snap: &UiSnapshot, index: usize) {
+        if !self.begin(panel) {
+            return;
+        }
+        self.draw_sidebar_rows(sidebar, snap, 0.0, 0.0, Some(index));
+        self.end(panel);
+    }
+
+    /// Favorite transition glyphs: 0 yellow, 1 white, 2 ring.
+    pub fn draw_star_layer(&self, panel: &Panel, side: f32, radius: f32, kind: usize) {
+        if !self.begin(panel) {
+            return;
+        }
+        let c = side / 2.0;
+        match kind {
+            0 => self.draw_star(c, c, radius, 1.0),
+            1 => self.draw_star(c, c, radius, 0.0),
+            _ => {
+                let gold = color(1.0, 0.84, 0.10, 0.95);
+                let r = radius * 1.75;
+                self.stroke_rounded(Rect::new(c - r, c - r, r * 2.0, r * 2.0), r, gold, radius * 0.16);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4 + 0.39;
+                    self.fill_circle(c + a.cos() * radius * 2.3, c + a.sin() * radius * 2.3,
+                        radius * 0.15, gold);
+                }
+            }
+        }
+        self.end(panel);
+    }
+
     /// build-new 68: the playing-row frame, drawn once into its
     /// own surface; movement is a compositor offset animation.
     pub fn draw_highlight(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
@@ -2024,6 +2087,13 @@ impl GlassRenderer {
     fn draw_sidebar_content_inner(
         &self, sidebar: Rect, snap: &UiSnapshot,
         base_scroll: f32, overscan: f32,
+    ) {
+        self.draw_sidebar_rows(sidebar, snap, base_scroll, overscan, None);
+    }
+
+    fn draw_sidebar_rows(
+        &self, sidebar: Rect, snap: &UiSnapshot,
+        base_scroll: f32, overscan: f32, only: Option<usize>,
     ) {
         let Some(fmt) = self.formats(snap.scale) else { return };
         let s = ui::sane_scale(snap.scale);
@@ -2042,6 +2112,7 @@ impl GlassRenderer {
             snap.sidebar_row_heights,
             s,
         );
+        let visible = match only { Some(i) => i..i + 1, None => visible };
         for i in visible {
             let item = &snap.playlist[i];
             let item_h = snap.sidebar_row_heights.get(i).copied().unwrap_or_else(|| {
@@ -2054,8 +2125,9 @@ impl GlassRenderer {
                     s,
                 )
             });
-            let y = overscan + ui::sidebar_row_top(snap.sidebar_row_heights, i) - base_scroll
-                + snap.sort_offsets.get(&item.path).copied().unwrap_or(0.0);
+            let y = if only.is_some() { 0.0 } else {
+                overscan + ui::sidebar_row_top(snap.sidebar_row_heights, i) - base_scroll
+            };
             // Right gutter reserved for the scrollbar thumb.
             let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
@@ -2088,20 +2160,13 @@ impl GlassRenderer {
             if item.url.is_some() {
                 // fall through to text only
             } else {
-            let fade = snap.thumb_fade.get(&item.path)
-                .map(|at| crate::morph::spring_progress(
-                    at.elapsed().as_secs_f32(), 0.30, 0.90).clamp(0.0, 1.0))
-                .unwrap_or(1.0);
-            if fade < 1.0 {
-                self.fill_rounded(thumb, 9.0 * s, color(0.16, 0.17, 0.20, 0.65));
-            }
             let drew_thumb = snap
                 .thumbs
                 .get(&item.path)
-                .map(|px| self.draw_thumb_bitmap_alpha(&item.path, px, thumb, 9.0 * s, fade))
+                .map(|px| self.draw_thumb_bitmap_alpha(&item.path, px, thumb, 9.0 * s, 1.0))
                 .unwrap_or(false);
             if !drew_thumb {
-                self.fill_rounded(thumb, 9.0 * s, color(0.16, 0.17, 0.20, 0.65));
+                self.fill_rounded(thumb, 9.0 * s, color(0.16, 0.17, 0.20, 1.0));
                 self.fill_rounded(
                     Rect::new(thumb.x, thumb.y, thumb.w, thumb.h * 0.45),
                     9.0 * s,
@@ -2274,7 +2339,7 @@ impl GlassRenderer {
 
     /// Floating favorite button: dark-glass circle + star.
     /// Hover/press feedback is immediate; the star color/pop
-    /// transition is driven by `favorite_anim_t` from the app
+    /// transition runs on separate compositor layers from the app
     /// timer at display rate.
     pub fn draw_favorite_button(&self, panel: &Panel, rect: Rect, snap: &UiSnapshot) {
         if !self.begin(panel) {
@@ -2295,21 +2360,13 @@ impl GlassRenderer {
         if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
-        let t = if snap.current_favorited {
-            snap.favorite_anim_t
-        } else {
-            1.0 - snap.favorite_anim_t
-        };
-        // Pop: radius swells mid-transition when favoriting.
-        let pop = if snap.current_favorited {
-            1.0 + 0.28 * (std::f32::consts::PI * snap.favorite_anim_t.clamp(0.0, 1.0)).sin()
-        } else {
-            1.0
-        };
-        // Star scales with the (user-resizable) button edge.
-        // Optical size: solid star reads larger than the gear
-        // at equal bounds; 11.5 vs gear 12.5 balances weight.
-        self.draw_star(ox + rect.w / 2.0, oy + rect.h / 2.0, rect.w * (11.5 / 46.0) * pop * k, t);
+        if !snap.star_animating {
+            // Star scales with the (user-resizable) button edge.
+            // Optical size: solid star reads larger than the gear
+            // at equal bounds; 11.5 vs gear 12.5 balances weight.
+            self.draw_star(ox + rect.w / 2.0, oy + rect.h / 2.0, rect.w * (11.5 / 46.0) * k,
+                if snap.current_favorited { 1.0 } else { 0.0 });
+        }
     }
 
     /// Floating settings (gear) button (build-new 24): same
@@ -3007,6 +3064,65 @@ impl DcompDevice {
         }
     }
 
+    fn create_scale_transform(&self) -> windows::core::Result<IDCompositionScaleTransform> {
+        unsafe {
+            match self {
+                Self::Modern { device, .. } => device.CreateScaleTransform(),
+                Self::Legacy(device) => device.CreateScaleTransform(),
+            }
+        }
+    }
+
+    /// Piecewise cubic (Catmull-Rom) through (seconds, value).
+    fn keyframes(&self, keys: &[(f32, f32)]) -> windows::core::Result<IDCompositionAnimation> {
+        let anim = self.create_animation()?;
+        let slope = |i: usize| -> f32 {
+            if i == 0 || i + 1 >= keys.len() { return 0.0; }
+            let (a, b, c) = (keys[i - 1], keys[i], keys[i + 1]);
+            if a.1 == b.1 || b.1 == c.1 { 0.0 } else { (c.1 - a.1) / (c.0 - a.0) }
+        };
+        for i in 0..keys.len().saturating_sub(1) {
+            let (t0, v0) = keys[i];
+            let (t1, v1) = keys[i + 1];
+            let h = t1 - t0;
+            if h <= 0.0 { continue; }
+            let delta = (v1 - v0) / h;
+            let (m0, m1) = if keys.len() == 2 { (delta, delta) } else { (slope(i), slope(i + 1)) };
+            let quad = (3.0 * delta - 2.0 * m0 - m1) / h;
+            let cubic = (m0 + m1 - 2.0 * delta) / (h * h);
+            unsafe { anim.AddCubic(t0 as f64, v0, m0, quad, cubic)?; }
+        }
+        let last = keys.last().copied().unwrap_or((0.0, 0.0));
+        unsafe { anim.End(last.0 as f64, last.1)?; }
+        Ok(anim)
+    }
+
+    pub fn animate_scale(&self, visual: &IDCompositionVisual, cx: f32, cy: f32,
+                         keys: &[(f32, f32)]) -> windows::core::Result<()> {
+        let anim = self.keyframes(keys)?;
+        let transform = self.create_scale_transform()?;
+        unsafe {
+            transform.SetCenterX2(cx)?;
+            transform.SetCenterY2(cy)?;
+            transform.SetScaleX(&anim)?;
+            transform.SetScaleY(&anim)?;
+            visual.SetTransform(&transform)
+        }
+    }
+
+    pub fn animate_offset_y(&self, visual: &IDCompositionVisual, keys: &[(f32, f32)])
+        -> windows::core::Result<()> {
+        let anim = self.keyframes(keys)?;
+        unsafe { visual.SetOffsetY(&anim) }
+    }
+
+    pub fn animate_opacity(&self, visual: &IDCompositionVisual, keys: &[(f32, f32)])
+        -> windows::core::Result<()> {
+        let anim = self.keyframes(keys)?;
+        let visual: IDCompositionVisual3 = visual.cast()?;
+        unsafe { visual.SetOpacity(&anim) }
+    }
+
     pub fn commit(&self) -> windows::core::Result<()> {
         unsafe {
             match self {
@@ -3271,6 +3387,7 @@ impl Panel {
     }
 
     pub fn chain_w(&self) -> f32 { self.chain_w }
+    pub fn clip_parent(&self) -> Option<&IDCompositionVisual> { self.parent.as_ref() }
     /// Log a DComp failure once per kind per panel. Silent
     /// failure here is what made ghost panels undiagnosable:
     /// logic closed, pixels stayed, nothing in the log.
