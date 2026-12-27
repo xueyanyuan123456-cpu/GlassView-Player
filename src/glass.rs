@@ -31,8 +31,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW as D2D1_BMP_NO_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_MAP_OPTIONS_READ,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_ELLIPSE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
@@ -264,7 +264,6 @@ struct TextFormats {
     settings_label: IDWriteTextFormat,
     menu_label: IDWriteTextFormat,
     menu_hint: IDWriteTextFormat,
-    pill_label: IDWriteTextFormat,
 }
 
 struct Backdrop {
@@ -473,7 +472,6 @@ impl GlassRenderer {
                 // build-new 40: menu labels 14.5 semibold (user).
                 menu_label: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
                 menu_hint: make(13.0, DWRITE_FONT_WEIGHT_BOLD, false, true)?,
-                pill_label: make(13.0, DWRITE_FONT_WEIGHT_BOLD, true, false)?,
             })
         }
     }
@@ -550,25 +548,6 @@ impl GlassRenderer {
 
     /// Text with a soft dark shadow — legibility floor for white
     /// text on dark glass over bright frames.
-    /// Text meant to be scaled: no pixel snapping, grayscale AA,
-    /// identical at rest and mid-animation.
-    fn text_scalable(&self, s: &str, r: Rect, fmt: &IDWriteTextFormat, c: D2D1_COLOR_F, scale: f32) {
-        let w = wide(s);
-        let off = (1.0 * scale).max(0.5);
-        unsafe {
-            let previous = self.d2d.GetTextAntialiasMode();
-            self.d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            for (dy, col) in [(off, color(0.0, 0.0, 0.0, 0.45)), (0.0, c)] {
-                if let Some(b) = self.brush(col) {
-                    self.d2d.DrawText(&w, fmt, &d2d_rect(Rect::new(r.x, r.y + dy, r.w, r.h)), &b,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
-                        DWRITE_MEASURING_MODE_NATURAL);
-                }
-            }
-            self.d2d.SetTextAntialiasMode(previous);
-        }
-    }
-
     fn text_shadowed(&self, s: &str, r: Rect, fmt: &IDWriteTextFormat, c: D2D1_COLOR_F, scale: f32) {
         let off = (1.0 * scale).max(0.5);
         self.text(s, Rect::new(r.x, r.y + off, r.w, r.h), fmt, color(0.0, 0.0, 0.0, 0.45));
@@ -1752,15 +1731,14 @@ impl GlassRenderer {
         self.draw_star(
             c.favorites.x + 18.0 * s, btn_cy, 10.0 * s,
             if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
-        self.text_scalable(
-            "收藏夹",
-            Rect::new(c.favorites.x + 30.0 * s, c.favorites.y,
-                      c.favorites.w - 34.0 * s, c.favorites.h),
-            &fmt.pill_label,
-            fg,
-            s,
-        );
         self.reset_transform();
+        {
+            let label = Rect::new(c.favorites.x + 29.0 * s, c.favorites.y, c.favorites.w - 31.0 * s, c.favorites.h);
+            self.hover_icon(label.x + label.w / 2.0, label.y + label.h / 2.0,
+                snap.level(Hit::ControlFavorites), s, self.press_k(snap, Hit::ControlFavorites), &|fg| {
+                    self.text("Saved", label, &fmt.center, fg);
+                });
+        }
         if snap.control_autohide {
             let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
             self.fill_circle(cx, cy, 19.0 * s, accent(0.90));
@@ -1901,14 +1879,14 @@ impl GlassRenderer {
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
-        self.text_scalable(
-            "收藏夹",
-            Rect::new(fav_btn.x + 30.0 * s, fav_btn.y, fav_btn.w - 34.0 * s, fav_btn.h),
-            &fmt.pill_label,
-            fg,
-            s,
-        );
         self.reset_transform();
+        {
+            let label = Rect::new(fav_btn.x + 29.0 * s, fav_btn.y, fav_btn.w - 31.0 * s, fav_btn.h);
+            self.hover_icon(label.x + label.w / 2.0, label.y + label.h / 2.0,
+                snap.level(Hit::SidebarFavorites), s, self.press_k(snap, Hit::SidebarFavorites), &|fg| {
+                    self.text("Saved", label, &fmt.center, fg);
+                });
+        }
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);

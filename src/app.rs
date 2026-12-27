@@ -2010,6 +2010,7 @@ impl App {
         if self.favorite_anim.is_some() {
             self.finish_star_anim();
         }
+        self.cancel_row_anim();
         // build-new 68: same list = animate; new list = snap.
         let same_list = self.playlist.iter().any(|i| same_path(&i.path, &file));
         let was_favorites = self.favorites_mode;
@@ -2696,6 +2697,7 @@ impl App {
     }
 
     fn relayout(&mut self) {
+        self.cancel_row_anim();
         // build-new 63: relayout supersedes the page slide;
         // trio redraw below lands the logical page.
         self.stop_sidebar_page_anim(false);
@@ -4956,7 +4958,6 @@ impl App {
     /// Pin display=target; rebase the content buffer when the
     /// target leaves the overscan window (or when forced).
     fn sync_sidebar_scroll(&mut self, force_rebase: bool) {
-        self.cancel_row_anim();
         self.sidebar_scroll_anim = None;
         self.sidebar_scroll_display = self.sidebar_scroll;
         let over = sidebar_overscan(self.scale);
@@ -7271,8 +7272,10 @@ impl App {
         self.request_thumbs();
         // Layers go up (and the list hides) before it redraws.
         self.highlight.set(None);
+        self.sidebar_scroll_anim = None;
         self.animate_sort(&old_tops);
         self.redraw_sidebar();
+        self.set_content_offset();
         self.redraw_scroll_knob();
     }
 
@@ -8286,6 +8289,7 @@ impl App {
     }
 
     fn toggle_favorite_current(&mut self) {
+        self.cancel_row_anim();
         if self.live_mode { return; } // channels cannot be favorited
         let Some(file) = self.current_file.clone() else { return };
         // What the star currently shows decides the intent; then
@@ -8347,6 +8351,7 @@ impl App {
     /// scroll presentation + redraws (hard cut); the page
     /// slide passes false and lands visuals at settle.
     fn apply_favorites_mode(&mut self, target: bool, visual: bool) {
+        self.cancel_row_anim();
         self.favorites_mode = target;
         self.playlist = if target {
             self.favorites_items()
