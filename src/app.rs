@@ -364,6 +364,10 @@ struct App {
     /// build-new 61: latest drag width awaiting the next
     /// DwmFlush frame; mouse moves only record, tick renders.
     sidebar_drag_pending: Option<u32>,
+    /// build-new 66: true while drag settle/cancel relayouts
+    /// the hidden trio; merged stays the visible owner until
+    /// the atomic flip, so no commit can show both.
+    sidebar_settling: bool,
     sidebar_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     /// Live rewind window tracking (build-new 61).
     live_start_pos: std::cell::Cell<Option<f64>>,
@@ -1112,6 +1116,7 @@ impl App {
             sidebar_root,
             sidebar_drag_base: None,
             sidebar_drag_pending: None,
+            sidebar_settling: false,
             sidebar_tick: None,
             live_start_pos: std::cell::Cell::new(None),
             live_edge_pos: std::cell::Cell::new(0.0),
@@ -2411,7 +2416,13 @@ impl App {
     /// Trio+knob hide for the drag; visibility/offset commit
     /// AFTER the merged Present, so the switch is atomic.
     fn sidebar_drag_preview(&mut self) {
-        self.stop_sidebar_page_anim(false);
+        // build-new 66: merged host single-owner state machine.
+        // Cancel the page slide WITHOUT flipping visibility;
+        // this preview hides the trio, shows merged and
+        // commits once, so DWM never sees both sidebars.
+        if let Some(anim) = self.sidebar_page_anim.take() {
+            anim.running.store(false, Ordering::Release);
+        }
         let _ = *self.sidebar_drag_base.get_or_insert(
             (self.layout.sidebar.w, self.settings.sidebar_width_px));
         self.layout.sidebar = ui::compute_layout(
@@ -2490,7 +2501,9 @@ impl App {
         }
         if self.sidebar_drag_base.take().is_some() {
             self.save_settings();
+            self.sidebar_settling = true;
             self.relayout();
+            self.sidebar_settling = false;
             if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
             }
@@ -2506,7 +2519,9 @@ impl App {
         self.sidebar_drag_pending = None;
         if let Some((_, base_px)) = self.sidebar_drag_base.take() {
             self.settings.sidebar_width_px = base_px;
+            self.sidebar_settling = true;
             self.relayout();
+            self.sidebar_settling = false;
             if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
             }
@@ -2582,6 +2597,14 @@ impl App {
                 panel.set_visible(false);
             }
             self.set_sidebar_layers_visible(true);
+        }
+        // build-new 66: outside drag/page/settle the merged
+        // host is idle: hidden, offset pinned to zero.
+        if !self.sidebar_settling {
+            if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
+                panel.set_offset(0.0, 0.0);
+            }
         }
         // build-new 27: shared textures are size-bound.
         self.cancel_dust();
@@ -4691,7 +4714,8 @@ impl App {
     }
 
     fn redraw_sidebar_frame(&self) {
-        if self.sidebar_page_anim.is_some() { return; }
+        if self.sidebar_page_anim.is_some()
+            || self.sidebar_drag_base.is_some() { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
@@ -4711,6 +4735,11 @@ impl App {
     /// Draw the knob; move it only when no compositor
     /// animation owns its position.
     fn redraw_scroll_knob(&self) {
+        // build-new 66: merged host owns the knob during
+        // drag/page/settle; never force the trio knob visible.
+        if self.sidebar_page_anim.is_some()
+            || self.sidebar_drag_base.is_some()
+            || self.sidebar_settling { return; }
         let Some(glass) = &self.glass else { return };
         let mut slot = self.panel_scroll_knob.borrow_mut();
         let Some(panel) = slot.as_mut() else { return };
@@ -4742,7 +4771,8 @@ impl App {
     }
 
     fn redraw_sidebar_content(&self) {
-        if self.sidebar_page_anim.is_some() { return; }
+        if self.sidebar_page_anim.is_some()
+            || self.sidebar_drag_base.is_some() { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar_content {
@@ -4928,6 +4958,16 @@ impl App {
         if let Some(panel) = &self.panel_window { panel.set_offset(0.0, 0.0); }
         if let Some(panel) = &self.panel_sidebar_backdrop { panel.set_offset(0.0, 0.0); }
         if let Some(panel) = &self.panel_sidebar { panel.set_offset(0.0, 0.0); }
+        // build-new 66: idle merged host pinned hidden at
+        // (0,0) on every commit; drag/page/settle own it.
+        if self.sidebar_drag_base.is_none()
+            && self.sidebar_page_anim.is_none()
+            && !self.sidebar_settling {
+            if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
+                panel.set_offset(0.0, 0.0);
+            }
+        }
         self.commit_dcomp("apply panel offsets");
     }
 
@@ -5893,7 +5933,9 @@ impl App {
 
     fn magnifier_anim_t(&self) -> f32 {
         match self.magnifier_anim {
-            None => if self.magnifier_closing { 0.0 } else { 1.0 },
+            // build-new 66: fully closed is 0, not 1; the old
+            // check made opening animate 1.0 -> 1.0 (invisible).
+            None => if self.magnifier_enabled && !self.magnifier_closing { 1.0 } else { 0.0 },
             Some((at, opening, from)) => {
                 let e = crate::morph::spring_progress(
                     at.elapsed().as_secs_f32(), 0.32, 0.85);
@@ -8244,7 +8286,10 @@ impl App {
         if let Some(anim) = self.sidebar_page_anim.take() {
             anim.running.store(false, Ordering::Release);
             if settle {
+                // Merged stays sole visible owner until flip.
+                self.sidebar_settling = true;
                 self.sync_sidebar_scroll(true);
+                self.sidebar_settling = false;
                 if let Some(panel) = &self.panel_sidebar_merged {
                     panel.set_visible(false);
                 }
@@ -8253,7 +8298,12 @@ impl App {
                 self.redraw_scroll_knob();
             } else if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
+                panel.set_offset(0.0, 0.0);
                 self.set_sidebar_layers_visible(true);
+                // build-new 66: flip + commit together; an
+                // uncommitted flip let a later commit show
+                // trio and merged side by side.
+                self.commit_dcomp("sidebar page cancel");
             }
         }
     }

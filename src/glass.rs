@@ -1034,21 +1034,17 @@ impl GlassRenderer {
         self.button_bg_dark(r, hit, snap);
         let t = snap.level(hit);
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        // build-new 66: press scale is multiplied INTO
+        // hover_icon's transform; setting it here was
+        // overwritten by hover_icon's own SetTransform,
+        // so prev/next, eye, sidebar, fullscreen never
+        // actually bounced.
         let k = if snap.press_hit == hit { snap.press_scale } else { 1.0 };
-        if (k - 1.0).abs() > 0.001 {
-            unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
-                M11: k, M12: 0.0, M21: 0.0, M22: k,
-                M31: cx * (1.0 - k), M32: cy * (1.0 - k) }); }
-            self.hover_icon(cx, cy, t, s, draw);
-            unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
-                M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }); }
-        } else {
-            self.hover_icon(cx, cy, t, s, draw);
-        }
+        self.hover_icon(cx, cy, t, s, k, draw);
     }
 
-    fn hover_icon(&self, cx: f32, cy: f32, t: f32, s: f32, draw: &dyn Fn(D2D1_COLOR_F)) {
-        let k = 1.0 + 0.10 * t;
+    fn hover_icon(&self, cx: f32, cy: f32, t: f32, s: f32, press_k: f32, draw: &dyn Fn(D2D1_COLOR_F)) {
+        let k = (1.0 + 0.10 * t) * press_k;
         let place = |dx: f32, dy: f32| unsafe {
             self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
                 M11: k, M12: 0.0, M21: 0.0, M22: k,
@@ -1766,7 +1762,7 @@ impl GlassRenderer {
                 self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
                 self.reset_transform();
             } else {
-                self.hover_icon(cx, cy, snap.level(Hit::Speed), s, &|fg| {
+                self.hover_icon(cx, cy, snap.level(Hit::Speed), s, 1.0, &|fg| {
                     self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
                 });
             }
@@ -2864,7 +2860,7 @@ impl GlassRenderer {
             // Glyphs white on dark glass (plugin window controls).
             let g = 5.5 * s;
             let lw = 1.7 * s;
-            self.hover_icon(cx, cy, t, s, &|fg| {
+            self.hover_icon(cx, cy, t, s, 1.0, &|fg| {
             match hit {
                 Hit::WinMin => {
                     self.line(cx - g, cy, cx + g, cy, fg, lw);
