@@ -52,6 +52,8 @@ struct Job {
     duration: f32,
     /// false = dissolve (close), true = assemble (open, reverse).
     reverse: bool,
+    /// build-new 82: minimum particle cell px (star uses 4).
+    cell_min: f32,
     generation: u64,
     shown: Sender<bool>,
     /// build-new 34 hosted mode: composition swap chain
@@ -123,7 +125,7 @@ impl Dust {
     /// without a gap. False: fall back to the normal fade.
     pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32, radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
         let Some(pixels) = capture(rect) else { release_host(host); return false };
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, false, host)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, false, 2.0, host)
     }
 
     /// Assemble (open) from a screen capture of the rect
@@ -134,7 +136,7 @@ impl Dust {
     pub fn play_reverse(&self, rect: (i32, i32, i32, i32), scale: f32,
                         radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
         let Some(pixels) = capture(rect) else { release_host(host); return false };
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, host)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, 2.0, host)
     }
 
     /// Caller supplies premultiplied BGRA pixels rendered
@@ -144,13 +146,13 @@ impl Dust {
     /// once the first frame is on screen.
     pub fn play_pixels(&self, pixels: Vec<u8>, rect: (i32, i32, i32, i32),
                        scale: f32, radius: f32, duration: f32, reverse: bool,
-                       host: Option<(usize, u64)>) -> bool {
+                       cell_min: f32, host: Option<(usize, u64)>) -> bool {
         let (_, _, w, h) = rect;
         if w < 1 || h < 1 || pixels.len() != (w * h * 4) as usize {
             release_host(host);
             return false;
         }
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, reverse, host)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, reverse, cell_min, host)
     }
 
 
@@ -169,12 +171,12 @@ impl Dust {
             return false;
         }
         self.submit(Source::Live { handles, published },
-                    rect, scale, radius, duration, reverse, host)
+                    rect, scale, radius, duration, reverse, 2.0, host)
     }
 
     fn submit(&self, source: Source, rect: (i32, i32, i32, i32),
               scale: f32, radius: f32, duration: f32, reverse: bool,
-              host: Option<(usize, u64)>) -> bool {
+              cell_min: f32, host: Option<(usize, u64)>) -> bool {
         let duration = if duration.is_finite() {
             duration.clamp(0.3, 2.0)
         } else {
@@ -187,7 +189,7 @@ impl Dust {
         // Full queue = superseded toggle: cancel current, fail fast
         // to the normal animation.
         if let Err(e) = self.jobs.try_send(Job {
-            source, rect, scale, radius, duration, reverse, generation, shown, host,
+            source, rect, scale, radius, duration, reverse, cell_min, generation, shown, host,
         }) {
             let job = match e {
                 TrySendError::Full(j) | TrySendError::Disconnected(j) => j,
@@ -477,7 +479,7 @@ impl Gpu {
                 }
             };
 
-            let cell = ((w * h) as f32 / MAX_PARTICLES).sqrt().ceil().max(2.0);
+            let cell = ((w * h) as f32 / MAX_PARTICLES).sqrt().ceil().max(job.cell_min.max(1.0));
             let columns = (w as f32 / cell).ceil();
             let count = columns as u32 * (h as f32 / cell).ceil() as u32;
             let mut params = Params {

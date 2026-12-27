@@ -65,8 +65,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
-    ScreenToClient, UpdateWindow, ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
+    ClientToScreen, EnumDisplaySettingsW, GetMonitorInfoW, GetStockObject, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient, UpdateWindow, ValidateRect, BLACK_BRUSH, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HBRUSH, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Com::{
@@ -2686,6 +2687,23 @@ impl App {
         self.render_frame_inner(true, false);
     }
 
+    /// build-new 82: Present one dark frame before the window
+    /// is first shown, so DWM never composites the transparent
+    /// video swap chain over the HWND background (white flash).
+    fn present_dark_frame(&mut self) {
+        if let Ok(tex) = unsafe { self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) } {
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            if unsafe { self.device.CreateRenderTargetView(&tex, None, Some(&mut rtv)) }.is_ok() {
+                if let Some(rtv) = rtv {
+                    unsafe {
+                        self.context.ClearRenderTargetView(&rtv, &[0.05, 0.05, 0.07, 1.0]);
+                        let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+                    }
+                }
+            }
+        }
+    }
+
     /// build-new 32: forced render + unconditional backdrop
     /// capture, without the post-capture panel redraw. Used
     /// before opening menu/settings while paused: no glass
@@ -3924,6 +3942,12 @@ impl App {
     /// retry on failure (pixels cloned only when hosted).
     fn dust_play_pixels(&mut self, pixels: Vec<u8>, rect: ui::Rect,
                         radius: f32, duration: f32, reverse: bool) -> bool {
+        self.dust_play_pixels_cell(pixels, rect, radius, duration, reverse, 2.0)
+    }
+
+    fn dust_play_pixels_cell(&mut self, pixels: Vec<u8>, rect: ui::Rect,
+                        radius: f32, duration: f32, reverse: bool,
+                        cell_min: f32) -> bool {
         let mut origin = windows::Win32::Foundation::POINT {
             x: rect.x.round() as i32, y: rect.y.round() as i32,
         };
@@ -3935,13 +3959,13 @@ impl App {
         let log = self.paths.logs.join("app.log");
         let ok = self.dust
             .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
-            .play_pixels(pixels, screen, self.scale, radius, duration, reverse, host);
+            .play_pixels(pixels, screen, self.scale, radius, duration, reverse, cell_min, host);
         if ok { return true; }
         self.unmount_dust_host();
         match retry {
             Some(pixels) => self.dust
                 .get_or_insert_with(|| crate::dust::Dust::start(log))
-                .play_pixels(pixels, screen, self.scale, radius, duration, reverse, None),
+                .play_pixels(pixels, screen, self.scale, radius, duration, reverse, cell_min, None),
             None => false,
         }
     }
@@ -9847,6 +9871,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             info.ptMinTrackSize.y = (360.0 * app.scale).round() as i32;
             LRESULT(0)
         }
+        WM_ERASEBKGND => LRESULT(1), // build-new 82: DComp owns pixels
         WM_PAINT | WM_MPV_FRAME => {
             if msg == WM_MPV_FRAME {
                 // Clear before rendering: a frame signalled during
@@ -10476,6 +10501,8 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             hInstance: instance,
             hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            // build-new 82: black class brush, never white flash
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -10490,6 +10517,7 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
             lpfnWndProc: Some(popup_wnd_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             lpszClassName: PCWSTR(menu_class.as_ptr()),
             ..Default::default()
         };
@@ -10543,6 +10571,7 @@ pub fn run(paths: PortablePaths, settings: Settings, file: Option<PathBuf>) -> i
         }
         app.apply_panel_offsets();
         app.redraw_ui();
+        app.present_dark_frame(); // build-new 82: no white flash
         app.show_ui(); // visible at startup; starts the auto-hide timer
         let start_fullscreen = app.settings.start_fullscreen;
         let app_ptr = Box::into_raw(app);

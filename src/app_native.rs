@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) const COVER_LAYERS: usize = 12;
 pub(super) const ROW_LAYERS: usize = 32;
-const STAR_SECONDS: f32 = 0.75;
+const STAR_SECONDS: f32 = 1.05; // build-new 82: covers 1s dust dissolve
 
 #[derive(Default)]
 pub(super) struct NativeLayers {
@@ -105,8 +105,8 @@ impl App {
             let captured = glass.take_capture();
             let dust_rect = ui::Rect::new(rect.x + ox, rect.y + oy, side, side);
             let dissolved = match captured {
-                Some((_w, _h, pixels)) => self.dust_play_pixels(
-                    pixels, dust_rect, side / 2.0, 0.6, false),
+                Some((_w, _h, pixels)) => self.dust_play_pixels_cell(
+                    pixels, dust_rect, side / 2.0, 1.0, false, 4.0),
                 None => false,
             };
             if dissolved {

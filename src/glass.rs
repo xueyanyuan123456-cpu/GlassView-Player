@@ -2083,7 +2083,7 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(scale);
         let r = Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0));
-        self.fill_rounded(r, 14.0 * s, white(0.10));
+        // build-new 82: no fill, rim only (thumbnail not washed)
         self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
         self.end(panel);
     }
@@ -2104,17 +2104,14 @@ impl GlassRenderer {
         match part {
             0 => {
                 let r = Rect::new(1.0, 1.0, iw, (cap * 2.0 - 2.0).max(0.0));
-                self.fill_rounded(r, 14.0 * s, white(0.10));
                 self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
             }
             2 => {
                 let r = Rect::new(1.0, 1.0 - cap, iw, (cap * 2.0 - 2.0).max(0.0));
-                self.fill_rounded(r, 14.0 * s, white(0.10));
                 self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
             }
             _ => {
                 let uh = panel.rect.h.max(1.0);
-                self.fill_rect(Rect::new(1.0, 0.0, iw, uh), white(0.10));
                 self.line(1.0, 0.0, 1.0, uh, white(0.55), 1.2 * s);
                 self.line(w - 1.0, 0.0, w - 1.0, uh, white(0.55), 1.2 * s);
             }
@@ -2238,7 +2235,7 @@ impl GlassRenderer {
                 // layer and slid by the compositor, so sampled
                 // pixels bake in and smear against the video
                 // while scrolling (41 glass frame looked stuck).
-                self.fill_rounded(row, 14.0 * s, white(0.12));
+                // build-new 82: baked highlight rim only, no fill
                 self.stroke_rounded(row, 14.0 * s, white(0.45), 1.0 * s);
             } else if !is_current && snap.hover == Hit::SidebarItem(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
