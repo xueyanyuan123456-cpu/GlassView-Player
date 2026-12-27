@@ -112,6 +112,10 @@ const WM_FLOAT_TICK: u32 = WM_APP + 6;
 const WM_SIDEBAR_TICK: u32 = WM_APP + 7;
 /// build-new 63: sidebar favorites/folder page spring tick.
 const WM_SIDEBAR_PAGE_TICK: u32 = WM_APP + 8;
+/// build-new 65: spring tick for 64's small animations
+/// (magnifier/thumb/sort/highlight/icon/press/favorite),
+/// DwmFlush 240 Hz like morph/page/float, not WM_TIMER.
+const WM_SPRING_TICK: u32 = WM_APP + 9;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -372,7 +376,8 @@ struct App {
     panel_magnifier: Option<Panel>,
     magnifier_enabled: bool,
     /// build-new 64: magnifier fade/scale (started, opening).
-    magnifier_anim: Option<(Instant, bool)>,
+    magnifier_anim: Option<(Instant, bool, f32)>,
+    spring_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     magnifier_closing: bool,
     magnifier_rect: ui::Rect,
     last_magnifier_draw: Option<Instant>,
@@ -1094,6 +1099,7 @@ impl App {
             panel_magnifier,
             magnifier_enabled: false,
             magnifier_anim: None,
+            spring_tick: None,
             magnifier_closing: false,
             magnifier_rect: ui::Rect::new(0.0, 0.0, mag_d, mag_d),
             last_magnifier_draw: None,
@@ -4420,10 +4426,11 @@ impl App {
             None => { self.icon_state.set(Some((paused_now, Instant::now() - std::time::Duration::from_secs(1)))); 1.0 }
             Some((prev, _at)) if prev != paused_now => {
                 self.icon_state.set(Some((paused_now, Instant::now())));
-                unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                self.kick_spring_tick();
                 0.0
             }
-            Some((_, at)) => (at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0),
+            Some((_, at)) => crate::morph::spring_progress(
+                at.elapsed().as_secs_f32(), 0.28, 0.82).clamp(0.0, 1.0),
         };
         let highlight = match self.current_index {
             Some(idx) if idx < self.sidebar_row_heights.len() => {
@@ -4437,19 +4444,17 @@ impl App {
                             // is impossible post-change; stored top
                             // of prev index is kept in from_top when
                             // settled, else current interpolated).
-                            let cur = if at.elapsed().as_secs_f32() < 0.28 {
-                                let u = (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
-                                let e = 1.0 - (1.0 - u).powi(3);
+                            let cur = if at.elapsed().as_secs_f32() < 0.55 {
+                                let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.35, 0.85);
                                 from_top + (ui::sidebar_row_top(&self.sidebar_row_heights, prev_idx.min(self.sidebar_row_heights.len().saturating_sub(1))) - from_top) * e
                             } else {
                                 ui::sidebar_row_top(&self.sidebar_row_heights, prev_idx.min(self.sidebar_row_heights.len().saturating_sub(1)))
                             };
                             self.highlight_state.set(Some((idx, Instant::now(), cur)));
-                            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+                            self.kick_spring_tick();
                             Some((cur, hh))
-                        } else if at.elapsed().as_secs_f32() < 0.28 {
-                            let u = (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
-                            let e = 1.0 - (1.0 - u).powi(3);
+                        } else if at.elapsed().as_secs_f32() < 0.55 {
+                            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.35, 0.85);
                             Some((from_top + (top - from_top) * e, hh))
                         } else {
                             self.highlight_state.set(Some((idx, at, top)));
@@ -4461,12 +4466,13 @@ impl App {
             _ => { self.highlight_state.set(None); None }
         };
         let (press_hit, press_scale) = if self.pressed_hit != Hit::None {
-            let u = self.pressed_at.map(|at| (at.elapsed().as_secs_f32() / 0.12).clamp(0.0, 1.0)).unwrap_or(1.0);
-            (self.pressed_hit, 1.0 - 0.08 * (1.0 - (1.0 - u).powi(3)))
+            let e = self.pressed_at.map(|at| crate::morph::spring_progress(
+                at.elapsed().as_secs_f32(), 0.22, 0.90)).unwrap_or(1.0);
+            (self.pressed_hit, 1.0 - 0.08 * e.clamp(0.0, 1.0))
         } else if let Some(at) = self.released_at {
-            let u = (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
-            let f = 1.0 + 2.70158 * (u - 1.0).powi(3) + 1.70158 * (u - 1.0).powi(2);
-            (self.released_hit, 0.92 + 0.08 * f)
+            // Underdamped spring: overshoots past 1.0, rebound.
+            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.32, 0.55);
+            (self.released_hit, 0.92 + 0.08 * e)
         } else { (Hit::None, 1.0) };
         UiSnapshot {
             paused: paused_now,
@@ -4538,7 +4544,8 @@ impl App {
                 self.float_pop[1].as_ref().map(|p| p.motion.pop_scale()).unwrap_or(1.0),
             ],
             favorite_anim_t: self.favorite_anim
-                .map(|at| (at.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0))
+                .map(|at| crate::morph::spring_progress(
+                    at.elapsed().as_secs_f32(), 0.35, 0.80).clamp(0.0, 1.0))
                 .unwrap_or(1.0),
             favorites_mode: self.favorites_mode,
             amf_frc_enabled: self.settings.amf_frc_enabled,
@@ -5862,13 +5869,14 @@ impl App {
     fn toggle_magnifier(&mut self) {
         // build-new 64: fade + scale in/out (220 ms); closing
         // keeps the lens alive until the timer lands it.
+        let cur_t = self.magnifier_anim_t();
         if self.magnifier_enabled && !self.magnifier_closing {
             self.magnifier_closing = true;
-            self.magnifier_anim = Some((Instant::now(), false));
+            self.magnifier_anim = Some((Instant::now(), false, cur_t));
         } else {
             self.magnifier_enabled = true;
             self.magnifier_closing = false;
-            self.magnifier_anim = Some((Instant::now(), true));
+            self.magnifier_anim = Some((Instant::now(), true, cur_t));
             self.cursor_hidden = true;
             unsafe { SetCursor(None); }
             self.last_backdrop_capture = None;
@@ -5877,6 +5885,7 @@ impl App {
                 self.render_frame_forced();
             }
         }
+        self.ensure_spring_tick();
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.log(&format!("magnifier={} closing={}", self.magnifier_enabled, self.magnifier_closing));
         self.redraw_ui();
@@ -5885,10 +5894,11 @@ impl App {
     fn magnifier_anim_t(&self) -> f32 {
         match self.magnifier_anim {
             None => if self.magnifier_closing { 0.0 } else { 1.0 },
-            Some((at, opening)) => {
-                let u = (at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-                let e = 1.0 - (1.0 - u).powi(3);
-                if opening { e } else { 1.0 - e }
+            Some((at, opening, from)) => {
+                let e = crate::morph::spring_progress(
+                    at.elapsed().as_secs_f32(), 0.32, 0.85);
+                let target = if opening { 1.0 } else { 0.0 };
+                (from + (target - from) * e).clamp(0.0, 1.0)
             }
         }
     }
@@ -7035,15 +7045,14 @@ impl App {
     /// build-new 64: cycle sort with FLIP row slide. Capture
     /// visible row tops, reorder, offsets decay in timer.
     fn cycle_sidebar_sort(&mut self) {
-        let visible = ui::sidebar_visible_range(
-            self.layout.sidebar, self.sidebar_scroll,
-            &self.sidebar_row_heights, self.scale);
+        // build-new 65: record ALL rows' old tops. 64 recorded
+        // only pre-sort visible rows; a full reorder flung them
+        // off-screen and incoming rows had no offset, so the
+        // slide happened where nobody could see it.
         let mut old_tops = std::collections::HashMap::new();
-        for i in visible {
-            if let Some(item) = self.playlist.get(i) {
-                old_tops.insert(item.path.clone(),
-                    ui::sidebar_row_top(&self.sidebar_row_heights, i));
-            }
+        for (i, item) in self.playlist.iter().enumerate() {
+            old_tops.insert(item.path.clone(),
+                ui::sidebar_row_top(&self.sidebar_row_heights, i));
         }
         let scroll = self.sidebar_scroll;
         self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
@@ -7056,16 +7065,26 @@ impl App {
         self.sidebar_scroll = scroll;
         self.sidebar_scroll_display = scroll;
         self.sidebar_scroll_base = scroll;
+        // Offsets for post-sort visible rows, clamped to one
+        // screen so incoming rows slide in from the edge.
+        let visible = ui::sidebar_visible_range(
+            self.layout.sidebar, self.sidebar_scroll,
+            &self.sidebar_row_heights, self.scale);
+        let clamp = self.layout.sidebar.h.max(1.0);
         let mut offsets = std::collections::HashMap::new();
-        for (i, item) in self.playlist.iter().enumerate() {
-            if let Some(old) = old_tops.get(&item.path) {
-                let dy = old - ui::sidebar_row_top(&self.sidebar_row_heights, i);
-                if dy.abs() > 0.5 { offsets.insert(item.path.clone(), dy); }
+        for i in visible {
+            if let Some(item) = self.playlist.get(i) {
+                if let Some(old) = old_tops.get(&item.path) {
+                    let dy = (old - ui::sidebar_row_top(&self.sidebar_row_heights, i))
+                        .clamp(-clamp, clamp);
+                    if dy.abs() > 0.5 { offsets.insert(item.path.clone(), dy); }
+                }
             }
         }
         self.sort_offsets = offsets.clone();
         self.sort_anim = Some((Instant::now(), offsets));
         self.highlight_state.set(None);
+        self.ensure_spring_tick();
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.thumb_window_key = None;
         self.request_thumbs();
@@ -7145,6 +7164,7 @@ impl App {
         }
         self.pressed_hit = hit;
         self.pressed_at = Some(Instant::now());
+        self.ensure_spring_tick();
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         // Always reset first: a drag mode left over from an
         // interrupted drag must not turn this click into a drag.
@@ -7245,6 +7265,7 @@ impl App {
         self.pressed_at = None;
         self.released_hit = pressed;
         self.released_at = Some(Instant::now());
+        self.ensure_spring_tick();
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         let was_drag = self.drag_mode != DragMode::None;
         self.drag_mode = DragMode::None;
@@ -7987,6 +8008,7 @@ impl App {
                     }
                     self.thumb_bytes += img.bgra.len();
                     self.thumb_fade.insert(path.clone(), Instant::now());
+                    self.ensure_spring_tick();
                     unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
                     self.thumbs.insert(path.clone(), std::sync::Arc::new(ThumbPixels {
                         width: img.width,
@@ -8451,6 +8473,126 @@ impl App {
         }
     }
 
+    /// build-new 65: post a spring tick from &self contexts
+    /// (snapshot detection); handler starts the DwmFlush thread.
+    fn kick_spring_tick(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_SPRING_TICK, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn ensure_spring_tick(&mut self) {
+        if self.spring_tick.is_some() { return; }
+        let running = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicBool::new(false));
+        let (run, pen, hwnd) = (running.clone(), pending.clone(), self.hwnd.0 as usize);
+        std::thread::spawn(move || {
+            while run.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !pen.swap(true, Ordering::AcqRel)
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_SPRING_TICK,
+                                     WPARAM(0), LPARAM(0))
+                    }.is_err()
+                { break; }
+            }
+        });
+        self.spring_tick = Some((running, pending));
+    }
+
+    fn spring_anims_active(&self) -> bool {
+        self.magnifier_anim.is_some()
+            || !self.thumb_fade.is_empty()
+            || self.sort_anim.is_some()
+            || matches!(self.highlight_state.get(), Some((_, at, _)) if at.elapsed().as_secs_f32() < 0.55)
+            || matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45)
+            || self.pressed_hit != Hit::None
+            || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
+            || matches!(self.favorite_anim, Some(at) if at.elapsed().as_secs_f32() < 0.55)
+    }
+
+    /// One compositor frame of the small spring animations.
+    /// Redraws ONLY the surfaces each animation lives on:
+    /// control bar (icon/press), sidebar content (thumb/sort/
+    /// highlight), sidebar frame (header press), magnifier.
+    /// 64 redrew the whole UI per 16 ms tick for highlight,
+    /// which hitched file switches.
+    fn on_spring_tick(&mut self) {
+        if let Some((_, pending)) = &self.spring_tick {
+            pending.store(false, Ordering::Release);
+        }
+        self.ensure_spring_tick();
+        let mut control = false;
+        let mut content = false;
+        let mut frame = false;
+        if let Some((at, opening, _)) = self.magnifier_anim {
+            if at.elapsed().as_secs_f32() >= 0.55 {
+                self.magnifier_anim = None;
+                if !opening {
+                    self.magnifier_enabled = false;
+                    self.magnifier_closing = false;
+                    if let Some(panel) = &self.panel_magnifier {
+                        panel.set_opacity(0.0);
+                        panel.set_visible(false);
+                    }
+                    self.commit_dcomp("magnifier off");
+                    self.restore_cursor();
+                } else {
+                    self.sync_magnifier(true);
+                }
+            } else {
+                self.sync_magnifier(true);
+            }
+        }
+        if !self.thumb_fade.is_empty() {
+            self.thumb_fade.retain(|_, at| at.elapsed().as_secs_f32() < 0.45);
+            content = true;
+        }
+        if let Some((at, offsets)) = &self.sort_anim {
+            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.38, 0.85);
+            if at.elapsed().as_secs_f32() >= 0.65 {
+                self.sort_anim = None;
+                self.sort_offsets.clear();
+            } else {
+                self.sort_offsets = offsets.iter()
+                    .map(|(k, v)| (k.clone(), v * (1.0 - e))).collect();
+            }
+            content = true;
+        }
+        if matches!(self.highlight_state.get(), Some((_, at, _)) if at.elapsed().as_secs_f32() < 0.55) {
+            content = true;
+        }
+        if matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45) {
+            control = true;
+        }
+        if self.pressed_hit != Hit::None
+            || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
+        {
+            control = true;
+            frame = true;
+        }
+        if let Some(at) = self.favorite_anim {
+            if at.elapsed().as_secs_f32() >= 0.55 {
+                self.favorite_anim = None;
+            }
+            control = true;
+        }
+        if control { self.redraw_control(); }
+        if content { self.redraw_sidebar_content(); }
+        if frame { self.redraw_sidebar_frame(); }
+        if !self.spring_anims_active() {
+            if let Some((running, _)) = self.spring_tick.take() {
+                running.store(false, Ordering::Release);
+            }
+            // Final settle frame so no surface keeps a mid-spring value.
+            self.redraw_control();
+            self.redraw_sidebar_content();
+            self.redraw_sidebar_frame();
+        }
+    }
+
     /// 16ms tick: autoscroll integration + star transition.
     fn on_anim_timer(&mut self) {
         let mut active = false;
@@ -8540,9 +8682,15 @@ impl App {
         } else if self.page_anim.is_some() {
             active = true;
         }
-        // build-new 64 animations.
-        if let Some((at, opening)) = self.magnifier_anim {
-            if at.elapsed().as_secs_f32() >= 0.22 {
+        // build-new 65: spring animations run on the DwmFlush
+        // tick; this 16 ms timer is only the occlusion watchdog
+        // (same pattern as float pop / page spring).
+        if self.spring_anims_active() {
+            active = true;
+            self.ensure_spring_tick();
+        }
+        if let Some((at, opening, _)) = self.magnifier_anim {
+            if at.elapsed().as_secs_f32() >= 0.55 {
                 self.magnifier_anim = None;
                 if !opening {
                     self.magnifier_enabled = false;
@@ -8558,44 +8706,11 @@ impl App {
                 }
             } else {
                 active = true;
-                self.sync_magnifier(true);
             }
-            self.redraw_ui();
         }
-        if !self.thumb_fade.is_empty() {
-            self.thumb_fade.retain(|_, at| at.elapsed().as_secs_f32() < 0.18);
-            active = true;
-            self.redraw_sidebar_content();
-        }
-        if let Some((at, offsets)) = &self.sort_anim {
-            let u = (at.elapsed().as_secs_f32() / 0.32).clamp(0.0, 1.0);
-            if u >= 1.0 {
-                self.sort_anim = None;
-                self.sort_offsets.clear();
-            } else {
-                active = true;
-                let e = 1.0 - (1.0 - u).powi(3);
-                self.sort_offsets = offsets.iter()
-                    .map(|(k, v)| (k.clone(), v * (1.0 - e))).collect();
-            }
-            self.redraw_sidebar_content();
-        }
-        if matches!(self.highlight_state.get(), Some((_, at, _)) if at.elapsed().as_secs_f32() < 0.28)
-            || matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.18)
-            || self.pressed_hit != Hit::None
-            || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.28)
-        {
-            active = true;
-            self.redraw_ui();
-        }
-        if let Some(at) = self.favorite_anim {
-            if at.elapsed().as_secs_f32() >= 0.28 {
-                self.favorite_anim = None;
-            } else {
-                active = true;
-            }
-            self.redraw_ui();
-        }
+        // (thumb/sort/highlight/icon/press/favorite stepped in
+        // on_spring_tick; watchdog cleanup there too via
+        // spring_anims_active expiry checks.)
         if !active {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
         }
@@ -8825,7 +8940,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -8965,6 +9080,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_SIDEBAR_PAGE_TICK => {
             app.on_sidebar_page_tick();
+            LRESULT(0)
+        }
+        WM_SPRING_TICK => {
+            app.on_spring_tick();
             LRESULT(0)
         }
         WM_MPV_EVENT => {

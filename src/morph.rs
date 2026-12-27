@@ -48,6 +48,12 @@ fn step_response(t: f32, response: f32, damping: f32) -> f32 {
     1.0 - (-damping * w * t).exp() * ((wd * t).cos() + damping * w / wd * (wd * t).sin())
 }
 
+/// build-new 65: unit spring progress for small UI anims
+/// (same Apple spring math as morph/page, analytic form).
+pub fn spring_progress(t: f32, response: f32, damping: f32) -> f32 {
+    step_response(t, response, damping)
+}
+
 fn pulse(p: Pulse, t: f32, k: f32) -> f32 {
     let (amount, on, off, response, damping) = p;
     amount * (step_response(t - on * k, response * k, damping)

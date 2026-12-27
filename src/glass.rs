@@ -1092,6 +1092,20 @@ impl GlassRenderer {
         }
     }
 
+    /// build-new 65: press rebound scale for any button.
+    fn press_k(&self, snap: &UiSnapshot, hit: Hit) -> f32 {
+        if snap.press_hit == hit { snap.press_scale } else { 1.0 }
+    }
+    fn set_scale_transform(&self, cx: f32, cy: f32, k: f32) {
+        unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+            M11: k, M12: 0.0, M21: 0.0, M22: k,
+            M31: cx * (1.0 - k), M32: cy * (1.0 - k) }); }
+    }
+    fn reset_transform(&self) {
+        unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
+            M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }); }
+    }
+
     fn log_once(&self, msg: String) {
         if !self.error_logged.replace(true) {
             append_log(&self.log_path, &msg);
@@ -1646,6 +1660,7 @@ impl GlassRenderer {
         let btn_cy = c.play.y + c.play.h / 2.0;
         // Volume left: speaker glyph + thin track
         let (vx, vy) = (c.volume.x + 10.0 * s, btn_cy);
+        self.set_scale_transform(vx, vy, self.press_k(snap, Hit::Volume));
         self.line(vx - 4.0 * s, vy - 3.0 * s, vx, vy - 3.0 * s, fg, 2.4 * s);
         self.line(vx, vy - 3.0 * s, vx + 5.0 * s, vy - 7.0 * s, fg, 2.4 * s);
         self.line(vx, vy + 3.0 * s, vx + 5.0 * s, vy + 7.0 * s, fg, 2.4 * s);
@@ -1655,6 +1670,7 @@ impl GlassRenderer {
             self.line(vx + 8.0 * s, vy - 5.0 * s, vx + 16.0 * s, vy + 5.0 * s, red, 2.2 * s);
             self.line(vx + 16.0 * s, vy - 5.0 * s, vx + 8.0 * s, vy + 5.0 * s, red, 2.2 * s);
         }
+        self.reset_transform();
         let vtrack = Rect::new(c.volume.x + 30.0 * s, btn_cy - 2.0 * s, c.volume.w - 34.0 * s, 4.0 * s);
         self.fill_rounded(vtrack, 2.0 * s, white(0.30));
         let vfrac = (snap.volume / 130.0).clamp(0.0, 1.0) as f32;
@@ -1691,8 +1707,9 @@ impl GlassRenderer {
         };
         self.button_bg_dark(c.play, Hit::Play, snap);
         let cur_paused = snap.paused || !snap.has_file;
-        if swap < 1.0 { draw_glyph(!cur_paused, 1.0 - swap, 1.0 - 0.15 * swap); }
-        draw_glyph(cur_paused, swap.max(0.01), 0.85 + 0.15 * swap);
+        let pk = self.press_k(snap, Hit::Play);
+        if swap < 1.0 { draw_glyph(!cur_paused, 1.0 - swap, (1.0 - 0.15 * swap) * pk); }
+        draw_glyph(cur_paused, swap.max(0.01), (0.85 + 0.15 * swap) * pk);
         // Right cluster: favorites star, speed pill, auto-hide
         // eye, list, fullscreen (gear floated out in build-new 24). Star is
         // yellow-filled when the current file is favorited or
@@ -1704,6 +1721,8 @@ impl GlassRenderer {
         // not a square icon button.
         self.pill_button_bg(c.favorites, Hit::ControlFavorites, snap);
         self.stroke_rounded(c.favorites, c.favorites.h / 2.0, white(0.18), 1.0 * s);
+        self.set_scale_transform(c.favorites.x + c.favorites.w / 2.0, btn_cy,
+            self.press_k(snap, Hit::ControlFavorites));
         self.draw_star(
             c.favorites.x + 18.0 * s, btn_cy, 10.0 * s,
             if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
@@ -1714,6 +1733,7 @@ impl GlassRenderer {
             &fmt.center,
             fg,
         );
+        self.reset_transform();
         if snap.control_autohide {
             let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
             self.fill_circle(cx, cy, 19.0 * s, accent(0.90));
@@ -1740,9 +1760,16 @@ impl GlassRenderer {
         self.stroke_rounded(c.speed, c.speed.h / 2.0, white(0.25), 1.0 * s);
         {
             let (cx, cy) = (c.speed.x + c.speed.w / 2.0, c.speed.y + c.speed.h / 2.0);
-            self.hover_icon(cx, cy, snap.level(Hit::Speed), s, &|fg| {
+            let pk = self.press_k(snap, Hit::Speed);
+            if (pk - 1.0).abs() > 0.001 {
+                self.set_scale_transform(cx, cy, pk);
                 self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
-            });
+                self.reset_transform();
+            } else {
+                self.hover_icon(cx, cy, snap.level(Hit::Speed), s, &|fg| {
+                    self.text(&format!("{:.2}x", snap.speed), c.speed, &fmt.center, fg);
+                });
+            }
         }
         // Sidebar switch active state: filled accent disc,
         // same as the auto-hide eye (build-new 15; HIG state
@@ -1843,6 +1870,8 @@ impl GlassRenderer {
             Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
         self.pill_button_bg(fav_btn, Hit::SidebarFavorites, snap);
         self.stroke_rounded(fav_btn, fav_btn.h / 2.0, white(0.18), 1.0 * s);
+        self.set_scale_transform(fav_btn.x + fav_btn.w / 2.0, fav_btn.y + fav_btn.h / 2.0,
+            self.press_k(snap, Hit::SidebarFavorites));
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
@@ -1852,6 +1881,7 @@ impl GlassRenderer {
             &fmt.center,
             fg,
         );
+        self.reset_transform();
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
@@ -1862,20 +1892,26 @@ impl GlassRenderer {
         self.button_bg(pin, Hit::SidebarPin, snap);
         self.stroke_rounded(pin, 18.0 * s, white(0.18), 1.0 * s);
         let (cx, cy) = (pin.x + 18.0 * s, pin.y + 18.0 * s);
+        self.set_scale_transform(cx, cy, self.press_k(snap, Hit::SidebarPin));
         self.fill_rounded(Rect::new(cx - 5.0 * s, cy - 9.0 * s, 10.0 * s, 8.0 * s), 2.0 * s, fg);
         self.line(cx - 8.0 * s, cy + 1.0 * s, cx + 8.0 * s, cy + 1.0 * s, fg, 2.4 * s);
         self.line(cx, cy + 1.0 * s, cx, cy + 10.0 * s, fg, 1.8 * s);
+        self.reset_transform();
         self.button_bg(sort_btn, Hit::SidebarSort, snap);
         self.stroke_rounded(sort_btn, 18.0 * s, white(0.18), 1.0 * s);
         let (cx, cy) = (sort_btn.x + 18.0 * s, sort_btn.y + 18.0 * s);
+        self.set_scale_transform(cx, cy, self.press_k(snap, Hit::SidebarSort));
         self.line(cx - 7.0 * s, cy - 5.0 * s, cx + 7.0 * s, cy - 5.0 * s, fg, 2.2 * s);
         self.line(cx - 4.0 * s, cy, cx + 4.0 * s, cy, fg, 2.2 * s);
         self.line(cx - 1.5 * s, cy + 5.0 * s, cx + 1.5 * s, cy + 5.0 * s, fg, 2.2 * s);
+        self.reset_transform();
         self.button_bg(close_btn, Hit::SidebarClose, snap);
         self.stroke_rounded(close_btn, 18.0 * s, white(0.18), 1.0 * s);
         let (cx, cy) = (close_btn.x + 18.0 * s, close_btn.y + 18.0 * s);
+        self.set_scale_transform(cx, cy, self.press_k(snap, Hit::SidebarClose));
         self.line(cx - 5.0 * s, cy - 5.0 * s, cx + 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
         self.line(cx + 5.0 * s, cy - 5.0 * s, cx - 5.0 * s, cy + 5.0 * s, fg, 2.2 * s);
+        self.reset_transform();
 
         unsafe {
             self.d2d.PushAxisAlignedClip(
@@ -1981,12 +2017,6 @@ impl GlassRenderer {
             snap.sidebar_row_heights,
             s,
         );
-        if let Some((top, hh)) = snap.highlight {
-            let hy = overscan + top - base_scroll + 3.0 * s;
-            let hrow = Rect::new(10.0 * s, hy, sidebar.w - 28.0 * s, (hh - 6.0 * s).max(0.0));
-            self.fill_rounded(hrow, 14.0 * s, white(0.12));
-            self.stroke_rounded(hrow, 14.0 * s, white(0.45), 1.0 * s);
-        }
         for i in visible {
             let item = &snap.playlist[i];
             let item_h = snap.sidebar_row_heights.get(i).copied().unwrap_or_else(|| {
@@ -2034,7 +2064,8 @@ impl GlassRenderer {
                 // fall through to text only
             } else {
             let fade = snap.thumb_fade.get(&item.path)
-                .map(|at| (at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0))
+                .map(|at| crate::morph::spring_progress(
+                    at.elapsed().as_secs_f32(), 0.30, 0.90).clamp(0.0, 1.0))
                 .unwrap_or(1.0);
             if fade < 1.0 {
                 self.fill_rounded(thumb, 9.0 * s, color(0.16, 0.17, 0.20, 0.65));
@@ -2104,6 +2135,15 @@ impl GlassRenderer {
                     muted(0.92),
                 );
             }
+        }
+        // build-new 65: sliding highlight ABOVE row content
+        // (64 drew it under thumbnails/text: invisible, 穿模).
+        // Rim + very light fill so content stays readable.
+        if let Some((top, hh)) = snap.highlight {
+            let hy = overscan + top - base_scroll + 3.0 * s;
+            let hrow = Rect::new(10.0 * s, hy, sidebar.w - 28.0 * s, (hh - 6.0 * s).max(0.0));
+            self.fill_rounded(hrow, 14.0 * s, white(0.07));
+            self.stroke_rounded(hrow, 14.0 * s, white(0.55), 1.2 * s);
         }
     }
 
