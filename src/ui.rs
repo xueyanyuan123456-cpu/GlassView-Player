@@ -439,7 +439,7 @@ pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
     // Wide pill with star + label: a bare 36px star in the
     // header was not discoverable as the favorites entry
     // (build #22: user reported favorites mode missing).
-    Rect::new(sidebar.right() - 220.0 * s, sidebar.y + 14.0 * s, 80.0 * s, 36.0 * s)
+    Rect::new(sidebar.right() - 262.0 * s, sidebar.y + 14.0 * s, 80.0 * s, 36.0 * s)
 }
 
 /// Settings row rect (panel-local or client, matching `settings`),
@@ -477,6 +477,19 @@ pub fn settings_row_at(settings: Rect, px: f32, py: f32, scale: f32) -> Option<u
     })
 }
 
+/// build-new 73: search button between Saved pill and pin.
+pub fn sidebar_search_button(sidebar: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    Rect::new(sidebar.right() - 176.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s)
+}
+
+/// build-new 73: expanded search capsule covering the header.
+pub fn sidebar_search_bar(sidebar: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    Rect::new(sidebar.x + 12.0 * s, sidebar.y + 10.0 * s,
+              (sidebar.w - 24.0 * s).max(80.0 * s), 44.0 * s)
+}
+
 pub fn sidebar_pin_button(sidebar: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
     Rect::new(sidebar.right() - 134.0 * s, sidebar.y + 14.0 * s, 36.0 * s, 36.0 * s)
@@ -511,6 +524,7 @@ pub enum Hit {
     ControlFavorites,
     SidebarToggle,
     SidebarPin,
+    SidebarSearch,
     SettingsButton,
     Fullscreen,
     SidebarItem(usize),

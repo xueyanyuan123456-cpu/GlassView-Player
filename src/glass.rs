@@ -1863,14 +1863,14 @@ impl GlassRenderer {
         let fg = ink(0.92);
         self.text_shadowed(
             if snap.favorites_mode { "收藏夹" } else { "当前文件夹" },
-            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 240.0 * s, 28.0 * s),
+            Rect::new(18.0 * s, 8.0 * s, sidebar.w - 282.0 * s, 28.0 * s),
             &fmt.title_ellipsis,
             fg,
             s,
         );
         self.text(
             &format!("{} 个视频 · {}", snap.playlist.len(), snap.sort_label),
-            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 240.0 * s, 22.0 * s),
+            Rect::new(18.0 * s, 36.0 * s, sidebar.w - 282.0 * s, 22.0 * s),
             &fmt.small_ellipsis,
             muted(0.95),
         );
@@ -1895,6 +1895,20 @@ impl GlassRenderer {
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
+        // build-new 73: search button (magnifier) Saved | pin.
+        let search_btn = ui::sidebar_search_button(
+            Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
+        self.button_bg(search_btn, Hit::SidebarSearch, snap);
+        self.stroke_rounded(search_btn, 18.0 * s, white(0.18), 1.0 * s);
+        {
+            let (cx, cy) = (search_btn.x + 17.0 * s, search_btn.y + 17.0 * s);
+            self.set_scale_transform(search_btn.x + 18.0 * s, search_btn.y + 18.0 * s,
+                self.press_k(snap, Hit::SidebarSearch));
+            self.stroke_rounded(Rect::new(cx - 6.5 * s, cy - 6.5 * s, 13.0 * s, 13.0 * s),
+                6.5 * s, fg, 2.2 * s);
+            self.line(cx + 4.5 * s, cy + 4.5 * s, cx + 9.5 * s, cy + 9.5 * s, fg, 2.6 * s);
+            self.reset_transform();
+        }
         let pin = ui::sidebar_pin_button(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
         if snap.sidebar_pinned {
             self.fill_rounded(pin, 18.0 * s, accent(0.85));
@@ -2098,6 +2112,38 @@ impl GlassRenderer {
                 self.line(w - 1.0, 0.0, w - 1.0, uh, white(0.55), 1.2 * s);
             }
         }
+        self.end(panel);
+    }
+
+    /// build-new 73: search capsule (own compositor layer;
+    /// drawn once per keystroke, expansion is a spring
+    /// scale animation). White capsule like the reference,
+    /// alpha follows the glass opacity setting.
+    pub fn draw_search_bar(&self, panel: &Panel, w: f32, h: f32,
+                           text: &str, scale: f32, glass_opacity: f64) {
+        if !self.begin(panel) { return; }
+        let Some(fmt) = self.formats(scale) else { return };
+        let s = ui::sane_scale(scale);
+        let r = Rect::new(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
+        let alpha = (0.72 + 0.28 * glass_opacity.clamp(0.0, 1.0)) as f32;
+        self.fill_rounded(r, h / 2.0, color(0.97, 0.97, 0.98, alpha));
+        self.stroke_rounded(r, h / 2.0, white(0.35), 1.0 * s);
+        let dark = color(0.08, 0.08, 0.10, 0.92);
+        let (cx, cy) = (30.0 * s, h / 2.0 - 1.0 * s);
+        self.stroke_rounded(Rect::new(cx - 8.0 * s, cy - 8.0 * s, 16.0 * s, 16.0 * s),
+            8.0 * s, dark, 2.6 * s);
+        self.line(cx + 5.5 * s, cy + 5.5 * s, cx + 11.5 * s, cy + 11.5 * s, dark, 3.2 * s);
+        let shown = if text.is_empty() { "搜索" } else { text };
+        let tc = if text.is_empty() {
+            color(0.35, 0.35, 0.38, 0.85)
+        } else { dark };
+        self.text(shown, Rect::new(56.0 * s, (h - 28.0 * s) / 2.0, (w - 110.0 * s).max(10.0), 28.0 * s),
+            &fmt.title_ellipsis, tc);
+        // Clear/close affordance at the right end.
+        let (xx, xy) = (w - 24.0 * s, h / 2.0);
+        let xc = color(0.35, 0.35, 0.38, 0.9);
+        self.line(xx - 5.0 * s, xy - 5.0 * s, xx + 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);
+        self.line(xx + 5.0 * s, xy - 5.0 * s, xx - 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);
         self.end(panel);
     }
 
@@ -3153,6 +3199,22 @@ impl DcompDevice {
             transform.SetCenterY2(0.0)?;
             transform.SetScaleX2(1.0)?;
             transform.SetScaleY2(value)?;
+            visual.SetTransform(&transform)
+        }
+    }
+
+    /// build-new 73: independent X/Y spring scale about a point.
+    pub fn animate_scale_xy(&self, visual: &IDCompositionVisual, cx: f32, cy: f32,
+                            keys_x: &[(f32, f32)], keys_y: &[(f32, f32)])
+        -> windows::core::Result<()> {
+        let ax = self.keyframes(keys_x)?;
+        let ay = self.keyframes(keys_y)?;
+        let transform = self.create_scale_transform()?;
+        unsafe {
+            transform.SetCenterX2(cx)?;
+            transform.SetCenterY2(cy)?;
+            transform.SetScaleX(&ax)?;
+            transform.SetScaleY(&ay)?;
             visual.SetTransform(&transform)
         }
     }

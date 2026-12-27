@@ -655,6 +655,12 @@ struct App {
     pending_top_click: Option<(Instant, i32, i32)>,
     favorites: FavoritesStore,
     favorites_mode: bool,
+    /// build-new 73: sidebar search.
+    search_open: bool,
+    search_text: String,
+    search_backup: Option<Vec<PlaylistItem>>,
+    panel_search: std::cell::RefCell<Option<Panel>>,
+    search_close_at: Option<Instant>,
     /// build-new 58: playlist is m3u live channels (read-only:
     /// no cache, no favorites, no thumbnails, no resume).
     live_mode: bool,
@@ -1104,6 +1110,15 @@ impl App {
         if let Some(panel) = &panel_sidebar_merged {
             panel.set_visible(false);
         }
+        // build-new 73: search capsule, child of sidebar frame
+        // so it covers the header and follows sidebar motion.
+        let panel_search = panel_sidebar.as_ref().and_then(|frame| {
+            glass::create_panel(
+                &dcomp_device, &factory, &device, &frame.visual,
+                ui::Rect::new(0.0, 0.0, 2.0, 2.0), "sidebar-search", log_path.clone(),
+            ).ok()
+        });
+        if let Some(panel) = &panel_search { panel.set_visible(false); }
         let panel_capsule = make_panel("capsule", layout.capsule);
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
         let panel_settings_btn = make_panel("settings-btn", layout.settings_btn);
@@ -1314,6 +1329,11 @@ impl App {
             pending_top_click: None,
             favorites: FavoritesStore::load(&paths.favorites_file()),
             favorites_mode: false,
+            search_open: false,
+            search_text: String::new(),
+            search_backup: None,
+            panel_search: std::cell::RefCell::new(panel_search),
+            search_close_at: None,
             live_mode: false,
             gap_index: None,
             load_failed: false,
@@ -1942,6 +1962,7 @@ impl App {
     }
 
     fn load_m3u(&mut self, file: PathBuf) {
+        self.close_search();
         let Ok(text) = std::fs::read_to_string(&file) else {
             self.log(&format!("m3u unreadable {}", file.display()));
             return;
@@ -1999,6 +2020,10 @@ impl App {
 
     fn load_file(&mut self, file: PathBuf) {
         // build-new 58: m3u = live channel list, read-only.
+        if self.search_open
+            && !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
+            self.close_search();
+        }
         if file.extension().and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("m3u")) {
             self.load_m3u(file);
@@ -4376,6 +4401,12 @@ impl App {
         if self.popup_open().is_some() && vk != VK_ESCAPE.0 {
             return;
         }
+        // build-new 73: while searching, keys belong to the
+        // search field (WM_CHAR); only Esc closes.
+        if self.search_open {
+            if vk == VK_ESCAPE.0 { self.close_search(); }
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         match vk {
             v if v == VK_SPACE.0 || v == VK_K.0 => self.toggle_pause(),
@@ -6511,6 +6542,18 @@ impl App {
             if ui::sidebar_favorites_button(sb, self.scale).contains(x, y) {
                 return Hit::SidebarFavorites;
             }
+            if self.search_open {
+                let bar = ui::sidebar_search_bar(sb, self.scale);
+                if bar.contains(x, y) {
+                    // Right-end x closes; rest of capsule swallows.
+                    return if x > bar.right() - 44.0 * self.scale {
+                        Hit::SidebarSearch
+                    } else { Hit::Panel };
+                }
+            }
+            if ui::sidebar_search_button(sb, self.scale).contains(x, y) {
+                return Hit::SidebarSearch;
+            }
             if ui::sidebar_pin_button(sb, self.scale).contains(x, y) {
                 return Hit::SidebarPin;
             }
@@ -7705,6 +7748,7 @@ impl App {
                 Hit::SidebarFavorites => self.toggle_favorites_mode(),
                 Hit::ControlFavorites => self.open_favorites_sidebar(),
                 Hit::SidebarPin => self.toggle_pin(),
+                Hit::SidebarSearch => self.toggle_search(),
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
                     if self.live_mode { return true; }
@@ -8602,7 +8646,128 @@ impl App {
         }
     }
 
+
+    // ---- build-new 73: sidebar search --------------------
+
+    fn toggle_search(&mut self) {
+        if self.search_open { self.close_search(); } else { self.open_search(); }
+    }
+
+    fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_close_at = None;
+        self.search_text.clear();
+        if self.search_backup.is_none() {
+            self.search_backup = Some(self.playlist.clone());
+        }
+        self.animate_search(true);
+        self.redraw_ui();
+    }
+
+    fn close_search(&mut self) {
+        if !self.search_open { return; }
+        self.search_open = false;
+        self.search_text.clear();
+        if let Some(backup) = self.search_backup.take() {
+            self.playlist = backup;
+            self.current_index = self.current_file.as_ref()
+                .and_then(|f| self.playlist.iter().position(|i| same_path(&i.path, f)));
+            self.refresh_sidebar_row_heights();
+            self.thumb_window_key = None;
+            self.sync_sidebar_scroll(true);
+            self.request_thumbs();
+        }
+        self.animate_search(false);
+        self.search_close_at = Some(Instant::now());
+        self.ensure_spring_tick();
+        self.redraw_ui();
+    }
+
+    /// Native compositor spring expansion from the search
+    /// button centre (Apple response from the settings
+    /// slider, damping 0.75 open / 0.8 close). The capsule
+    /// surface is drawn once; no per-frame redraw.
+    fn animate_search(&mut self, opening: bool) {
+        let sb = self.layout.sidebar;
+        let bar = ui::sidebar_search_bar(sb, self.scale);
+        let btn = ui::sidebar_search_button(sb, self.scale);
+        let local = ui::Rect::new(bar.x - sb.x, bar.y - sb.y, bar.w, bar.h);
+        let mut slot = self.panel_search.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        if panel.resize(local).is_err() { return; }
+        panel.set_offset(local.x, local.y);
+        if let Some(glass) = &self.glass {
+            glass.draw_search_bar(panel, bar.w, bar.h, &self.search_text,
+                                  self.scale, self.settings.glass_opacity);
+        }
+        panel.set_visible(true);
+        let cx = btn.x + btn.w / 2.0 - bar.x;
+        let cy = bar.h / 2.0;
+        let from_x = (btn.w / bar.w).clamp(0.02, 1.0);
+        let from_y = (btn.h / bar.h).clamp(0.1, 1.0);
+        let resp = (self.settings.apple_anim_duration as f32).clamp(0.1, 1.0);
+        let (rx, ry, op) = if opening {
+            (app_native::spring_keys_pub(from_x, 1.0, resp, 0.75, 0.62),
+             app_native::spring_keys_pub(from_y, 1.0, resp, 0.75, 0.62),
+             app_native::spring_keys_pub(0.0, 1.0, 0.18, 1.0, 0.30))
+        } else {
+            (app_native::spring_keys_pub(1.0, from_x, resp * 1.4, 0.8, 0.55),
+             app_native::spring_keys_pub(1.0, from_y, resp * 1.4, 0.8, 0.55),
+             app_native::spring_keys_pub(1.0, 0.0, 0.22, 1.0, 0.34))
+        };
+        let _ = self.dcomp_device.animate_scale_xy(&panel.visual, cx, cy, &rx, &ry);
+        let _ = self.dcomp_device.animate_opacity(&panel.visual, &op);
+        drop(slot);
+        self.commit_dcomp("search anim");
+    }
+
+    fn search_char(&mut self, ch: char) {
+        if !self.search_open { return; }
+        match ch {
+            '\u{8}' => { self.search_text.pop(); }
+            '\u{1b}' => { self.close_search(); return; }
+            c if c.is_control() => return,
+            c => {
+                if self.search_text.chars().count() < 64 {
+                    self.search_text.push(c);
+                }
+            }
+        }
+        self.apply_search_filter();
+    }
+
+    fn apply_search_filter(&mut self) {
+        let Some(backup) = self.search_backup.clone() else { return };
+        let q = self.search_text.trim().to_lowercase();
+        self.playlist = if q.is_empty() {
+            backup
+        } else {
+            backup.into_iter()
+                .filter(|i| i.name_lower.contains(&q))
+                .collect()
+        };
+        self.gap_index = None;
+        self.current_index = self.current_file.as_ref()
+            .and_then(|f| self.playlist.iter().position(|i| same_path(&i.path, f)));
+        self.sidebar_scroll = 0.0;
+        self.refresh_sidebar_row_heights();
+        self.thumb_window_key = None;
+        self.cancel_row_anim();
+        self.sync_sidebar_scroll(true);
+        self.request_thumbs();
+        // Redraw capsule text only (not per animation frame).
+        let sb = self.layout.sidebar;
+        let bar = ui::sidebar_search_bar(sb, self.scale);
+        if let (Some(glass), Some(panel)) =
+            (&self.glass, self.panel_search.borrow().as_ref()) {
+            glass.draw_search_bar(panel, bar.w, bar.h, &self.search_text,
+                                  self.scale, self.settings.glass_opacity);
+        }
+        self.redraw_ui();
+    }
+
     fn toggle_favorites_mode(&mut self) {
+        self.close_search();
         let from = self.favorites_mode;
         let to = !from;
         let dir = if to { 1.0 } else { -1.0 };
@@ -8831,6 +8996,7 @@ impl App {
             || self.pressed_hit != Hit::None
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
             || self.favorite_anim.is_some()
+            || self.search_close_at.is_some()
     }
 
     /// One compositor frame of the small spring animations.
@@ -8847,6 +9013,13 @@ impl App {
         let mut control = false;
         let mut content = false;
         let mut frame = false;
+        if matches!(self.search_close_at, Some(at) if at.elapsed().as_secs_f32() >= 0.60) {
+            self.search_close_at = None;
+            if let Some(panel) = self.panel_search.borrow().as_ref() {
+                panel.set_visible(false);
+            }
+            self.commit_dcomp("search off");
+        }
         if let Some((at, opening, _)) = self.magnifier_anim {
             if at.elapsed().as_secs_f32() >= 0.80 {
                 self.magnifier_anim = None;
@@ -9599,6 +9772,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         // No system beep for the Alt+S character.
         WM_SYSCHAR if matches!(wparam.0 as u32, 0x53 | 0x73) => LRESULT(0),
+        WM_CHAR if app.search_open => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                app.search_char(ch);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             // Ignore key auto-repeat for toggles (space/F/M/O), allow it
             // for seek/volume so holding the key keeps stepping.
