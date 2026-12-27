@@ -7051,15 +7051,21 @@ impl App {
             DragMode::None => {}
         }
         // Resize/scroll cursors over the sidebar edge + scrollbar.
+        // build-new 57: never resurrect a hidden cursor (magnifier /
+        // auto-hide) on mouse move.
         unsafe {
-            let hit = self.hit_test(x as f32, y as f32);
-            let cursor = match hit {
-                Hit::SidebarResize => IDC_SIZEWE,
-                Hit::SidebarScrollbar => IDC_SIZENS,
-                _ => IDC_ARROW,
-            };
-            if let Ok(c) = LoadCursorW(None, cursor) {
-                SetCursor(Some(c));
+            if self.cursor_hidden {
+                SetCursor(None);
+            } else {
+                let hit = self.hit_test(x as f32, y as f32);
+                let cursor = match hit {
+                    Hit::SidebarResize => IDC_SIZEWE,
+                    Hit::SidebarScrollbar => IDC_SIZENS,
+                    _ => IDC_ARROW,
+                };
+                if let Ok(c) = LoadCursorW(None, cursor) {
+                    SetCursor(Some(c));
+                }
             }
         }
         let hit = self.hit_test(x as f32, y as f32);
