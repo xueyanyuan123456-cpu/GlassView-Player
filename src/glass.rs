@@ -453,7 +453,7 @@ impl GlassRenderer {
                 small_ellipsis: make(11.5, DWRITE_FONT_WEIGHT_NORMAL, false, true)?,
                 title_ellipsis: make(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
                 // Playback time: larger + semibold (user build #27).
-                time_bold: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false)?,
+                time_bold: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, true)?, // 62: NO_WRAP, never fold h:mm:ss
                 settings_label: make(15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
                 // build-new 40: menu labels 14.5 semibold (user).
                 menu_label: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,

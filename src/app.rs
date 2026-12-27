@@ -345,6 +345,7 @@ struct App {
     /// Live rewind window tracking (build-new 61).
     live_start_pos: std::cell::Cell<Option<f64>>,
     live_edge_pos: std::cell::Cell<f64>,
+    live_started_at: std::cell::Cell<Option<Instant>>,
     /// Last backdrop capture instant (throttle ~25Hz).
     last_backdrop_capture: Option<Instant>,
     /// Magnifier lens panel (build-new 16), created FIRST so
@@ -649,8 +650,19 @@ fn parse_seekable_ranges(text: &str) -> Option<(f64, f64)> {
         }
         out
     }
-    let starts = numbers_after(text, "start");
-    let ends = numbers_after(text, "end");
+    // build-new 62: only the seekable-ranges segment; scanning
+    // the whole cache-state also caught cache-start/cache-end
+    // on a different (absolute/DVR) time axis -> fake 10h window.
+    let seg = match text.find("seekable-ranges") {
+        Some(i) => &text[i..],
+        None => text,
+    };
+    let seg = match seg.find(']') {
+        Some(i) => &seg[..i],
+        None => seg,
+    };
+    let starts = numbers_after(seg, "start");
+    let ends = numbers_after(seg, "end");
     let start = starts.into_iter().fold(f64::INFINITY, f64::min);
     let end = ends.into_iter().fold(f64::NEG_INFINITY, f64::max);
     if start.is_finite() && end.is_finite() && end > start {
@@ -1062,6 +1074,7 @@ impl App {
             sidebar_tick: None,
             live_start_pos: std::cell::Cell::new(None),
             live_edge_pos: std::cell::Cell::new(0.0),
+            live_started_at: std::cell::Cell::new(None),
             last_backdrop_capture: None,
             panel_capsule,
             panel_favorite,
@@ -1811,6 +1824,7 @@ impl App {
         // it. Forward cache stays small. No resume/favorites.
         self.live_start_pos.set(None);
         self.live_edge_pos.set(0.0);
+        self.live_started_at.set(None);
         self.command("set cache yes");
         self.command("set cache-on-disk no");
         self.command(&format!(
@@ -1963,21 +1977,41 @@ impl App {
     /// stream time. Prefers mpv seekable-ranges; falls back
     /// to tracked start/edge (edge = pos + cache duration).
     fn live_window(&self) -> (f64, f64) {
+        // build-new 62: clamp to what could actually have been
+        // retained since tuning in. HLS seekable-ranges /
+        // cache-duration can report the server DVR window or
+        // an absolute time axis (fake ~10h after 33s watched),
+        // which pinned the knob at the far left and made the
+        // bar unclickable. Retained width can never exceed
+        // wall-clock time since first frame + forward cache.
         let pos = self.get_property_double("time-pos").unwrap_or(0.0);
         if pos > 0.0 && self.live_start_pos.get().is_none() {
             self.live_start_pos.set(Some(pos));
+            self.live_started_at.set(Some(Instant::now()));
         }
+        let first = self.live_start_pos.get().unwrap_or(pos);
+        let watched = self.live_started_at.get()
+            .map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let max_edge = first + watched + 20.0;
         let cache_dur = self.get_property_double("demuxer-cache-duration")
-            .unwrap_or(0.0).max(0.0);
-        let edge = (pos + cache_dur).max(self.live_edge_pos.get()).max(pos);
+            .unwrap_or(0.0).clamp(0.0, watched + 20.0);
+        let edge = (pos + cache_dur).max(self.live_edge_pos.get())
+            .max(pos).min(max_edge.max(pos));
         self.live_edge_pos.set(edge);
+        let floor = (edge - watched - 20.0).max(first - 5.0).min(pos);
         if let Some(state) = self.get_property_string("demuxer-cache-state") {
             if let Some((s, e)) = parse_seekable_ranges(&state) {
-                return (s.min(pos), e.max(edge).max(pos));
+                // Intersect with the plausible retained span;
+                // a range on another time axis intersects to
+                // nothing useful and is discarded.
+                let s = s.max(floor);
+                let e = e.min(edge.max(pos));
+                if e > s && s <= pos && e >= pos {
+                    return (s, e.max(pos + 0.5));
+                }
             }
         }
-        let start = self.live_start_pos.get().unwrap_or(pos).min(pos);
-        (start, edge.max(pos + 1.0))
+        (floor.min(pos), edge.max(pos + 0.5))
     }
 
     fn seek_relative(&mut self, seconds: f64) {
@@ -9250,6 +9284,12 @@ mod live_rewind_tests {
             parse_seekable_ranges(r#"{"seekable-ranges":[{"start":10,"end":90}]}"#),
             Some((10.0, 90.0)));
         assert_eq!(parse_seekable_ranges("[]"), None);
+        // 62: cache-start/cache-end outside seekable-ranges
+        // must not widen the window.
+        assert_eq!(
+            parse_seekable_ranges(
+                r#"{"cache-start":0,"cache-end":39040,"seekable-ranges":[{"start":10,"end":90}]}"#),
+            Some((10.0, 90.0)));
     }
 
     #[test]

@@ -232,7 +232,7 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
     let pad = 26.0 * s;
     let title = Rect::new(bar.x + pad, bar.y + 8.0 * s, (bar.w - pad * 2.0).max(0.0), 28.0 * s);
     let seek_cy = bar.y + 50.0 * s;
-    let time_w = 64.0 * s;
+    let time_w = 84.0 * s; // 62: fits h:mm:ss without wrapping
     let time_left = Rect::new(bar.x + pad, seek_cy - 14.0 * s, time_w, 28.0 * s);
     let time_right = Rect::new(bar.right() - pad - time_w, seek_cy - 14.0 * s, time_w, 28.0 * s);
     let progress = Rect::new(
