@@ -128,7 +128,7 @@ jobs:
         shell: pwsh
         run: |
           $vs = "dist\GlassView-Player\rife\vapoursynth"
-          $out = & "$vs\python.exe" -c "import vapoursynth as vs; c=vs.core; print(c.version()); print(c.rife)" 2>&1 | Out-String
+          $out = & "$vs\python.exe" -c "import vapoursynth as vs; c=vs.core; hasattr(c,'rife') or c.std.LoadPlugin(r'$vs\vapoursynth64\plugins\rife.dll'); print(c.rife)" 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::runtime: $($out -replace "`r?`n",'%0A')"; exit 1 }
           Copy-Item -Recurse dist\GlassView-Player test
           Copy-Item test\dll\libmpv-2.dll test\libmpv-2-rife.dll
