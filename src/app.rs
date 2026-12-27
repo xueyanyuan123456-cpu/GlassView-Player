@@ -609,7 +609,10 @@ struct App {
     thumb_fade: std::collections::HashMap<PathBuf, Instant>,
     sort_anim: Option<(Instant, std::collections::HashMap<PathBuf, f32>)>,
     sort_offsets: std::collections::HashMap<PathBuf, f32>,
-    highlight_state: std::cell::Cell<Option<(usize, Instant, f32)>>,
+    panel_highlight: std::cell::RefCell<Option<Panel>>,
+    scroll_ms_override: Option<u32>,
+    highlight_hold: std::cell::Cell<bool>,
+    highlight: std::cell::Cell<Option<HighlightMove>>,
     icon_state: std::cell::Cell<Option<(bool, Instant)>>,
     pressed_at: Option<Instant>,
     released_hit: Hit,
@@ -864,6 +867,18 @@ fn sidebar_clip_radius(scale: f32) -> (f32, f32) {
     (30.0 * s, 22.0 * s)
 }
 
+/// build-new 68: playing-frame position in list coordinates.
+#[derive(Clone, Copy)]
+struct HighlightMove {
+    from: f32,
+    to: f32,
+    base: f32,
+    started: Instant,
+    ms: u32,
+}
+
+const CENTER_MS: u32 = 360;
+
 impl App {
     fn new(hwnd: HWND, paths: PortablePaths, mut settings: Settings) -> windows::core::Result<Self> {
         let mut device: Option<ID3D11Device> = None;
@@ -1037,6 +1052,17 @@ impl App {
             },
             None => None,
         };
+        // build-new 68: child of the content visual, so it
+        // scrolls and clips with the rows at no extra cost.
+        let panel_highlight = panel_sidebar_content.as_ref().and_then(|content| {
+            glass::create_panel(
+                &dcomp_device, &factory, &device, &content.visual,
+                ui::Rect::new(0.0, 0.0, 2.0, 2.0), "sidebar-highlight", log_path.clone(),
+            ).ok()
+        });
+        if let Some(panel) = &panel_highlight {
+            panel.set_visible(false);
+        }
         let panel_sidebar = make_sidebar_panel("sidebar");
         let panel_scroll_knob = make_sidebar_panel("scroll-knob");
         let panel_sidebar_merged = make_sidebar_panel("sidebar-merged");
@@ -1225,7 +1251,10 @@ impl App {
             thumb_fade: std::collections::HashMap::new(),
             sort_anim: None,
             sort_offsets: std::collections::HashMap::new(),
-            highlight_state: std::cell::Cell::new(None),
+            panel_highlight: std::cell::RefCell::new(panel_highlight),
+            highlight: std::cell::Cell::new(None),
+            scroll_ms_override: None,
+            highlight_hold: std::cell::Cell::new(false),
             icon_state: std::cell::Cell::new(None),
             pressed_at: None,
             released_hit: Hit::None,
@@ -1961,6 +1990,10 @@ impl App {
         self.load_failed = false;
         self.gap_index = None;
         self.favorite_anim = None;
+        // build-new 68: same list = animate; new list = snap.
+        let same_list = self.playlist.iter().any(|i| same_path(&i.path, &file));
+        let was_favorites = self.favorites_mode;
+        let old_scroll = self.sidebar_display_scroll();
         if self.favorites_mode {
             self.playlist = self.favorites_items();
             if !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
@@ -1973,9 +2006,29 @@ impl App {
         }
         self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
         self.refresh_sidebar_row_heights();
-        if let Some(idx) = self.current_index {
-            self.sidebar_scroll = ui::scroll_to_visible(
-                self.layout.sidebar, self.sidebar_scroll, idx, &self.sidebar_row_heights, self.scale);
+        let slide = same_list && was_favorites == self.favorites_mode
+            && self.sidebar_on_screen() && self.current_index.is_some();
+        if !slide {
+            self.highlight.set(None);
+        }
+        let mut target = None;
+        if let Some(idx) = self.current_index.filter(|i| *i < self.sidebar_row_heights.len()) {
+            let view = (self.layout.sidebar.h - ui::sidebar_header_h(self.scale)).max(0.0);
+            let centered = ui::clamp_scroll(
+                self.layout.sidebar,
+                ui::sidebar_row_top(&self.sidebar_row_heights, idx)
+                    - (view - self.sidebar_row_heights[idx]) / 2.0,
+                &self.sidebar_row_heights, self.scale);
+            if slide {
+                // Far jumps start one viewport away so the
+                // glide stays inside the pre-drawn buffer.
+                self.sidebar_scroll = ui::clamp_scroll(
+                    self.layout.sidebar, old_scroll.clamp(centered - view, centered + view),
+                    &self.sidebar_row_heights, self.scale);
+                target = Some(centered);
+            } else {
+                self.sidebar_scroll = centered;
+            }
         }
         self.current_file = Some(file);
         self.thumb_window_key = None;
@@ -1983,7 +2036,19 @@ impl App {
         // that never report a first frame.
         self.thumb_hold = Some(Instant::now() + std::time::Duration::from_secs(5));
         self.sync_thumb_pause();
-        self.sync_sidebar_scroll(true);
+        if let Some(centered) = target {
+            // Redraw at the old position without snapping the
+            // frame, then glide list and frame together.
+            self.highlight_hold.set(true);
+            self.sync_sidebar_scroll(true);
+            self.scroll_ms_override = Some(CENTER_MS);
+            self.set_sidebar_scroll(centered, true);
+            self.scroll_ms_override = None;
+            self.highlight_hold.set(false);
+            self.place_highlight(Some(CENTER_MS));
+        } else {
+            self.sync_sidebar_scroll(true);
+        }
         self.request_thumbs();
         // Favorite button opacity was pinned 0 at startup (no
         // file yet) and show_ui() early-returns while the UI is
@@ -4474,7 +4539,7 @@ impl App {
         } else {
             ((String::new(), String::new()), (String::new(), String::new()))
         };
-        // build-new 64: icon swap + highlight slide detection
+        // build-new 64: icon swap detection
         // (Cell state; snapshot is &self and runs every redraw).
         let paused_now = self.get_property_flag("pause");
         let icon_swap_t = match self.icon_state.get() {
@@ -4486,39 +4551,6 @@ impl App {
             }
             Some((_, at)) => crate::morph::spring_progress(
                 at.elapsed().as_secs_f32(), 0.28, 0.82).clamp(0.0, 1.0),
-        };
-        let highlight = match self.current_index {
-            Some(idx) if idx < self.sidebar_row_heights.len() => {
-                let top = ui::sidebar_row_top(&self.sidebar_row_heights, idx);
-                let hh = self.sidebar_row_heights[idx];
-                match self.highlight_state.get() {
-                    None => { self.highlight_state.set(Some((idx, Instant::now() - std::time::Duration::from_secs(1), top))); None }
-                    Some((prev_idx, at, from_top)) => {
-                        if prev_idx != idx {
-                            // Slide from previous row top (recompute
-                            // is impossible post-change; stored top
-                            // of prev index is kept in from_top when
-                            // settled, else current interpolated).
-                            let cur = if at.elapsed().as_secs_f32() < 0.55 {
-                                let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.35, 0.85);
-                                from_top + (ui::sidebar_row_top(&self.sidebar_row_heights, prev_idx.min(self.sidebar_row_heights.len().saturating_sub(1))) - from_top) * e
-                            } else {
-                                ui::sidebar_row_top(&self.sidebar_row_heights, prev_idx.min(self.sidebar_row_heights.len().saturating_sub(1)))
-                            };
-                            self.highlight_state.set(Some((idx, Instant::now(), cur)));
-                            self.kick_spring_tick();
-                            Some((cur, hh))
-                        } else if at.elapsed().as_secs_f32() < 0.55 {
-                            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.35, 0.85);
-                            Some((from_top + (top - from_top) * e, hh))
-                        } else {
-                            self.highlight_state.set(Some((idx, at, top)));
-                            None
-                        }
-                    }
-                }
-            }
-            _ => { self.highlight_state.set(None); None }
         };
         let (press_hit, press_scale) = if self.pressed_hit != Hit::None {
             let e = self.pressed_at.map(|at| crate::morph::spring_progress(
@@ -4625,7 +4657,7 @@ impl App {
             magnifier_zoom: self.settings.magnifier_zoom,
             thumb_fade: &self.thumb_fade,
             sort_offsets: &self.sort_offsets,
-            highlight,
+            native_highlight: self.panel_highlight.borrow().is_some(),
             icon_swap_t,
             press_hit,
             press_scale,
@@ -4662,6 +4694,7 @@ impl App {
                 glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
                     self.sidebar_scroll_base, sidebar_overscan(self.scale));
             }
+            self.place_highlight(None);
             if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
             self.redraw_scroll_knob();
         }
@@ -4747,6 +4780,72 @@ impl App {
         }
     }
 
+    fn redraw_window_buttons(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_window {
+            glass.draw_window_controls(panel, self.layout.window_bar, &snap);
+        }
+    }
+
+    /// Put the playing frame on the current row. `slide_ms`
+    /// glides it from wherever it is now; None keeps a running
+    /// glide (retargeted if rows or buffer moved) or snaps.
+    fn place_highlight(&self, slide_ms: Option<u32>) {
+        if self.highlight_hold.get() { return; }
+        let mut slot = self.panel_highlight.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        let Some(glass) = &self.glass else { return };
+        let Some(idx) = self.current_index.filter(|i| *i < self.sidebar_row_heights.len()) else {
+            panel.set_visible(false);
+            self.highlight.set(None);
+            self.commit_dcomp("highlight hide");
+            return;
+        };
+        let s = ui::sane_scale(self.scale);
+        let to = ui::sidebar_row_top(&self.sidebar_row_heights, idx);
+        let w = (self.layout.sidebar.w - 28.0 * s).max(2.0).round();
+        let h = (self.sidebar_row_heights[idx] - 6.0 * s).max(2.0).round();
+        let base = self.sidebar_scroll_base;
+        let size_changed = (panel.rect.w - w).abs() > 0.5 || (panel.rect.h - h).abs() > 0.5;
+        if size_changed {
+            if let Err(e) = panel.resize(ui::Rect::new(0.0, 0.0, w, h)) {
+                self.log(&format!("highlight resize failed: {e}"));
+                return;
+            }
+            glass.draw_highlight(panel, w, h, self.scale);
+        }
+        let prev = self.highlight.get();
+        if slide_ms.is_none() && !size_changed
+            && prev.is_some_and(|m| (m.to - to).abs() < 0.5 && (m.base - base).abs() < 0.5) {
+            panel.set_visible(true);
+            return;
+        }
+        let (current, remaining) = match prev {
+            Some(m) => {
+                let t = m.started.elapsed().as_secs_f32();
+                let left = m.ms.saturating_sub((t * 1000.0) as u32);
+                (glass::ease_out_value(m.from, m.to, t, m.ms as f32 / 1000.0), left)
+            }
+            None => (to, 0),
+        };
+        let ms = slide_ms.unwrap_or(remaining);
+        let y = |top: f32| sidebar_overscan(self.scale) + top + 3.0 * s - base;
+        let x = (10.0 * s).round();
+        panel.set_offset(x, y(current));
+        panel.set_visible(true);
+        if ms > 0 && (current - to).abs() > 0.5 {
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                y(current), y(to), ms, &self.paths.logs.join("app.log"));
+        } else {
+            panel.set_offset(x, y(to));
+            self.commit_dcomp("highlight place");
+        }
+        self.highlight.set(Some(HighlightMove {
+            from: current, to, base, started: Instant::now(), ms,
+        }));
+    }
+
     fn redraw_sidebar_frame(&self) {
         if self.sidebar_page_anim.is_some()
             || (self.sidebar_merged_shown && !self.sidebar_settling) { return; }
@@ -4813,6 +4912,7 @@ impl App {
             glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
                 self.sidebar_scroll_base, sidebar_overscan(self.scale));
         }
+        self.place_highlight(None);
     }
 
     fn redraw_sidebar(&self) {
@@ -4930,7 +5030,8 @@ impl App {
             self.set_content_offset();
         }
         let dist = (target - from).abs();
-        let duration = (150.0 + dist * 0.12).min(300.0) as u32;
+        let duration = self.scroll_ms_override.take()
+            .unwrap_or((150.0 + dist * 0.12).min(300.0) as u32);
         if let Some(panel) = &self.panel_sidebar_content {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY,
                 -(over + (from - self.sidebar_scroll_base)),
@@ -7163,11 +7264,11 @@ impl App {
         }
         self.sort_offsets = offsets.clone();
         self.sort_anim = Some((Instant::now(), offsets));
-        self.highlight_state.set(None);
         self.ensure_spring_tick();
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.thumb_window_key = None;
         self.request_thumbs();
+        self.place_highlight(Some(380));
     }
 
     fn settings_row_activate(&mut self, row: usize) {
@@ -8604,7 +8705,6 @@ impl App {
         self.magnifier_anim.is_some()
             || !self.thumb_fade.is_empty()
             || self.sort_anim.is_some()
-            || matches!(self.highlight_state.get(), Some((_, at, _)) if at.elapsed().as_secs_f32() < 0.55)
             || matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45)
             || self.pressed_hit != Hit::None
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
@@ -8659,9 +8759,6 @@ impl App {
             }
             content = true;
         }
-        if matches!(self.highlight_state.get(), Some((_, at, _)) if at.elapsed().as_secs_f32() < 0.55) {
-            content = true;
-        }
         if matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45) {
             control = true;
         }
@@ -8677,7 +8774,10 @@ impl App {
             }
             control = true;
         }
-        if control { self.redraw_control(); }
+        if control {
+            self.redraw_control();
+            self.redraw_window_buttons();
+        }
         if content { self.redraw_sidebar_content(); }
         if frame { self.redraw_sidebar_frame(); }
         if !self.spring_anims_active() {
@@ -8686,6 +8786,7 @@ impl App {
             }
             // Final settle frame so no surface keeps a mid-spring value.
             self.redraw_control();
+            self.redraw_window_buttons();
             self.redraw_sidebar_content();
             self.redraw_sidebar_frame();
         }

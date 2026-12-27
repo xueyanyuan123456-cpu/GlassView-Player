@@ -172,7 +172,8 @@ pub struct UiSnapshot<'a> {
     /// build-new 64 animation inputs.
     pub thumb_fade: &'a std::collections::HashMap<std::path::PathBuf, std::time::Instant>,
     pub sort_offsets: &'a std::collections::HashMap<std::path::PathBuf, f32>,
-    pub highlight: Option<(f32, f32)>,
+    /// build-new 68: a separate visual draws the playing frame.
+    pub native_highlight: bool,
     pub icon_swap_t: f32,
     pub press_hit: Hit,
     pub press_scale: f32,
@@ -264,6 +265,7 @@ struct TextFormats {
     settings_label: IDWriteTextFormat,
     menu_label: IDWriteTextFormat,
     menu_hint: IDWriteTextFormat,
+    pill_label: IDWriteTextFormat,
 }
 
 struct Backdrop {
@@ -339,6 +341,11 @@ pub struct GlassRenderer {
     fx: std::cell::RefCell<Option<GlassFx>>,
     /// Refraction, dispersion (from the latest snapshot).
     lens: std::cell::Cell<(f32, f32, f32)>,
+    /// build-new 68: x origin of the current target; every
+    /// SetTransform must add it (merged drag panel).
+    base_x: std::cell::Cell<f32>,
+    /// build-new 68: playing-row frame lives on its own visual.
+    native_hl: std::cell::Cell<bool>,
     /// Whether the last panel used the shader or the fallback.
     shader_active: std::cell::Cell<bool>,
     thumb_bitmaps: std::cell::RefCell<(
@@ -398,6 +405,8 @@ impl GlassRenderer {
                 device,
                 fx: std::cell::RefCell::new(fx),
                 lens: std::cell::Cell::new((1.0, 0.2, 0.6)),
+                base_x: std::cell::Cell::new(0.0),
+                native_hl: std::cell::Cell::new(false),
                 shader_active: std::cell::Cell::new(false),
                 thumb_bitmaps: std::cell::RefCell::new((std::collections::HashMap::new(), std::collections::VecDeque::new())),
                 content_armed: std::cell::Cell::new(None),
@@ -465,6 +474,7 @@ impl GlassRenderer {
                 // build-new 40: menu labels 14.5 semibold (user).
                 menu_label: make(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true)?,
                 menu_hint: make(13.0, DWRITE_FONT_WEIGHT_BOLD, false, true)?,
+                pill_label: make(13.0, DWRITE_FONT_WEIGHT_BOLD, true, false)?,
             })
         }
     }
@@ -1048,7 +1058,7 @@ impl GlassRenderer {
         let place = |dx: f32, dy: f32| unsafe {
             self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
                 M11: k, M12: 0.0, M21: 0.0, M22: k,
-                M31: cx * (1.0 - k) + dx, M32: cy * (1.0 - k) + dy,
+                M31: cx * (1.0 - k) + dx + self.base_x.get(), M32: cy * (1.0 - k) + dy,
             });
         };
         if t > 0.0 {
@@ -1060,11 +1070,7 @@ impl GlassRenderer {
         }
         place(0.0, 0.0);
         draw(white(0.96 + 0.04 * t));
-        unsafe {
-            self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
-                M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0,
-            });
-        }
+        self.reset_transform();
     }
 
     fn button_bg(&self, r: Rect, hit: Hit, snap: &UiSnapshot) {
@@ -1101,11 +1107,11 @@ impl GlassRenderer {
     fn set_scale_transform(&self, cx: f32, cy: f32, k: f32) {
         unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
             M11: k, M12: 0.0, M21: 0.0, M22: k,
-            M31: cx * (1.0 - k), M32: cy * (1.0 - k) }); }
+            M31: cx * (1.0 - k) + self.base_x.get(), M32: cy * (1.0 - k) }); }
     }
     fn reset_transform(&self) {
         unsafe { self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
-            M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }); }
+            M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: self.base_x.get(), M32: 0.0 }); }
     }
 
     fn log_once(&self, msg: String) {
@@ -1728,14 +1734,15 @@ impl GlassRenderer {
         self.draw_star(
             c.favorites.x + 18.0 * s, btn_cy, 10.0 * s,
             if snap.favorites_mode || snap.current_favorited { 1.0 } else { 0.0 });
-        self.text(
+        self.reset_transform();
+        self.text_shadowed(
             "收藏夹",
             Rect::new(c.favorites.x + 30.0 * s, c.favorites.y,
                       c.favorites.w - 34.0 * s, c.favorites.h),
-            &fmt.center,
+            &fmt.pill_label,
             fg,
+            s,
         );
-        self.reset_transform();
         if snap.control_autohide {
             let (cx, cy) = (c.auto_hide.x + c.auto_hide.w / 2.0, btn_cy);
             self.fill_circle(cx, cy, 19.0 * s, accent(0.90));
@@ -1876,13 +1883,14 @@ impl GlassRenderer {
         self.draw_star(
             fav_btn.x + 18.0 * s, fav_btn.y + 18.0 * s, 10.0 * s,
             if snap.favorites_mode { 1.0 } else { 0.0 });
-        self.text(
+        self.reset_transform();
+        self.text_shadowed(
             "收藏夹",
             Rect::new(fav_btn.x + 30.0 * s, fav_btn.y, fav_btn.w - 34.0 * s, fav_btn.h),
-            &fmt.center,
+            &fmt.pill_label,
             fg,
+            s,
         );
-        self.reset_transform();
         // Sort + close buttons (top right), positions shared with hit test
         let (sort_btn, close_btn) =
             ui::sidebar_header_buttons(Rect::new(0.0, 0.0, sidebar.w, sidebar.h), s);
@@ -1993,7 +2001,23 @@ impl GlassRenderer {
         if !self.begin(panel) {
             return;
         }
+        // Captures (content_only) keep the frame baked in.
+        self.native_hl.set(snap.native_highlight && !self.content_only.get());
         self.draw_sidebar_content_inner(sidebar, snap, base_scroll, overscan);
+        self.native_hl.set(false);
+        self.end(panel);
+    }
+
+    /// build-new 68: the playing-row frame, drawn once into its
+    /// own surface; movement is a compositor offset animation.
+    pub fn draw_highlight(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(scale);
+        let r = Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0));
+        self.fill_rounded(r, 14.0 * s, white(0.10));
+        self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
         self.end(panel);
     }
 
@@ -2035,7 +2059,7 @@ impl GlassRenderer {
             // Right gutter reserved for the scrollbar thumb.
             let row = Rect::new(10.0 * s, y + 3.0 * s, sidebar.w - 28.0 * s, item_h - 6.0 * s);
             let is_current = snap.current_index == Some(i);
-            if is_current && snap.highlight.is_none() {
+            if is_current && !self.native_hl.get() {
                 // Current row frame (build-new 42): translucent
                 // bright fill + white rim, NO backdrop sampling.
                 // Rows are pre-drawn into the overscan content
@@ -2137,15 +2161,6 @@ impl GlassRenderer {
                 );
             }
         }
-        // build-new 65: sliding highlight ABOVE row content
-        // (64 drew it under thumbnails/text: invisible, 穿模).
-        // Rim + very light fill so content stays readable.
-        if let Some((top, hh)) = snap.highlight {
-            let hy = overscan + top - base_scroll + 3.0 * s;
-            let hrow = Rect::new(10.0 * s, hy, sidebar.w - 28.0 * s, (hh - 6.0 * s).max(0.0));
-            self.fill_rounded(hrow, 14.0 * s, white(0.07));
-            self.stroke_rounded(hrow, 14.0 * s, white(0.55), 1.2 * s);
-        }
     }
 
     /// build-new 60: sidebar as ONE panel, one begin/end, one
@@ -2166,14 +2181,8 @@ impl GlassRenderer {
         // build-new 61: chain is preallocated to max width;
         // draw right-aligned so the right edge never moves.
         let ox = (panel.chain_w() - sidebar.w).max(0.0);
-        if ox > 0.0 {
-            unsafe {
-                self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
-                    M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0,
-                    M31: ox, M32: 0.0,
-                });
-            }
-        }
+        self.base_x.set(ox);
+        self.reset_transform();
         let s = ui::sane_scale(snap.scale);
         self.draw_sidebar_backdrop_inner(sidebar, snap);
         // Rows clipped to the content viewport (below header);
@@ -2196,14 +2205,8 @@ impl GlassRenderer {
             let client = Rect::new(sidebar.x + k.x, sidebar.y + k.y, k.w, k.h);
             self.draw_scroll_knob_inner(client, k.x, k.y, snap);
         }
-        if ox > 0.0 {
-            unsafe {
-                self.d2d.SetTransform(&windows_numerics::Matrix3x2 {
-                    M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0,
-                    M31: 0.0, M32: 0.0,
-                });
-            }
-        }
+        self.base_x.set(0.0);
+        self.reset_transform();
         self.end(panel);
     }
 
@@ -2865,7 +2868,7 @@ impl GlassRenderer {
             // Glyphs white on dark glass (plugin window controls).
             let g = 5.5 * s;
             let lw = 1.7 * s;
-            self.hover_icon(cx, cy, t, s, 1.0, &|fg| {
+            self.hover_icon(cx, cy, t, s, self.press_k(snap, hit), &|fg| {
             match hit {
                 Hit::WinMin => {
                     self.line(cx - g, cy, cx + g, cy, fg, lw);
