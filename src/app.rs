@@ -1929,6 +1929,7 @@ impl App {
             match event_id {
                 MPV_EVENT_NONE => return,
                 MPV_EVENT_PLAYBACK_RESTART => {
+                    self.render_frame_forced();
                     if self.thumb_hold.is_some() {
                         let soon = Instant::now() + std::time::Duration::from_millis(400);
                         self.thumb_hold = self.thumb_hold.map(|at| at.min(soon));
@@ -6715,7 +6716,8 @@ impl App {
                 match seek_target {
                     Some(target) => {
                         self.eof_seen = false;
-                        let cmd = format!("seek {target:.3} absolute+keyframes");
+                        let mode = if self.get_property_flag("pause") { "exact" } else { "keyframes" };
+                        let cmd = format!("seek {target:.3} absolute+{mode}");
                         let old = self.get_property_double("time-pos").unwrap_or(0.0);
                         let ok = self.command(&cmd);
                         if ok {

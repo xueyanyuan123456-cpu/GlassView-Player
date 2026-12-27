@@ -1740,8 +1740,7 @@ impl GlassRenderer {
         let s = ui::sane_scale(snap.scale);
         let r = Rect::new(1.0, 1.0, client.w - 2.0, client.h - 2.0);
         self.glass_panel(client, r, r.w / 2.0, s, snap.glass_opacity);
-        self.fill_rounded(r, r.w / 2.0, white(0.38));
-        self.stroke_rounded(r, r.w / 2.0, white(0.70), 1.0 * s);
+        self.fill_rounded(r, r.w / 2.0, white(0.05));
         self.end(panel);
     }
 
@@ -2207,7 +2206,7 @@ impl GlassRenderer {
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
         self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
-        self.text_shadowed(
+        self.text(
             match snap.settings_page {
                 1 => "玻璃外观",
                 2 => "字幕·放大镜·缓存",
@@ -2216,7 +2215,6 @@ impl GlassRenderer {
             Rect::new(20.0 * s, 6.0 * s, 220.0 * s, 36.0 * s),
             &fmt.title,
             fg,
-            s,
         );
         // Header close (x) button; geometry shared with hit
         // testing via ui::settings_close_rect (panel-local here).
@@ -2294,12 +2292,11 @@ impl GlassRenderer {
             // box so long names are never squeezed.
             let is_slider = (snap.settings_page == 1 && ui::is_slider_row(i))
                 || (snap.settings_page == 2 && ui::is_media_slider_row(i));
-            self.text_shadowed(
+            self.text(
                 label,
                 Rect::new(24.0 * s, y, if is_slider { 100.0 * s } else { 192.0 * s }, row_h),
                 &fmt.settings_label,
                 fg,
-                s,
             );
             let editing = snap.settings_edit.filter(|(pg,r,_,_)| *pg==snap.settings_page && *r==i);
             let value = if let Some((_,_,txt,_))=editing { format!("{txt}|") } else { value.clone() };
@@ -2418,16 +2415,6 @@ impl GlassRenderer {
             self.stroke_rounded(pill, 16.0 * s, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
             self.text(&value, pill, &fmt.center, fg);
         }
-        self.text(
-            if self.shader_active.get() {
-                "玻璃：着色器已启用 · 改动即时保存"
-            } else {
-                "玻璃：回退模式（见 app.log）· 改动即时保存"
-            },
-            Rect::new(20.0 * s, rect.h - 34.0 * s, rect.w - 40.0 * s, 22.0 * s),
-            &fmt.small_ellipsis,
-            muted(0.92),
-        );
         self.end(panel);
     }
 

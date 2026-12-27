@@ -34,7 +34,7 @@ pub fn entry_path(dir: &Path, video: &Path) -> Option<PathBuf> {
     let mut h = fnv1a(0xcbf2_9ce4_8422_2325, video.to_string_lossy().to_lowercase().as_bytes());
     h = fnv1a(h, &meta.len().to_le_bytes());
     h = fnv1a(h, &mtime.as_nanos().to_le_bytes());
-    Some(dir.join(format!("{h:016x}.jpg")))
+    Some(dir.join(format!("{h:016x}.v2.jpg")))
 }
 
 pub fn load(file: &Path) -> Option<ThumbImage> {
@@ -65,8 +65,10 @@ pub fn store(file: &Path, img: &ThumbImage) {
     }
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, 85);
-    // Per-image Huffman tables: same pixels, smaller file.
-    encoder.set_optimized_huffman_tables(true);
+    // build-new 54: optimized Huffman writes component-separated
+    // scans that zune-jpeg 0.4 mis-decodes (block mosaic); keep
+    // default interleaved tables. Cache ext bumped to .v2.jpg so
+    // build-new 53 entries are ignored.
     if encoder
         .encode(&img.bgra, w, h, jpeg_encoder::ColorType::Bgra)
         .is_err()
@@ -119,12 +121,14 @@ mod tests {
         std::fs::write(&video, b"x").unwrap();
         let cache = dir.join("thumbs");
         let file = entry_path(&cache, &video).unwrap();
-        let img = ThumbImage { width: 32, height: 16, bgra: [10, 120, 200, 255].repeat(32 * 16) };
+        let mut px = Vec::new();
+        for y in 0..576u32 { for x in 0..324u32 { px.extend_from_slice(&[(x%256) as u8,(y%256) as u8,((x+y)%256) as u8,255]); } }
+        let img = ThumbImage { width: 324, height: 576, bgra: px };
         store(&file, &img);
         let back = load(&file).unwrap();
-        assert_eq!((back.width, back.height), (32, 16));
+        assert_eq!((back.width, back.height), (324, 576));
         for (a, b) in back.bgra.iter().zip(&img.bgra) {
-            assert!((*a as i16 - *b as i16).abs() <= 4);
+            assert!((*a as i16 - *b as i16).abs() <= 24);
         }
         std::fs::write(&video, b"xx").unwrap();
         assert_ne!(entry_path(&cache, &video).unwrap(), file);
