@@ -118,12 +118,6 @@ const WM_SIDEBAR_PAGE_TICK: u32 = WM_APP + 8;
 /// (magnifier/thumb/sort/highlight/icon/press/favorite),
 /// DwmFlush 240 Hz like morph/page/float, not WM_TIMER.
 const WM_SPRING_TICK: u32 = WM_APP + 9;
-/// build-new 76: deferred file load. A sidebar click first
-/// arms + commits the scroll/highlight compositor animation,
-/// then posts this so the heavy load runs one message-loop
-/// round later; rapid clicks overwrite the pending file and
-/// only the last one ever loads.
-const WM_DEFERRED_LOAD: u32 = WM_APP + 10;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -331,6 +325,24 @@ struct PopupWindow {
     _root: IDCompositionVisual,
     panel: Panel,
 }
+
+/// build-new 77: observed-property cache. Hot properties are
+/// subscribed once (mpv_observe_property) and read from here;
+/// the UI thread never blocks on the mpv core lock during
+/// load/seek/animation. Cold stats properties stay sync.
+#[derive(Default)]
+struct PropCache {
+    doubles: std::collections::HashMap<&'static str, f64>,
+    flags: std::collections::HashMap<&'static str, bool>,
+    strings: std::collections::HashMap<&'static str, String>,
+    /// Last time-pos notification (value, received-at) for
+    /// local-clock extrapolation between notifications.
+    pos_at: Option<(f64, Instant)>,
+}
+
+const HOT_DOUBLES: &[&str] = &["time-pos", "duration", "speed", "volume", "demuxer-cache-duration"];
+const HOT_FLAGS: &[&str] = &["pause", "seeking", "eof-reached", "mute", "paused-for-cache"];
+const HOT_STRINGS: &[&str] = &["demuxer-cache-state"];
 
 struct App {
     paths: PortablePaths,
@@ -586,6 +598,10 @@ struct App {
     /// mpv property names whose read error was already logged
     /// for the F5 overlay (first failure only, no log flood).
     stats_rc_logged: std::cell::RefCell<std::collections::HashSet<&'static str>>,
+    /// build-new 77: observed property cache + async command
+    /// reply bookkeeping (userdata -> command text for error logs).
+    prop_cache: std::cell::RefCell<PropCache>,
+    cmd_pending: std::cell::RefCell<std::collections::HashMap<u64, String>>,
     sidebar_anim: Option<AnimState>,
     settle_at: Option<Instant>,
     logged_no_glass: std::cell::Cell<bool>,
@@ -666,16 +682,6 @@ struct App {
     search_text: String,
     search_backup: Option<Vec<PlaylistItem>>,
     panel_search: std::cell::RefCell<Option<Panel>>,
-    /// build-new 76: file queued by play_index, loaded on
-    /// WM_DEFERRED_LOAD one loop round after the click so
-    /// the row animation starts (and commits) first.
-    pending_load: Option<PathBuf>,
-    /// File whose scroll/highlight animation play_index
-    /// already armed; load_file must not restart it.
-    preanimated_load: Option<(PathBuf, usize)>,
-    /// Thumbnail request postponed until the post-load hold
-    /// ends (first frame + 400 ms), not submitted on click.
-    thumbs_deferred: bool,
     /// build-new 58: playlist is m3u live channels (read-only:
     /// no cache, no favorites, no thumbnails, no resume).
     live_mode: bool,
@@ -1300,6 +1306,8 @@ impl App {
             seek_preview: None,
             pending_seek: std::cell::Cell::new(None),
             stats_rc_logged: std::cell::RefCell::new(std::collections::HashSet::new()),
+            prop_cache: std::cell::RefCell::new(PropCache::default()),
+            cmd_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
             sidebar_anim: None,
             settle_at: None,
             logged_no_glass: std::cell::Cell::new(false),
@@ -1348,9 +1356,6 @@ impl App {
             search_text: String::new(),
             search_backup: None,
             panel_search: std::cell::RefCell::new(panel_search),
-            pending_load: None,
-            preanimated_load: None,
-            thumbs_deferred: false,
             live_mode: false,
             gap_index: None,
             load_failed: false,
@@ -1523,6 +1528,21 @@ impl App {
         // it). Ask for warnings/errors only and append them to app.log.
         unsafe { (api.request_log_messages)(handle, c"warn".as_ptr()) };
 
+        // build-new 77: subscribe hot properties; values land
+        // in prop_cache via PROPERTY_CHANGE in drain_events.
+        for (name, format) in HOT_DOUBLES.iter().map(|n| (*n, MPV_FORMAT_DOUBLE))
+            .chain(HOT_FLAGS.iter().map(|n| (*n, MPV_FORMAT_FLAG)))
+            .chain(HOT_STRINGS.iter().map(|n| (*n, MPV_FORMAT_STRING)))
+        {
+            if let Ok(cn) = CString::new(name) {
+                let rc = unsafe { (api.observe_property)(handle, 0, cn.as_ptr(), format) };
+                if rc < 0 {
+                    glass::append_log(&log_path, &format!(
+                        "mpv observe {name} rejected rc={rc} {}", error_text(&api, rc)));
+                }
+            }
+        }
+
         let mut init = mpv_d3d11_init_params {
             device: self.device.as_raw(),
         };
@@ -1575,21 +1595,28 @@ impl App {
 
     // ---- mpv helpers -------------------------------------------------
 
-    /// Run an mpv command, logging rejection. Returns success.
-    /// Silent failure here hid the old framedrop/display-fps
-    /// no-ops for two builds; never swallow the return code.
+    /// build-new 77: queue an mpv command asynchronously.
+    /// Returns "queued", not "executed": the UI thread never
+    /// waits for the core (loadfile/seek during click animation
+    /// was the stall). Failures surface as COMMAND_REPLY in
+    /// drain_events and are logged with the command text.
     fn command(&self, cmd: &str) -> bool {
+        use std::sync::atomic::AtomicU64;
+        static NEXT_REPLY: AtomicU64 = AtomicU64::new(1);
         if let Some(mpv) = &self.mpv {
             if let Ok(c) = CString::new(cmd) {
-                let rc = unsafe { (mpv.loaded.api.command_string)(mpv.handle, c.as_ptr()) };
+                let id = NEXT_REPLY.fetch_add(1, Ordering::Relaxed);
+                let rc = unsafe {
+                    (mpv.loaded.api.command_string_async)(mpv.handle, id, c.as_ptr())
+                };
                 if rc < 0 {
-                    glass::append_log(
-                        &self.paths.logs.join("app.log"),
-                        &format!("mpv command '{cmd}' rejected rc={rc} {}",
-                            error_text(&mpv.loaded.api, rc)),
-                    );
+                    self.log(&format!("mpv command '{cmd}' queue rejected rc={rc} {}",
+                        error_text(&mpv.loaded.api, rc)));
                     return false;
                 }
+                let mut pending = self.cmd_pending.borrow_mut();
+                if pending.len() > 256 { pending.clear(); }
+                pending.insert(id, cmd.to_string());
                 return true;
             }
         }
@@ -1619,12 +1646,18 @@ impl App {
     }
 
     fn set_property_double(&self, name: &str, value: f64) {
+        // Optimistic cache: UI reads its own writes immediately;
+        // the PROPERTY_CHANGE notification confirms/corrects.
+        if let Some(key) = HOT_DOUBLES.iter().find(|n| **n == name) {
+            self.prop_cache.borrow_mut().doubles.insert(key, value);
+        }
         if let Some(mpv) = &self.mpv {
             if let Ok(n) = CString::new(name) {
                 let mut v = value;
                 let rc = unsafe {
-                    (mpv.loaded.api.set_property)(
+                    (mpv.loaded.api.set_property_async)(
                         mpv.handle,
+                        0,
                         n.as_ptr(),
                         MPV_FORMAT_DOUBLE,
                         &mut v as *mut _ as *mut c_void,
@@ -1640,12 +1673,16 @@ impl App {
     }
 
     fn set_property_flag(&self, name: &str, value: bool) {
+        if let Some(key) = HOT_FLAGS.iter().find(|n| **n == name) {
+            self.prop_cache.borrow_mut().flags.insert(key, value);
+        }
         if let Some(mpv) = &self.mpv {
             if let Ok(n) = CString::new(name) {
                 let mut v: i32 = if value { 1 } else { 0 };
                 unsafe {
-                    (mpv.loaded.api.set_property)(
+                    (mpv.loaded.api.set_property_async)(
                         mpv.handle,
+                        0,
                         n.as_ptr(),
                         MPV_FORMAT_FLAG,
                         &mut v as *mut _ as *mut c_void,
@@ -1663,6 +1700,30 @@ impl App {
     /// F5 overlay can log WHY a value shows as missing
     /// (unavailable vs unknown property) instead of a bare dash.
     fn get_property_double_rc(&self, name: &str) -> (Option<f64>, i32) {
+        // build-new 77: hot doubles come from the observed
+        // cache, never a sync core read. time-pos extrapolates
+        // on the local clock between notifications so the bar
+        // stays smooth at the (throttled) notify rate.
+        if HOT_DOUBLES.contains(&name) {
+            let cache = self.prop_cache.borrow();
+            if name == "time-pos" {
+                if let Some((pos, at)) = cache.pos_at {
+                    let paused = cache.flags.get("pause").copied().unwrap_or(false);
+                    let seeking = cache.flags.get("seeking").copied().unwrap_or(false);
+                    if paused || seeking {
+                        return (Some(pos), 0);
+                    }
+                    let speed = cache.doubles.get("speed").copied().unwrap_or(1.0);
+                    let mut v = pos + at.elapsed().as_secs_f64() * speed;
+                    if let Some(dur) = cache.doubles.get("duration") {
+                        if *dur > 0.0 { v = v.min(*dur); }
+                    }
+                    return (Some(v), 0);
+                }
+                return (None, -1);
+            }
+            return (cache.doubles.get(name).copied(), 0);
+        }
         let Some(mpv) = self.mpv.as_ref() else { return (None, -1) };
         let Ok(n) = CString::new(name) else { return (None, -1) };
         let mut v: f64 = 0.0;
@@ -1678,6 +1739,9 @@ impl App {
     }
 
     fn get_property_flag(&self, name: &str) -> bool {
+        if HOT_FLAGS.contains(&name) {
+            return self.prop_cache.borrow().flags.get(name).copied().unwrap_or(false);
+        }
         if let Some(mpv) = &self.mpv {
             if let Ok(n) = CString::new(name) {
                 let mut v: i32 = 0;
@@ -1700,6 +1764,9 @@ impl App {
     }
 
     fn get_property_string_rc(&self, name: &str) -> (Option<String>, i32) {
+        if HOT_STRINGS.contains(&name) {
+            return (self.prop_cache.borrow().strings.get(name).cloned(), 0);
+        }
         let Some(mpv) = self.mpv.as_ref() else { return (None, -1) };
         let Ok(n) = CString::new(name) else { return (None, -1) };
         let mut ptr: *mut std::ffi::c_char = std::ptr::null_mut();
@@ -2036,11 +2103,6 @@ impl App {
     }
 
     fn load_file(&mut self, file: PathBuf) {
-        // A direct load supersedes any queued click load.
-        self.pending_load = None;
-        let preanimated = self.preanimated_load.take()
-            .filter(|(f, _)| same_path(f, &file))
-            .map(|(_, idx)| idx);
         // build-new 58: m3u = live channel list, read-only.
         if self.search_open
             && !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
@@ -2070,8 +2132,6 @@ impl App {
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         self.pending_seek.set(None);
-        self.command(&format!("raw loadfile \"{escaped}\" replace"));
-        self.set_property_flag("pause", false);
         self.eof_seen = false;
         self.load_failed = false;
         self.gap_index = None;
@@ -2083,25 +2143,25 @@ impl App {
         let same_list = self.playlist.iter().any(|i| same_path(&i.path, &file));
         let was_favorites = self.favorites_mode;
         let old_scroll = self.sidebar_display_scroll();
-        if self.favorites_mode {
+        // build-new 77: same list (plain folder view, no
+        // search filter) keeps playlist + row heights as-is;
+        // rebuilding 1164 rows on every click was pure stall.
+        let keep_list = same_list && !self.favorites_mode && !self.search_open;
+        if keep_list {
+            // playlist unchanged
+        } else if self.favorites_mode {
             self.playlist = self.favorites_items();
             if !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
                 // Playing outside favorites exits favorites view.
                 self.favorites_mode = false;
                 self.playlist = self.playlist_for_file(&file);
             }
+            self.refresh_sidebar_row_heights();
         } else {
             self.playlist = self.playlist_for_file(&file);
-        }
-        self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
-        // build-new 76: same list = row heights cannot have
-        // changed since they were computed for this list;
-        // recomputing 1164 heights (and invalidating the
-        // thumbnail window) on every click was pure hitch.
-        if !(same_list && !was_favorites && !self.search_open
-            && self.sidebar_row_heights.len() == self.playlist.len()) {
             self.refresh_sidebar_row_heights();
         }
+        self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
         let slide = same_list && was_favorites == self.favorites_mode
             && self.sidebar_on_screen() && self.current_index.is_some();
         if !slide {
@@ -2132,13 +2192,7 @@ impl App {
         // that never report a first frame.
         self.thumb_hold = Some(Instant::now() + std::time::Duration::from_secs(5));
         self.sync_thumb_pause();
-        if slide && !self.search_open && preanimated == self.current_index {
-            // build-new 76: play_index already armed the
-            // scroll + highlight glide and committed it
-            // before this load was posted; restarting it
-            // here (forced rebase redraw + re-glide) was
-            // the click hitch. Leave the compositor alone.
-        } else if let Some(centered) = target {
+        if let Some(centered) = target {
             // Redraw at the old position without snapping the
             // frame, then glide list and frame together.
             self.highlight_hold.set(true);
@@ -2151,12 +2205,15 @@ impl App {
         } else {
             self.sync_sidebar_scroll(true);
         }
-        // build-new 76: thumbnails are deferred until the
-        // post-load hold ends (poll_thumbs), so submitting
-        // the visible window never competes with the click
-        // animation or the video open. Same list keeps the
-        // already-drawn rows; new rows fill in after.
-        self.thumbs_deferred = true;
+        // build-new 77: animation armed + committed first,
+        // then the async loadfile queues behind it. Rapid
+        // clicks queue multiple loadfiles; mpv replace means
+        // only the last actually opens. Thumbnails defer to
+        // poll_thumbs after the post-load hold (no sync
+        // request on the click path).
+        self.commit_dcomp("load_file animation arm");
+        self.command(&format!("raw loadfile \"{escaped}\" replace"));
+        self.set_property_flag("pause", false);
         // Favorite button opacity was pinned 0 at startup (no
         // file yet) and show_ui() early-returns while the UI is
         // already visible, so it never came back (build #22:
@@ -2169,15 +2226,12 @@ impl App {
             self.ui_visible, self.layout.favorite_btn.x, self.layout.favorite_btn.y,
             self.layout.favorite_btn.w, self.layout.favorite_btn.h,
             self.favorites.count(), self.favorites_mode));
-        // build-new 76: same list = sidebar content/frame,
-        // capsule and window controls are unchanged; only
-        // the control bar (favorite pill) and floating star
-        // depend on the new file. Full redraw_ui repainted
-        // every surface on every click.
-        if same_list && !self.search_open && !was_favorites
-            && was_favorites == self.favorites_mode {
+        if slide {
+            // Same list: sidebar content is animating on its
+            // compositor layers; only control bar + header
+            // need fresh pixels.
             self.redraw_control();
-            self.redraw_float_buttons();
+            self.redraw_sidebar_frame();
         } else {
             self.redraw_ui();
         }
@@ -2359,16 +2413,9 @@ impl App {
         self.rate_sample = None;
         self.set_property_double("speed", speed);
         if verbose {
-            let readback = self.get_property_double("speed");
-            self.log(&format!(
-                "set_speed {speed:.2} mpv_readback={} framedrop={} video-sync={}",
-                readback.map(|v| format!("{v:.2}")).unwrap_or_else(|| "<unavailable>".into()),
-                self.get_property_string("framedrop").unwrap_or_else(|| "?".into()),
-                self.get_property_string("video-sync").unwrap_or_else(|| "?".into())));
-            if readback.map(|v| (v - speed).abs() > 0.01).unwrap_or(true) {
-                self.log("set_speed readback mismatch, retrying via command");
-                self.command(&format!("set speed {speed}"));
-            }
+            // build-new 77: set is async; cache holds the
+            // optimistic value, PROPERTY_CHANGE confirms.
+            self.log(&format!("set_speed {speed:.2} queued (async)"));
         }
         self.sync_thumb_pause();
         if let Some(worker) = &self.thumb_worker {
@@ -2395,9 +2442,67 @@ impl App {
             if event.is_null() {
                 return;
             }
-            let (event_id, error, data) = unsafe { ((*event).event_id, (*event).error, (*event).data) };
+            let (event_id, error, reply, data) = unsafe { ((*event).event_id, (*event).error, (*event).reply_userdata, (*event).data) };
             match event_id {
                 MPV_EVENT_NONE => return,
+                MPV_EVENT_COMMAND_REPLY => {
+                    let cmd = self.cmd_pending.borrow_mut().remove(&reply);
+                    if error < 0 {
+                        let text = match &self.mpv {
+                            Some(mpv) => error_text(&mpv.loaded.api, error),
+                            None => format!("error {error}"),
+                        };
+                        self.log(&format!("mpv command '{}' failed rc={error} {text}",
+                            cmd.as_deref().unwrap_or("?")));
+                    }
+                }
+                MPV_EVENT_PROPERTY_CHANGE if !data.is_null() => {
+                    let prop = unsafe { &*(data as *const mpv_event_property) };
+                    if !prop.name.is_null() {
+                        let name = unsafe { std::ffi::CStr::from_ptr(prop.name) }
+                            .to_string_lossy().into_owned();
+                        let mut cache = self.prop_cache.borrow_mut();
+                        match prop.format {
+                            MPV_FORMAT_DOUBLE if !prop.data.is_null() => {
+                                let v = unsafe { *(prop.data as *const f64) };
+                                if let Some(key) = HOT_DOUBLES.iter().find(|n| **n == name) {
+                                    cache.doubles.insert(key, v);
+                                    if name == "time-pos" {
+                                        cache.pos_at = Some((v, Instant::now()));
+                                    }
+                                }
+                            }
+                            MPV_FORMAT_FLAG if !prop.data.is_null() => {
+                                let v = unsafe { *(prop.data as *const i32) } != 0;
+                                if let Some(key) = HOT_FLAGS.iter().find(|n| **n == name) {
+                                    cache.flags.insert(key, v);
+                                }
+                            }
+                            MPV_FORMAT_STRING if !prop.data.is_null() => {
+                                let ptr = unsafe { *(prop.data as *const *const std::ffi::c_char) };
+                                if !ptr.is_null() {
+                                    let v = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                                        .to_string_lossy().into_owned();
+                                    if let Some(key) = HOT_STRINGS.iter().find(|n| **n == name) {
+                                        cache.strings.insert(key, v);
+                                    }
+                                }
+                            }
+                            MPV_FORMAT_NONE => {
+                                // Property became unavailable
+                                // (e.g. duration between files).
+                                if let Some(key) = HOT_DOUBLES.iter().find(|n| **n == name) {
+                                    cache.doubles.remove(key);
+                                    if name == "time-pos" { cache.pos_at = None; }
+                                }
+                                if let Some(key) = HOT_STRINGS.iter().find(|n| **n == name) {
+                                    cache.strings.remove(key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 MPV_EVENT_PLAYBACK_RESTART => {
                     self.render_frame_forced();
                     if self.thumb_hold.is_some() {
@@ -6662,51 +6767,9 @@ impl App {
             self.load_channel(index);
             return;
         }
-        let Some(item) = self.playlist.get(index).cloned() else { return };
-        // build-new 76: animation first, load one loop
-        // round later. Optimistically move the current row
-        // and arm the compositor scroll/highlight glide +
-        // commit NOW, then post the heavy load (mpv open,
-        // playlist rebuild, redraws) as WM_DEFERRED_LOAD.
-        // Rapid clicks just overwrite pending_load, so only
-        // the last file loads; prev/next keep stepping from
-        // the optimistic index.
-        let first = self.pending_load.is_none();
-        self.pending_load = Some(item.path);
-        self.current_index = Some(index);
-        self.gap_index = None;
-        if self.sidebar_on_screen() {
-            self.animate_to_row(index);
+        if let Some(item) = self.playlist.get(index).cloned() {
+            self.load_file(item.path);
         }
-        self.commit_dcomp("deferred load animation");
-        if first {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_DEFERRED_LOAD,
-                    WPARAM(0), LPARAM(0));
-            }
-        }
-    }
-
-    /// Center row `index` with the same CENTER_MS glide
-    /// load_file used, armed on the compositor. Near rows
-    /// need no content redraw (buffer already covers them);
-    /// set_sidebar_scroll rebases only when the target
-    /// leaves the overscan buffer.
-    fn animate_to_row(&mut self, index: usize) {
-        if index >= self.sidebar_row_heights.len() {
-            return;
-        }
-        let view = (self.layout.sidebar.h
-            - ui::sidebar_header_h(self.scale)).max(0.0);
-        let centered = ui::clamp_scroll(
-            self.layout.sidebar,
-            ui::sidebar_row_top(&self.sidebar_row_heights, index)
-                - (view - self.sidebar_row_heights[index]) / 2.0,
-            &self.sidebar_row_heights, self.scale);
-        self.scroll_ms_override = Some(CENTER_MS);
-        self.set_sidebar_scroll(centered, true);
-        self.scroll_ms_override = None;
-        self.place_highlight(Some(CENTER_MS));
     }
 
     fn play_relative(&mut self, delta: i32) {
@@ -7864,16 +7927,7 @@ impl App {
                 _ => {}
             }
         }
-        // build-new 76: a queued click load already armed
-        // its animation; a full redraw here would repaint
-        // every surface before the deferred load even runs.
-        // Press rebound is covered by the spring tick.
-        if self.pending_load.is_some() {
-            self.redraw_control();
-            self.redraw_sidebar_frame();
-        } else {
-            self.redraw_ui();
-        }
+        self.redraw_ui();
         true
     }
 
@@ -8319,11 +8373,10 @@ impl App {
         if self.thumb_hold.is_some_and(|at| now >= at) {
             self.thumb_hold = None;
             self.sync_thumb_pause();
-            if self.thumbs_deferred {
-                self.thumbs_deferred = false;
-                self.thumb_window_key = None;
-                self.request_thumbs();
-            }
+            // build-new 77: deferred thumbnail request lands
+            // here (first frame + 400ms), not on click.
+            self.thumb_window_key = None;
+            self.request_thumbs();
         }
         if self.thumb_retry_at.is_some_and(|at| now >= at) {
             self.thumb_retry_at = None;
@@ -8349,12 +8402,6 @@ impl App {
     }
 
     fn request_thumbs(&mut self) {
-        // build-new 76: a click load is queued; thumbnail
-        // submission waits for the deferred load + hold.
-        if self.pending_load.is_some() {
-            self.thumbs_deferred = true;
-            return;
-        }
         // build-new 52: nothing is extracted while the sidebar
         // is off screen (temporary favorites reveal included).
         if self.live_mode || self.playlist.is_empty() || !self.sidebar_revealed {
@@ -9521,7 +9568,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK | WM_DEFERRED_LOAD => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -9665,15 +9712,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_SPRING_TICK => {
             app.on_spring_tick();
-            LRESULT(0)
-        }
-        WM_DEFERRED_LOAD => {
-            // build-new 76: one loop round after the click;
-            // pending_load holds only the LAST rapid click.
-            if let Some(file) = app.pending_load.take() {
-                app.preanimated_load = app.current_index.map(|i| (file.clone(), i));
-                app.load_file(file);
-            }
             LRESULT(0)
         }
         WM_MPV_EVENT => {

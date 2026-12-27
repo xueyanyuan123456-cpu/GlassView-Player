@@ -57,6 +57,12 @@ pub type FnMpvSetOptionString =
 pub type FnMpvSetPropertyString =
     unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int;
 pub type FnMpvCommandString = unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> c_int;
+pub type FnMpvCommandStringAsync =
+    unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char) -> c_int;
+pub type FnMpvSetPropertyAsync =
+    unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int, *mut c_void) -> c_int;
+pub type FnMpvObserveProperty =
+    unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int) -> c_int;
 pub type FnMpvClientApiVersion = unsafe extern "C" fn() -> u64;
 pub type FnMpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 pub type FnMpvRenderContextCreate = unsafe extern "C" fn(
@@ -90,6 +96,16 @@ pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
+pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
+
+/// `mpv_event_property` from client.h.
+#[repr(C)]
+pub struct mpv_event_property {
+    pub name: *const c_char,
+    pub format: c_int,
+    pub data: *mut c_void,
+}
 
 /// `mpv_event` from client.h.
 #[repr(C)]
@@ -146,6 +162,9 @@ pub struct MpvApi {
     pub set_option_string: FnMpvSetOptionString,
     pub set_property_string: FnMpvSetPropertyString,
     pub command_string: FnMpvCommandString,
+    pub command_string_async: FnMpvCommandStringAsync,
+    pub set_property_async: FnMpvSetPropertyAsync,
+    pub observe_property: FnMpvObserveProperty,
     pub client_api_version: FnMpvClientApiVersion,
     pub error_string: FnMpvErrorString,
     pub render_context_create: FnMpvRenderContextCreate,
@@ -220,6 +239,9 @@ mod loader {
             set_option_string: sym!("mpv_set_option_string", FnMpvSetOptionString),
             set_property_string: sym!("mpv_set_property_string", FnMpvSetPropertyString),
             command_string: sym!("mpv_command_string", FnMpvCommandString),
+            command_string_async: sym!("mpv_command_string_async", FnMpvCommandStringAsync),
+            set_property_async: sym!("mpv_set_property_async", FnMpvSetPropertyAsync),
+            observe_property: sym!("mpv_observe_property", FnMpvObserveProperty),
             client_api_version: sym!("mpv_client_api_version", FnMpvClientApiVersion),
             error_string: sym!("mpv_error_string", FnMpvErrorString),
             render_context_create: sym!(
