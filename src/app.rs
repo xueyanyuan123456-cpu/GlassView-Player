@@ -105,6 +105,9 @@ const WM_MPV_EVENT: u32 = WM_APP + 2;
 const WM_THUMB_READY: u32 = WM_APP + 3;
 /// build-new 45: settings page spring tick (WM_APP + 4 is morph).
 const WM_PAGE_TICK: u32 = WM_APP + 5;
+/// build-new 49: star/gear Apple pop tick, same DwmFlush
+/// compositor clock as morph/page (240 Hz), not WM_TIMER.
+const WM_FLOAT_TICK: u32 = WM_APP + 6;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -374,6 +377,9 @@ struct App {
     float_dust_until: [Option<Instant>; 2],
     /// build-new 37 Apple elastic pop per float button.
     float_pop: [Option<FloatPop>; 2],
+    /// build-new 49: DwmFlush tick thread (running, pending)
+    /// driving float_pop; None when no pop is in flight.
+    float_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     toggle_anim_until: Option<Instant>,
     dust_live: Option<DustLive>,
     /// build-new 34 hosted dust visual in the main tree +
@@ -981,6 +987,7 @@ impl App {
             settings_btn_revealed: false,
             float_dust_until: [None, None],
             float_pop: [None, None],
+            float_tick: None,
             toggle_anim_until: None,
             dust_live: None,
             dust_host: None,
@@ -4023,6 +4030,15 @@ impl App {
         }
     }
 
+    /// build-new 49: redraw only star + gear panels (pop tick
+    /// path); full redraw_ui per tick starved the 62 Hz timer.
+    fn redraw_float_buttons(&self) {
+        let Some(glass) = &self.glass else { return };
+        let snap = self.snapshot();
+        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+        if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
+    }
+
     fn redraw_control(&self) {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
@@ -4582,6 +4598,7 @@ impl App {
             return;
         }
         self.float_pop[which] = None;
+        if self.float_pop.iter().all(|p| p.is_none()) { self.stop_float_tick(); }
         if revealed {
             self.restore_cursor();
             if self.current_file.is_some() && self.get_property_flag("pause") {
@@ -4747,8 +4764,10 @@ impl App {
             let o = self.float_pop[which].as_ref().map(|p| p.motion.pop_opacity()).unwrap_or(0.0);
             panel.set_opacity(o);
         }
+        self.ensure_float_tick();
+        // 16 ms timer only as occlusion watchdog backstop.
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
-        self.redraw_ui();
+        self.redraw_float_buttons();
         self.commit_dcomp("float pop");
         self.log(&format!("float[{which}] pop revealed={revealed}"));
     }
@@ -4776,10 +4795,55 @@ impl App {
             }
         }
         if active || self.float_pop.iter().any(|p| p.is_some()) {
-            self.redraw_ui();
+            self.redraw_float_buttons();
             self.commit_dcomp("float pop tick");
         }
+        if self.float_pop.iter().all(|p| p.is_none()) {
+            self.stop_float_tick();
+        }
         active
+    }
+
+    /// build-new 49: one message per compositor frame
+    /// (240 Hz here), same clock as morph/page ticks;
+    /// WM_TIMER tops out near 64 Hz and made the pop judder
+    /// next to the fluid settings morph.
+    fn ensure_float_tick(&mut self) {
+        if self.float_tick.is_some() {
+            return;
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicBool::new(false));
+        let (run, pen, hwnd) = (running.clone(), pending.clone(), self.hwnd.0 as usize);
+        std::thread::spawn(move || {
+            while run.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !pen.swap(true, Ordering::AcqRel)
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_FLOAT_TICK,
+                                     WPARAM(0), LPARAM(0))
+                    }.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.float_tick = Some((running, pending));
+    }
+
+    fn stop_float_tick(&mut self) {
+        if let Some((running, _)) = self.float_tick.take() {
+            running.store(false, Ordering::Release);
+        }
+    }
+
+    fn on_float_tick(&mut self) {
+        if let Some((_, pending)) = &self.float_tick {
+            pending.store(false, Ordering::Release);
+        }
+        self.tick_float_pop();
     }
 
     /// build-new 31: eye-mode suite wake/hide animates the
@@ -7238,7 +7302,12 @@ impl App {
             active = true;
             self.tick_dust_live();
         }
-        if self.tick_float_pop() {
+        // build-new 49: pop advances on DwmFlush ticks; the
+        // 16 ms timer only lands it if ticks stall (occluded).
+        if self.float_pop.iter().flatten().any(|p| p.last.elapsed() > std::time::Duration::from_millis(250)) {
+            self.tick_float_pop();
+        }
+        if self.float_pop.iter().any(|p| p.is_some()) {
             active = true;
         }
         if matches!(&self.dust_host, Some((_, until)) if Instant::now() >= *until) {
@@ -7544,7 +7613,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -7663,6 +7732,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_PAGE_TICK => {
             app.on_page_tick();
+            LRESULT(0)
+        }
+        WM_FLOAT_TICK => {
+            app.on_float_tick();
             LRESULT(0)
         }
         WM_MPV_EVENT => {
