@@ -1,0 +1,130 @@
+name: build
+on:
+  push:
+    branches: [svp]
+  workflow_dispatch:
+
+jobs:
+  libmpv:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git unzip curl mingw-w64-x86_64-gcc mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-libass
+            mingw-w64-x86_64-libplacebo mingw-w64-x86_64-spirv-cross
+            mingw-w64-x86_64-shaderc mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-lcms2 mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-x86_64-libarchive
+      # Same mpv, speed patch and options as build-new 4; only
+      # VapourSynth is enabled so the SVP filter can load.
+      - name: Build libmpv
+        run: |
+          git config --global core.autocrlf false
+          git clone --depth 1 --branch v0.42.0 https://github.com/mpv-player/mpv.git mpv-src
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git amf-src
+          git -C amf-src sparse-checkout set amf/public/include
+          mkdir -p /mingw64/include/AMF /mingw64/lib/pkgconfig
+          cp -r amf-src/amf/public/include/* /mingw64/include/AMF/
+          curl -fL -o vs.zip https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip
+          unzip -q -o vs.zip "sdk/include/*"
+          cp sdk/include/vapoursynth/*.h /mingw64/include/
+          printf 'Name: vapoursynth-script\nDescription: headers from R70\nVersion: 70\nCflags: -I/mingw64/include\n' > /mingw64/lib/pkgconfig/vapoursynth-script.pc
+          cd mpv-src
+          git apply -v --ignore-whitespace ../mpv-patches/0001-speed-rework.patch
+          meson setup build --buildtype=release -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Djavascript=disabled -Dvapoursynth=enabled -Dcdda=disabled -Ddvda=disabled -Ddvdnav=disabled -Dlibbluray=disabled -Dwin32-smtc=disabled -Drubberband=disabled -Duchardet=disabled -Degl-angle=disabled -Degl-angle-win32=disabled -Damf=enabled
+          meson compile -C build
+          grep -a -q amf_frc build/libmpv-2.dll
+          grep -a -q VSScript build/libmpv-2.dll
+          strip build/libmpv-2.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv
+          path: mpv-src/build/libmpv-2.dll
+
+  windows:
+    needs: libmpv
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libmpv
+          path: libmpv
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Test and build exe
+        shell: bash
+        env:
+          GV_BUILD_ID: svp-1
+        run: |
+          set -o pipefail
+          if ! { cargo test --release --target x86_64-pc-windows-msvc --message-format=short && cargo build --release --target x86_64-pc-windows-msvc --message-format=short; } 2>&1 | tee out.txt; then
+            msg=$(grep -E "error|panicked|FAILED|assert|left:|right:" out.txt | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
+            exit 1
+          fi
+
+      - name: Assemble package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "dist\GlassView-Player"
+          $vs = "$pkg\svp\vapoursynth"
+          New-Item -ItemType Directory -Force "$pkg\dll", $vs, "$vs\vapoursynth64\plugins", "$pkg\data" | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\glassview-player.exe "$pkg\GlassView-Player.exe"
+          Copy-Item dll\*.dll "$pkg\dll\"
+          Copy-Item libmpv\libmpv-2.dll "$pkg\dll\libmpv-2.dll" -Force
+          Copy-Item svp\svp.vpy "$pkg\svp\"
+          if ((Get-ChildItem "$pkg\dll" -Filter *.dll).Count -ne 115) { throw "dll count is not 115" }
+
+          Invoke-WebRequest https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip -OutFile py.zip
+          Expand-Archive py.zip -DestinationPath $vs -Force
+          Invoke-WebRequest https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip -OutFile vs.zip
+          Expand-Archive vs.zip -DestinationPath $vs -Force
+          Copy-Item (Get-ChildItem "$vs\wheel\*cp312*.whl").FullName whl.zip
+          Expand-Archive whl.zip -DestinationPath whl -Force
+          Copy-Item whl\*.pyd $vs
+          Copy-Item whl\VapourSynth-70.data\data\Lib\site-packages\vapoursynth.dll $vs
+          Remove-Item "$vs\wheel", "$vs\sdk", "$vs\doc" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # SVPFlow plugins from svp4mpv, pinned commit.
+          Invoke-WebRequest https://codeload.github.com/Brobeda/svp4mpv/zip/9f6236d -OutFile svp4mpv.zip
+          Expand-Archive svp4mpv.zip -DestinationPath svp4mpv -Force
+          $third = Get-ChildItem svp4mpv -Recurse -Directory -Filter third_party | Select-Object -First 1
+          Copy-Item "$($third.FullName)\svpflow1_vs.dll" "$vs\vapoursynth64\plugins\"
+          Copy-Item "$($third.FullName)\svpflow2_vs.dll" "$vs\vapoursynth64\plugins\"
+
+      # No GPU on the runner: proves VapourSynth + SVPFlow load and
+      # mpv runs a passthrough script with this dll set. It does
+      # not prove real SVP interpolation.
+      - name: Load test
+        shell: pwsh
+        run: |
+          $vs = "dist\GlassView-Player\svp\vapoursynth"
+          $out = & "$vs\python.exe" -c "import vapoursynth as vs; c=vs.core; hasattr(c,'svp1') or c.std.LoadPlugin(r'$vs\vapoursynth64\plugins\svpflow1_vs.dll'); hasattr(c,'svp2') or c.std.LoadPlugin(r'$vs\vapoursynth64\plugins\svpflow2_vs.dll'); print(c.svp1); print(c.svp2)" 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::runtime: $($out -replace "`r?`n",'%0A')"; exit 1 }
+          Copy-Item -Recurse dist\GlassView-Player "test dir"
+          Set-Content "test dir\svp\ci-test.vpy" "clip = video_in`nclip.set_output()"
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          $out = python scripts\ci-vf-test.py "test dir" 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) {
+            $tail = ($out -split "`r?`n" | Select-Object -Last 30) -join '%0A'
+            Write-Host "::error::$tail"; exit 1
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassView-Player-svp-1
+          path: dist/
