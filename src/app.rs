@@ -118,6 +118,12 @@ const WM_SIDEBAR_PAGE_TICK: u32 = WM_APP + 8;
 /// (magnifier/thumb/sort/highlight/icon/press/favorite),
 /// DwmFlush 240 Hz like morph/page/float, not WM_TIMER.
 const WM_SPRING_TICK: u32 = WM_APP + 9;
+/// build-new 76: deferred file load. A sidebar click first
+/// arms + commits the scroll/highlight compositor animation,
+/// then posts this so the heavy load runs one message-loop
+/// round later; rapid clicks overwrite the pending file and
+/// only the last one ever loads.
+const WM_DEFERRED_LOAD: u32 = WM_APP + 10;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -660,6 +666,16 @@ struct App {
     search_text: String,
     search_backup: Option<Vec<PlaylistItem>>,
     panel_search: std::cell::RefCell<Option<Panel>>,
+    /// build-new 76: file queued by play_index, loaded on
+    /// WM_DEFERRED_LOAD one loop round after the click so
+    /// the row animation starts (and commits) first.
+    pending_load: Option<PathBuf>,
+    /// File whose scroll/highlight animation play_index
+    /// already armed; load_file must not restart it.
+    preanimated_load: Option<(PathBuf, usize)>,
+    /// Thumbnail request postponed until the post-load hold
+    /// ends (first frame + 400 ms), not submitted on click.
+    thumbs_deferred: bool,
     /// build-new 58: playlist is m3u live channels (read-only:
     /// no cache, no favorites, no thumbnails, no resume).
     live_mode: bool,
@@ -1332,6 +1348,9 @@ impl App {
             search_text: String::new(),
             search_backup: None,
             panel_search: std::cell::RefCell::new(panel_search),
+            pending_load: None,
+            preanimated_load: None,
+            thumbs_deferred: false,
             live_mode: false,
             gap_index: None,
             load_failed: false,
@@ -2017,6 +2036,11 @@ impl App {
     }
 
     fn load_file(&mut self, file: PathBuf) {
+        // A direct load supersedes any queued click load.
+        self.pending_load = None;
+        let preanimated = self.preanimated_load.take()
+            .filter(|(f, _)| same_path(f, &file))
+            .map(|(_, idx)| idx);
         // build-new 58: m3u = live channel list, read-only.
         if self.search_open
             && !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
@@ -2070,7 +2094,14 @@ impl App {
             self.playlist = self.playlist_for_file(&file);
         }
         self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
-        self.refresh_sidebar_row_heights();
+        // build-new 76: same list = row heights cannot have
+        // changed since they were computed for this list;
+        // recomputing 1164 heights (and invalidating the
+        // thumbnail window) on every click was pure hitch.
+        if !(same_list && !was_favorites && !self.search_open
+            && self.sidebar_row_heights.len() == self.playlist.len()) {
+            self.refresh_sidebar_row_heights();
+        }
         let slide = same_list && was_favorites == self.favorites_mode
             && self.sidebar_on_screen() && self.current_index.is_some();
         if !slide {
@@ -2101,7 +2132,13 @@ impl App {
         // that never report a first frame.
         self.thumb_hold = Some(Instant::now() + std::time::Duration::from_secs(5));
         self.sync_thumb_pause();
-        if let Some(centered) = target {
+        if slide && !self.search_open && preanimated == self.current_index {
+            // build-new 76: play_index already armed the
+            // scroll + highlight glide and committed it
+            // before this load was posted; restarting it
+            // here (forced rebase redraw + re-glide) was
+            // the click hitch. Leave the compositor alone.
+        } else if let Some(centered) = target {
             // Redraw at the old position without snapping the
             // frame, then glide list and frame together.
             self.highlight_hold.set(true);
@@ -2114,7 +2151,12 @@ impl App {
         } else {
             self.sync_sidebar_scroll(true);
         }
-        self.request_thumbs();
+        // build-new 76: thumbnails are deferred until the
+        // post-load hold ends (poll_thumbs), so submitting
+        // the visible window never competes with the click
+        // animation or the video open. Same list keeps the
+        // already-drawn rows; new rows fill in after.
+        self.thumbs_deferred = true;
         // Favorite button opacity was pinned 0 at startup (no
         // file yet) and show_ui() early-returns while the UI is
         // already visible, so it never came back (build #22:
@@ -2127,7 +2169,18 @@ impl App {
             self.ui_visible, self.layout.favorite_btn.x, self.layout.favorite_btn.y,
             self.layout.favorite_btn.w, self.layout.favorite_btn.h,
             self.favorites.count(), self.favorites_mode));
-        self.redraw_ui();
+        // build-new 76: same list = sidebar content/frame,
+        // capsule and window controls are unchanged; only
+        // the control bar (favorite pill) and floating star
+        // depend on the new file. Full redraw_ui repainted
+        // every surface on every click.
+        if same_list && !self.search_open && !was_favorites
+            && was_favorites == self.favorites_mode {
+            self.redraw_control();
+            self.redraw_float_buttons();
+        } else {
+            self.redraw_ui();
+        }
         self.set_title(&format!("{name} - GlassView Player"));
     }
 
@@ -6609,9 +6662,51 @@ impl App {
             self.load_channel(index);
             return;
         }
-        if let Some(item) = self.playlist.get(index).cloned() {
-            self.load_file(item.path);
+        let Some(item) = self.playlist.get(index).cloned() else { return };
+        // build-new 76: animation first, load one loop
+        // round later. Optimistically move the current row
+        // and arm the compositor scroll/highlight glide +
+        // commit NOW, then post the heavy load (mpv open,
+        // playlist rebuild, redraws) as WM_DEFERRED_LOAD.
+        // Rapid clicks just overwrite pending_load, so only
+        // the last file loads; prev/next keep stepping from
+        // the optimistic index.
+        let first = self.pending_load.is_none();
+        self.pending_load = Some(item.path);
+        self.current_index = Some(index);
+        self.gap_index = None;
+        if self.sidebar_on_screen() {
+            self.animate_to_row(index);
         }
+        self.commit_dcomp("deferred load animation");
+        if first {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_DEFERRED_LOAD,
+                    WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Center row `index` with the same CENTER_MS glide
+    /// load_file used, armed on the compositor. Near rows
+    /// need no content redraw (buffer already covers them);
+    /// set_sidebar_scroll rebases only when the target
+    /// leaves the overscan buffer.
+    fn animate_to_row(&mut self, index: usize) {
+        if index >= self.sidebar_row_heights.len() {
+            return;
+        }
+        let view = (self.layout.sidebar.h
+            - ui::sidebar_header_h(self.scale)).max(0.0);
+        let centered = ui::clamp_scroll(
+            self.layout.sidebar,
+            ui::sidebar_row_top(&self.sidebar_row_heights, index)
+                - (view - self.sidebar_row_heights[index]) / 2.0,
+            &self.sidebar_row_heights, self.scale);
+        self.scroll_ms_override = Some(CENTER_MS);
+        self.set_sidebar_scroll(centered, true);
+        self.scroll_ms_override = None;
+        self.place_highlight(Some(CENTER_MS));
     }
 
     fn play_relative(&mut self, delta: i32) {
@@ -7769,7 +7864,16 @@ impl App {
                 _ => {}
             }
         }
-        self.redraw_ui();
+        // build-new 76: a queued click load already armed
+        // its animation; a full redraw here would repaint
+        // every surface before the deferred load even runs.
+        // Press rebound is covered by the spring tick.
+        if self.pending_load.is_some() {
+            self.redraw_control();
+            self.redraw_sidebar_frame();
+        } else {
+            self.redraw_ui();
+        }
         true
     }
 
@@ -8215,6 +8319,11 @@ impl App {
         if self.thumb_hold.is_some_and(|at| now >= at) {
             self.thumb_hold = None;
             self.sync_thumb_pause();
+            if self.thumbs_deferred {
+                self.thumbs_deferred = false;
+                self.thumb_window_key = None;
+                self.request_thumbs();
+            }
         }
         if self.thumb_retry_at.is_some_and(|at| now >= at) {
             self.thumb_retry_at = None;
@@ -8240,6 +8349,12 @@ impl App {
     }
 
     fn request_thumbs(&mut self) {
+        // build-new 76: a click load is queued; thumbnail
+        // submission waits for the deferred load + hold.
+        if self.pending_load.is_some() {
+            self.thumbs_deferred = true;
+            return;
+        }
         // build-new 52: nothing is extracted while the sidebar
         // is off screen (temporary favorites reveal included).
         if self.live_mode || self.playlist.is_empty() || !self.sidebar_revealed {
@@ -9406,7 +9521,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK | WM_DEFERRED_LOAD => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -9550,6 +9665,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_SPRING_TICK => {
             app.on_spring_tick();
+            LRESULT(0)
+        }
+        WM_DEFERRED_LOAD => {
+            // build-new 76: one loop round after the click;
+            // pending_load holds only the LAST rapid click.
+            if let Some(file) = app.pending_load.take() {
+                app.preanimated_load = app.current_index.map(|i| (file.clone(), i));
+                app.load_file(file);
+            }
             LRESULT(0)
         }
         WM_MPV_EVENT => {
