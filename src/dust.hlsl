@@ -15,6 +15,8 @@ cbuffer Params : register(b0) {
     // build-new 103 tuning, defaults = old constants.
     float4 tune0; // sweep s, life s, drift x base, drift x span
     float4 tune1; // drift y base, drift y span, rise px, wobble px
+    float4 tune2; // shrink, ragged s, assemble fade, handoff s (104)
+    float4 tune3; // wobble freq x/y, fade start, unused
 };
 Texture2D snap : register(t0);
 SamplerState samp : register(s0);
@@ -45,7 +47,7 @@ VsOut VSMain(uint id : SV_VertexID) {
     // other durations scale delay and motion together, so
     // drift distance and particle count never change.
     float ratio = duration / 0.55;
-    float start = ((at.x / size.x) * tune0.x + c * 0.06) * ratio;
+    float start = ((at.x / size.x) * tune0.x + c * tune2.y) * ratio;
     // Assemble is the exact reverse playback: evaluate the
     // dissolve at (duration - time) so particles start fully
     // dispersed and land back on their home cells.
@@ -54,9 +56,9 @@ VsOut VSMain(uint id : SV_VertexID) {
     float ease = t * t;
     float2 drift = float2(tune0.z + tune0.w * a, tune1.x + tune1.y * b) * scale * max(pad.y, 0.01);
     drift.y -= tune1.z * scale * max(pad.y, 0.01) * t;
-    float2 wobble = float2(sin(t * 7.0 + a * 6.28), cos(t * 6.0 + b * 6.28)) * tune1.w * scale * t;
+    float2 wobble = float2(sin(t * tune3.x + a * 6.28), cos(t * tune3.y + b * 6.28)) * tune1.w * scale * t;
     float2 centre = min(at + cell * 0.5, size);
-    float2 pos = origin + centre + (local - centre) * (1.0 - 0.6 * t)
+    float2 pos = origin + centre + (local - centre) * (1.0 - tune2.x * t)
         + drift * ease + wobble;
     VsOut o;
     o.pos = float4(pos.x / canvas.x * 2.0 - 1.0, 1.0 - pos.y / canvas.y * 2.0, 0, 1);
@@ -64,14 +66,14 @@ VsOut VSMain(uint id : SV_VertexID) {
     // Dissolve fades out late; assemble fades in early so the
     // particles are visible while they fly home.
     o.alpha = reverse > 0.5
-        ? smoothstep(0.0, 0.4, 1.0 - t)
-        : 1.0 - smoothstep(pad.z > 0.01 ? pad.z : 0.35, 1.0, t);
+        ? smoothstep(0.0, tune2.z, 1.0 - t)
+        : 1.0 - smoothstep(pad.z > 0.01 ? pad.z : tune3.z, 1.0, t);
     // build-new 29 handoff: assemble particles fade out over
     // the last 120 ms while the real panel fades in under
     // them (DUST_HANDOFF_MS in app.rs), so the two layers
     // never stack at full brightness.
     if (reverse > 0.5 && pad.x < 0.5) {
-        o.alpha *= 1.0 - smoothstep(duration - 0.12, duration, time);
+        o.alpha *= 1.0 - smoothstep(duration - tune2.w, duration, time);
     }
     return o;
 }

@@ -35,7 +35,7 @@ pub struct GlassParams {
     /// Tint opacity, frost 0/1, refraction, dispersion.
     pub look: [f32; 4],
     /// build-new 103 tuning uniform (tuning::glass_uniform).
-    pub tune: [[f32; 4]; 7],
+    pub tune: [[f32; 4]; 9],
 }
 
 #[repr(C)]
@@ -51,6 +51,8 @@ pub struct MorphParams {
     /// Knob circles in content px: cx, cy, radius, unused
     /// (build-new 44; settings toggles/sliders, max 8 today).
     pub knobs: [[f32; 4]; 12],
+    /// build-new 104 tuning (tuning::morph_uniform).
+    pub mtune: [[f32; 4]; 2],
 }
 
 /// A texture usable both by Direct2D (bitmap) and by the shader.

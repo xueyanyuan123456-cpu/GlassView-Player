@@ -128,7 +128,7 @@ impl Dust {
     /// without a gap. False: fall back to the normal fade.
     pub fn play(&self, rect: (i32, i32, i32, i32), scale: f32, radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
         let Some(pixels) = capture(rect) else { release_host(host); return false };
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, false, 2.0, 1.0, 0.35, host)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, false, crate::tuning::get().dust_cell_min, 1.0, crate::tuning::get().dust_fade_start, host)
     }
 
     /// Assemble (open) from a screen capture of the rect
@@ -139,7 +139,7 @@ impl Dust {
     pub fn play_reverse(&self, rect: (i32, i32, i32, i32), scale: f32,
                         radius: f32, duration: f32, host: Option<(usize, u64)>) -> bool {
         let Some(pixels) = capture(rect) else { release_host(host); return false };
-        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, 2.0, 1.0, 0.35, host)
+        self.submit(Source::Static(pixels), rect, scale, radius, duration, true, crate::tuning::get().dust_cell_min, 1.0, crate::tuning::get().dust_fade_start, host)
     }
 
     /// Caller supplies premultiplied BGRA pixels rendered
@@ -174,7 +174,7 @@ impl Dust {
             return false;
         }
         self.submit(Source::Live { handles, published },
-                    rect, scale, radius, duration, reverse, 2.0, 1.0, 0.35, host)
+                    rect, scale, radius, duration, reverse, crate::tuning::get().dust_cell_min, 1.0, crate::tuning::get().dust_fade_start, host)
     }
 
     fn submit(&self, source: Source, rect: (i32, i32, i32, i32),
@@ -286,7 +286,7 @@ struct Params {
     reverse: f32,
     _pad: [f32; 3],
     /// build-new 103 tuning (tuning::dust_uniform).
-    tune: [[f32; 4]; 2],
+    tune: [[f32; 4]; 4],
 }
 
 struct Gpu {

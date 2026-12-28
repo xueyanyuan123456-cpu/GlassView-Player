@@ -522,6 +522,7 @@ impl App {
             content_size: [run.rect.w, run.rect.h, run.icon_size.0, run.icon_size.1],
             fade: [f.alpha, run.knobs.len().min(12) as f32, 0.0, 0.0],
             knobs,
+            mtune: crate::tuning::get().morph_uniform(),
         };
         glass.draw_morph(&run.swap_chain, o, &run.content, &run.icon, &params,
                          self.scale, self.settings.glass_opacity)

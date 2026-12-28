@@ -149,7 +149,7 @@ const BACKDROP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 /// (dust.hlsl), so panel + particle opacity sums to a
 /// constant instead of bumping then dipping (the build-new
 /// 28 residual handoff flicker: smoothstep vs linear).
-const DUST_HANDOFF_MS: u64 = 120;
+// build-new 104: handoff ms in tuning.json (dust_handoff_ms).
 const HOVER_OUT: f32 = 0.25;
 /// Not exported by the windows crate bindings used here.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -4313,8 +4313,8 @@ impl App {
                 glass::animate_smoothstep_delayed(
                     &self.dcomp_device, &popup.panel.visual,
                     AnimProp::Opacity, 0.0, 1.0,
-                    duration_ms.saturating_sub(DUST_HANDOFF_MS as u32),
-                    DUST_HANDOFF_MS as u32, &log);
+                    duration_ms.saturating_sub(crate::tuning::get().dust_handoff_ms as u32),
+                    crate::tuning::get().dust_handoff_ms as u32, &log);
             }
             self.popup_anims[kind.index()] = Some(PopupAnim {
                 exiting: false,
@@ -4596,7 +4596,7 @@ impl App {
     fn dust_play_pixels_cell(&mut self, pixels: Vec<u8>, rect: ui::Rect,
                         radius: f32, duration: f32, reverse: bool,
                         cell_min: f32) -> bool {
-        self.dust_play_pixels_drift(pixels, rect, radius, duration, reverse, cell_min, 1.0, 0.35)
+        self.dust_play_pixels_drift(pixels, rect, radius, duration, reverse, cell_min, 1.0, crate::tuning::get().dust_fade_start)
     }
 
     fn dust_play_pixels_drift(&mut self, pixels: Vec<u8>, rect: ui::Rect,
@@ -5360,7 +5360,7 @@ impl App {
                         self.base_speed, self.settings.hold_speed));
                     self.right_key = Some(RightKeyState { engaged: false, prev_speed: self.base_speed });
                     unsafe {
-                        SetTimer(Some(self.hwnd), TIMER_KEY_HOLD, gesture::HOLD_THRESHOLD_MS as u32, None);
+                        SetTimer(Some(self.hwnd), TIMER_KEY_HOLD, crate::tuning::get().beh_hold_ms as u32, None);
                     }
                 }
             }
@@ -6092,7 +6092,7 @@ impl App {
     fn note_sidebar_scroll(&mut self, dir: f32) {
         if dir.abs() > 0.01 { self.sidebar_scroll_dir = dir.signum(); }
         self.sidebar_scroll_settle_at =
-            Some(Instant::now() + std::time::Duration::from_millis(180));
+            Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_thumb_settle_ms as u64));
         if let Some(worker) = &self.thumb_worker {
             worker.set_throttled(true);
         }
@@ -6172,7 +6172,7 @@ impl App {
 
     fn apply_panel_offsets(&self) {
         if let Some(panel) = &self.panel_control {
-            let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + 28.0 * self.scale };
+            let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale };
             panel.set_offset(self.layout.control_bar.x, y);
             panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
         }
@@ -6304,7 +6304,7 @@ impl App {
                 && self.autoscroll.is_none()
                 && !self.pointer_over_chrome(x, y)
             {
-                SetTimer(Some(self.hwnd), TIMER_CURSOR_HIDE, 500, None);
+                SetTimer(Some(self.hwnd), TIMER_CURSOR_HIDE, crate::tuning::get().beh_cursor_hide_ms as u32, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE);
             }
@@ -6371,7 +6371,7 @@ impl App {
         // Control bar rises + fades in; capsule/sidebar fade. DComp
         // compositor animation, interruptible from current value.
         let from_y = self.control_anim.map(|a| a.current())
-            .unwrap_or(self.layout.control_bar.y + 28.0 * self.scale);
+            .unwrap_or(self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale);
         let to_y = self.layout.control_bar.y;
         if let Some(panel) = &self.panel_control {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
@@ -6661,8 +6661,8 @@ impl App {
                 glass::animate_smoothstep_delayed(
                     &self.dcomp_device, &panel.visual,
                     AnimProp::Opacity, 0.0, 1.0,
-                    total_ms.saturating_sub(DUST_HANDOFF_MS as u32),
-                    DUST_HANDOFF_MS as u32, &log);
+                    total_ms.saturating_sub(crate::tuning::get().dust_handoff_ms as u32),
+                    crate::tuning::get().dust_handoff_ms as u32, &log);
                 unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
             }
             self.redraw_ui();
@@ -6902,8 +6902,8 @@ impl App {
                         glass::animate_smoothstep_delayed(
                             &self.dcomp_device, &panel.visual,
                             AnimProp::Opacity, 0.0, 1.0,
-                            total_ms.saturating_sub(DUST_HANDOFF_MS as u32),
-                            DUST_HANDOFF_MS as u32, &log);
+                            total_ms.saturating_sub(crate::tuning::get().dust_handoff_ms as u32),
+                            crate::tuning::get().dust_handoff_ms as u32, &log);
                     }
                 }
                 unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
@@ -7069,7 +7069,7 @@ impl App {
             unsafe { SetCursor(None); }
         }
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
-        let to_y = self.layout.control_bar.y + 28.0 * self.scale;
+        let to_y = self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale;
         if let Some(panel) = &self.panel_control {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
@@ -7294,7 +7294,7 @@ impl App {
         self.show_ui();
         if self.settings.sidebar_visible {
             self.sidebar_grace_until =
-                Some(Instant::now() + std::time::Duration::from_millis(2000));
+                Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_sidebar_grace_ms as u64));
         } else {
             self.sidebar_grace_until = None;
         }
@@ -8043,11 +8043,12 @@ impl App {
             pop_box: [1.0, 1.0, rect.w - 2.0, rect.h - 2.0],
             src_box: [0.0; 4],
             radii_field: [28.0 * self.scale, 0.0, 0.0, 0.0],
-            content_look: [anim.motion.progress(), anim.dir, 5.0 * self.scale, 0.0],
+            content_look: [anim.motion.progress(), anim.dir, crate::tuning::get().page_blur_px * self.scale, 0.0],
             content_size: [rect.w.round(), rect.h.round(),
                            rect.w.round(), rect.h.round()],
-            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w, 0.0],
+            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w * crate::tuning::get().page_travel_frac, 0.0],
             knobs,
+            mtune: crate::tuning::get().morph_uniform(),
         };
         glass.draw_settings_page(&popup.panel, rect, &anim.old, &anim.new,
                                  &params, self.scale, self.settings.glass_opacity)
@@ -9683,7 +9684,7 @@ impl App {
             self.sidebar_layout_pending = true;
             if self.sidebar_scroll_settle_at.is_none() {
                 self.sidebar_scroll_settle_at =
-                    Some(Instant::now() + std::time::Duration::from_millis(180));
+                    Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_thumb_settle_ms as u64));
             }
             unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
             return;
@@ -9782,7 +9783,7 @@ impl App {
         }
         self.show_ui();
         self.sidebar_grace_until =
-            Some(Instant::now() + std::time::Duration::from_millis(2000));
+            Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_sidebar_grace_ms as u64));
         self.set_sidebar_revealed(true, "favorites");
         self.request_thumbs();
         self.redraw_ui();
@@ -9866,11 +9867,12 @@ impl App {
             pop_box: [1.0, 1.0, rect.w - 2.0, rect.h - 2.0],
             src_box: [0.0; 4],
             radii_field: [30.0 * self.scale, 0.0, 0.0, 0.0],
-            content_look: [anim.motion.progress(), anim.dir, 5.0 * self.scale, 0.0],
+            content_look: [anim.motion.progress(), anim.dir, crate::tuning::get().page_blur_px * self.scale, 0.0],
             content_size: [rect.w.round(), rect.h.round(),
                            rect.w.round(), rect.h.round()],
-            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w, 0.0],
+            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w * crate::tuning::get().page_travel_frac, 0.0],
             knobs,
+            mtune: crate::tuning::get().morph_uniform(),
         };
         glass.draw_settings_page(panel, rect, &anim.old, &anim.new,
                                  &params, self.scale, self.settings.glass_opacity)
@@ -10225,7 +10227,7 @@ impl App {
         self.sidebar_scroll = pos;
         if vel.abs() > 1.0 { self.sidebar_scroll_dir = vel.signum(); }
         self.sidebar_scroll_settle_at =
-            Some(Instant::now() + std::time::Duration::from_millis(180));
+            Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_thumb_settle_ms as u64));
         // Rebase only when the presented window leaves overscan.
         let over = sidebar_overscan(self.scale);
         if (pos - self.sidebar_scroll_base).abs() > over - 60.0 * self.scale {

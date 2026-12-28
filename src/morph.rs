@@ -13,24 +13,21 @@ use std::f32::consts::TAU;
 /// tuning.json (defaults 0.35 / 0.75 / 0.8 / 1.4, Apple's
 /// measured values).
 /// Kick pulses were measured with a 55.33 pt upward travel.
-const TRAVEL: f32 = -55.33;
-
-/// amount, on, off, response, damping
-type Pulse = (f32, f32, f32, f32, f32);
+/// build-new 104: pulse tables live in tuning.json arrays
+/// [amount, on, off, response, damping], defaults verbatim.
+type Pulse = [f32; 5];
 struct Pulses { kick: Pulse, lens: Pulse, blur: Pulse, field: Pulse }
 
-const OPEN: Pulses = Pulses {
-    kick: (-38.05, 0.0067, 0.0878, 0.34, 0.699),
-    lens: (-67.74, 0.0, 0.0872, 0.421, 0.999),
-    blur: (4.78, 0.0, 0.0896, 0.311, 0.825),
-    field: (10_000.0, 0.0041, 0.0049, 0.663, 0.852),
-};
-const CLOSE: Pulses = Pulses {
-    kick: (-89.74, 0.0, 0.0372, 0.328, 0.855),
-    lens: (-8.53, 0.0077, 0.0853, 0.281, 0.993),
-    blur: (4.82, 0.0, 0.0834, 0.312, 0.821),
-    field: (374.82, 0.0, 0.0104, 0.441, 0.978),
-};
+fn pulses(opening: bool) -> Pulses {
+    let a = &crate::tuning::get().arrays;
+    if opening {
+        Pulses { kick: a.morph_open_kick, lens: a.morph_open_lens,
+                 blur: a.morph_open_blur, field: a.morph_open_field }
+    } else {
+        Pulses { kick: a.morph_close_kick, lens: a.morph_close_lens,
+                 blur: a.morph_close_blur, field: a.morph_close_field }
+    }
+}
 
 /// Unit step response of a spring (response s, damping ratio).
 fn step_response(t: f32, response: f32, damping: f32) -> f32 {
@@ -52,7 +49,7 @@ pub fn spring_progress(t: f32, response: f32, damping: f32) -> f32 {
 }
 
 fn pulse(p: Pulse, t: f32, k: f32) -> f32 {
-    let (amount, on, off, response, damping) = p;
+    let [amount, on, off, response, damping] = p;
     amount * (step_response(t - on * k, response * k, damping)
         - step_response(t - off * k, response * k, damping))
 }
@@ -174,8 +171,8 @@ impl Motion {
     }
 
     fn effects(&self) -> Effects {
-        let p = if self.opening { &OPEN } else { &CLOSE };
-        let fade = (-self.t / (0.04 * self.k)).exp();
+        let p = pulses(self.opening);
+        let fade = (-self.t / (crate::tuning::get().morph_carry_tau * self.k)).exp();
         Effects {
             kick: pulse(p.kick, self.t, self.k) + self.carry.kick * fade,
             lens: pulse(p.lens, self.t, self.k) + self.carry.lens * fade,
@@ -196,7 +193,7 @@ impl Motion {
         let (bw, bh) = (w * scale, box_h * scale);
         let (px, py) = (g.pivot.x + g.pivot.w / 2.0, g.pivot.y + g.pivot.h / 2.0);
         let (tx, ty) = (g.target.x + w / 2.0, g.target.y + h / 2.0);
-        let travel = ((ty - py) / s / TRAVEL).clamp(-2.0, 2.0);
+        let travel = ((ty - py) / s / crate::tuning::get().morph_travel).clamp(-2.0, 2.0);
         let cx = px + (tx - px) * p;
         let cy = py + (ty - py) * p + fx.kick * travel * s;
         let popup = Rect::new(cx - bw / 2.0, cy - bh / 2.0, bw, bh);
@@ -204,14 +201,15 @@ impl Motion {
         let popup_radius = round + (g.target_radius.min(round) - round) * c;
         // Button shrinks toward 1/4, drifts 1/4 of the way and
         // collapses before the popup lands.
-        let gone = ((c - 0.5) / 0.45).clamp(0.0, 1.0);
+        let gone = ((c - crate::tuning::get().morph_gone_start) / crate::tuning::get().morph_gone_span).clamp(0.0, 1.0);
         let shrink = if g.has_source {
-            (1.0 - 0.75 * p).max(0.0) * (1.0 - gone * gone * (3.0 - 2.0 * gone))
+            (1.0 - crate::tuning::get().morph_source_shrink * p).max(0.0) * (1.0 - gone * gone * (3.0 - 2.0 * gone))
         } else {
             0.0
         };
         let (sw, sh) = (g.pivot.w * shrink, g.pivot.h * shrink);
-        let (sx, sy) = (px + (tx - px) * 0.25 * p, py + (ty - py) * 0.25 * p);
+        let drift = crate::tuning::get().morph_source_drift;
+        let (sx, sy) = (px + (tx - px) * drift * p, py + (ty - py) * drift * p);
         Frame {
             popup,
             popup_radius,
@@ -219,11 +217,11 @@ impl Motion {
             source: Rect::new(sx - sw / 2.0, sy - sh / 2.0, sw, sh),
             source_radius: sw.min(sh) / 2.0,
             opacity: c,
-            content_blur: 4.0 * (1.0 - c) * s,
+            content_blur: crate::tuning::get().morph_content_blur * (1.0 - c) * s,
             lens: fx.lens.abs() * s,
             lens_blur: fx.blur.max(0.0) * s,
-            field: fx.field.clamp(0.0, 20.0) * s,
-            alpha: if g.has_source { 1.0 } else { (c * 5.0).min(1.0) },
+            field: fx.field.clamp(0.0, crate::tuning::get().morph_field_cap) * s,
+            alpha: if g.has_source { 1.0 } else { (c * crate::tuning::get().morph_alpha_ramp).min(1.0) },
         }
     }
 }

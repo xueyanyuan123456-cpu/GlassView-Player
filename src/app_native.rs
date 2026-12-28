@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) const COVER_LAYERS: usize = 12;
 pub(super) const ROW_LAYERS: usize = 32;
-const STAR_SECONDS: f32 = 1.25; // build-new 83: covers 1.2s dust dissolve
+// build-new 104: star seconds in tuning.json (key_star_seconds).
 
 #[derive(Default)]
 pub(super) struct NativeLayers {
@@ -85,11 +85,11 @@ impl App {
         }
         if favorited {
             self.scale_layer(on, &spring_keys(0.2, 1.0, crate::tuning::get().anim_star_delay_s, crate::tuning::get().anim_star_response, crate::tuning::get().anim_star_damping, crate::tuning::get().anim_star_s));
-            self.fade_layer(on, &[(0.0, 0.0), (0.06, 0.0), (0.12, 1.0)]);
-            self.scale_layer(off, &[(0.0, 1.0), (0.10, 0.2)]);
-            self.fade_layer(off, &[(0.0, 1.0), (0.10, 0.0)]);
+            self.fade_layer(on, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_fav_on_fade, 1.0));
+            self.scale_layer(off, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_fav_off_scale, 1.0));
+            self.fade_layer(off, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_fav_off_fade, 1.0));
             self.scale_layer(ring, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
-            self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)]);
+            self.fade_layer(ring, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_ring_fade, 1.0));
         } else {
             // build-new 88: glass bubble replaces the outer
             // ring (snapshot flag hides the button circle).
@@ -116,26 +116,24 @@ impl App {
             // the last 0.2s so the handoff to the 100%
             // button ring has no brightness step (the 20%
             // video bleed used to vanish in one frame).
-            self.fade_layer(ring, &[(0.0, 0.0), (0.08 * bf, 0.80),
-                (0.95 * bf, 0.80), (1.15 * bf, 1.0)]);
+            self.fade_layer(ring, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_bubble_opacity, bf));
             // Yellow star: wobble with the bubble, then
             // shrink and fade away gently.
-            self.scale_layer(on, &[(0.0, 1.0), (0.18 * bf, 1.06), (0.36 * bf, 0.97),
-                (0.54 * bf, 1.05), (0.72 * bf, 0.92), (0.92 * bf, 0.70)]);
-            self.fade_layer(on, &[(0.0, 1.0), (0.45 * bf, 1.0), (0.92 * bf, 0.0)]);
+            self.scale_layer(on, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_wobble_scale, bf));
+            self.fade_layer(on, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_yellow_fade, bf));
             if let Err(e) = self.dcomp_device.animate_offset_x(
-                &on.visual, &[(0.0, ox), (0.16 * bf, ox - 2.0), (0.32 * bf, ox + 2.0),
-                    (0.48 * bf, ox - 1.5), (0.64 * bf, ox + 1.0), (0.80 * bf, ox)]) {
+                &on.visual, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_wobble_x, bf)
+                    .iter().map(|&(t, v)| (t, ox + v)).collect::<Vec<_>>()) {
                 self.log(&format!("bubble wobble failed: {e}"));
             }
             // White star springs in as the bubble dissolves.
             off.set_visible(true);
             self.scale_layer(off, &spring_keys(0.35, 1.0, 0.70 * bf, 0.38, 0.52, 0.42 * bf));
-            self.fade_layer(off, &[(0.0, 0.0), (0.70 * bf, 0.0), (0.78 * bf, 1.0)]);
+            self.fade_layer(off, &crate::tuning::key_pairs(&crate::tuning::get().arrays.key_white_fade, bf));
         }
         self.favorite_anim = Some(Instant::now());
         if favorited { self.favorite_bubble = false; }
-        self.favorite_anim_dur = if favorited { STAR_SECONDS } else { crate::tuning::get().anim_bubble_s };
+        self.favorite_anim_dur = if favorited { crate::tuning::get().key_star_seconds } else { crate::tuning::get().anim_bubble_s };
         self.redraw_float_buttons();
         self.redraw_control();
         self.commit_dcomp("star anim");
@@ -166,7 +164,7 @@ impl App {
         // Phase 2: spring shrink back to exactly ring_r,
         // overshooting slightly under before settling --
         // synced with the star wobble keys above.
-        let phase = 0.55 * crate::tuning::get().anim_bubble_s / 1.15;
+        let phase = crate::tuning::get().key_bubble_phase_s * crate::tuning::get().anim_bubble_s / 1.15;
         let r = if elapsed < phase {
             let t = (elapsed / phase).clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - t).powi(3);
@@ -214,17 +212,24 @@ impl App {
         }
         let star = &self.native.star[if favorited { 0 } else { 1 }];
         let (cx, cy) = (side / 2.0, side / 2.0);
-        let (kx, ky, dx, dy): (&[(f32, f32)], &[(f32, f32)], &[(f32, f32)], &[(f32, f32)]) =
+        // build-new 104: pin keyframe tables in tuning.json
+        // (offset channels store deltas from the resting offset).
+        let a = &crate::tuning::get().arrays;
+        let (kx, ky, dx, dy): (Vec<(f32, f32)>, Vec<(f32, f32)>,
+                               Vec<(f32, f32)>, Vec<(f32, f32)>) =
             if pinned {
-                (&[(0.0, 1.0), (0.12, 1.18), (0.24, 0.92), (0.34, 1.06), (0.46, 0.99), (0.58, 1.0)],
-                 &[(0.0, 1.0), (0.12, 0.76), (0.22, 1.24), (0.32, 0.93), (0.43, 1.04), (0.55, 1.0)],
-                 &[(0.0, ox), (0.58, ox)],
-                 &[(0.0, oy), (0.12, oy + 3.0), (0.22, oy - 8.0), (0.32, oy + 2.0), (0.43, oy - 1.0), (0.55, oy)])
+                (crate::tuning::key_pairs(&a.key_pin_on_kx, 1.0),
+                 crate::tuning::key_pairs(&a.key_pin_on_ky, 1.0),
+                 vec![(0.0, ox), (0.58, ox)],
+                 crate::tuning::key_pairs(&a.key_pin_on_dy, 1.0)
+                     .iter().map(|&(t, v)| (t, oy + v)).collect())
             } else {
-                (&[(0.0, 1.0), (0.14, 1.07), (0.30, 0.97), (0.46, 1.02), (0.60, 1.0)],
-                 &[(0.0, 1.0), (0.14, 0.94), (0.30, 1.05), (0.46, 0.99), (0.60, 1.0)],
-                 &[(0.0, ox), (0.10, ox - 4.0), (0.22, ox + 4.0), (0.34, ox - 2.5), (0.46, ox + 1.2), (0.58, ox)],
-                 &[(0.0, oy), (0.16, oy - 4.0), (0.34, oy + 1.5), (0.50, oy)])
+                (crate::tuning::key_pairs(&a.key_pin_off_kx, 1.0),
+                 crate::tuning::key_pairs(&a.key_pin_off_ky, 1.0),
+                 crate::tuning::key_pairs(&a.key_pin_off_dx, 1.0)
+                     .iter().map(|&(t, v)| (t, ox + v)).collect(),
+                 crate::tuning::key_pairs(&a.key_pin_off_dy, 1.0)
+                     .iter().map(|&(t, v)| (t, oy + v)).collect())
             };
         // build-new 103: pin strength/time from tuning.json
         // (both 1.0 at default = the keyframes above verbatim).
@@ -236,8 +241,8 @@ impl App {
         let offset_keys = |keys: &[(f32, f32)], base: f32| -> Vec<(f32, f32)> {
             keys.iter().map(|&(t, v)| (t * pin_t, base + (v - base) * pin_k)).collect()
         };
-        let (kx, ky) = (scale_keys(kx), scale_keys(ky));
-        let (dx, dy) = (offset_keys(dx, ox), offset_keys(dy, oy));
+        let (kx, ky) = (scale_keys(&kx), scale_keys(&ky));
+        let (dx, dy) = (offset_keys(&dx, ox), offset_keys(&dy, oy));
         if let Err(e) = self.dcomp_device.animate_scale_xy(&star.visual, cx, cy, &kx, &ky) {
             self.log(&format!("pin scale failed: {e}"));
         }
@@ -248,7 +253,7 @@ impl App {
             self.log(&format!("pin offset y failed: {e}"));
         }
         self.favorite_anim = Some(Instant::now());
-        self.favorite_anim_dur = 0.65 * crate::tuning::get().anim_pin_time_scale;
+        self.favorite_anim_dur = crate::tuning::get().key_pin_dur_s * crate::tuning::get().anim_pin_time_scale;
         self.redraw_float_buttons();
         self.commit_dcomp("pin anim");
         self.ensure_spring_tick();

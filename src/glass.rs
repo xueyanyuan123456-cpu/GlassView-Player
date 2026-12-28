@@ -4280,6 +4280,7 @@ mod morph_gpu_tests {
                     k[0] = [100.0, 80.0, 13.0, 0.0];
                     k
                 },
+                mtune: crate::tuning::get().morph_uniform(),
             };
             // Draw, then again, as the tick loop does.
             for _ in 0..3 {
@@ -4301,6 +4302,7 @@ mod morph_gpu_tests {
                     k[1] = [240.0, 120.0, 13.0, 1.0];
                     k
                 },
+                mtune: crate::tuning::get().morph_uniform(),
             };
             glass.draw_morph_inner(&chain, Rect::new(10.0, 10.0, 320.0, 240.0),
                 &content, &icon, &page_params, 1.0, 0.0, true)

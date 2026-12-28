@@ -745,11 +745,12 @@ pub fn sidebar_row_height(
 pub fn autoscroll_velocity(dy: f32, scale: f32) -> f32 {
     let s = sane_scale(scale);
     let logical = dy / s;
-    let excess = (logical.abs() - 14.0).max(0.0);
+    let excess = (logical.abs() - crate::tuning::get().beh_autoscroll_dead_px).max(0.0);
     if excess == 0.0 {
         return 0.0;
     }
-    let speed = (excess * 8.0 + excess * excess * 0.08).min(2400.0);
+    let t = crate::tuning::get();
+    let speed = (excess * t.beh_autoscroll_lin + excess * excess * t.beh_autoscroll_quad).min(t.beh_autoscroll_max);
     speed * s * logical.signum()
 }
 
@@ -762,7 +763,7 @@ pub fn autoscroll_smooth_velocity(current: f32, target: f32, dt_s: f32) -> f32 {
         return target;
     }
     let dt = dt_s.clamp(0.0, 0.1);
-    let k = 1.0 - (-dt / 0.09).exp();
+    let k = 1.0 - (-dt / crate::tuning::get().beh_autoscroll_tau_s).exp();
     let v = current + (target - current) * k;
     if target == 0.0 && v.abs() < 4.0 {
         0.0
@@ -830,12 +831,12 @@ pub fn sidebar_edge_reveal(
     if revealed {
         // Hysteresis: apron left of the sidebar + full height
         // of the panel; leaving it retracts.
-        px >= sidebar.x - 14.0 * s && in_band
+        px >= sidebar.x - crate::tuning::get().beh_sidebar_apron_px * s && in_band
     } else {
         // 16 logical px: wider than the windowed resize border
         // (~8-10px HTRIGHT zone where WM_MOUSEMOVE never arrives;
         // build #26 windowed edge reveal could not trigger at 6px).
-        in_band && px >= client_w - 16.0 * s
+        in_band && px >= client_w - crate::tuning::get().beh_edge_wake_px * s
     }
 }
 

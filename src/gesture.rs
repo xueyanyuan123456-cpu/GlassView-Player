@@ -19,7 +19,7 @@
 //! - Left arrow: seek back.
 
 /// Hold duration at/after which a right-arrow press becomes hold-speed.
-pub const HOLD_THRESHOLD_MS: u64 = 400;
+// build-new 104: hold threshold in tuning.json (行为_长按判定ms).
 /// Movement (px, either axis) beyond which a press is a drag, not a click.
 pub const MOVE_TOLERANCE_PX: i32 = 8;
 
