@@ -5009,6 +5009,10 @@ impl App {
                 to_offset_y: 0.0,
                 to_opacity: 1.0,
             });
+            // build-new 111: normal rise/fade landing is
+            // watched on the 16 ms timer so hover can appear
+            // under a stationary pointer at the deadline.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         }
         self.commit_dcomp("popup open");
         self.arm_popup_exit_timer();
@@ -5123,6 +5127,9 @@ impl App {
                 popup.panel.set_opacity(1.0);
             }
             self.commit_dcomp("popup assemble done");
+            // build-new 111: morph/dust landing shows hover
+            // under a stationary pointer without a mouse move.
+            self.refresh_hover_glass_at_cursor(kind);
         }
         self.arm_popup_exit_timer();
     }
@@ -8709,6 +8716,115 @@ impl App {
         self.commit_dcomp("hover glass");
     }
 
+    /// build-new 111: opening animations clear hover state and
+    /// only mouse-move rebuilt it, so a stationary pointer got
+    /// no hover glass after landing. Re-derive it from the
+    /// physical cursor at the landing frame, through the same
+    /// row routing as mouse-move; outside the panel clears any
+    /// residue instead of leaving a stale block.
+    fn refresh_hover_glass_at_cursor(&mut self, kind: PopupKind) {
+        if self.popup_open() != Some(kind)
+            || !matches!(kind, PopupKind::Menu | PopupKind::Settings | PopupKind::Tuning)
+        {
+            return;
+        }
+        let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { return };
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err()
+            || !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+        {
+            return;
+        }
+        let rect = self.popup_rect(kind);
+        let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+        let (x, y) = (pt.x as f32, pt.y as f32);
+        let hit = if !local.contains(x, y) {
+            Hit::None
+        } else {
+            match kind {
+                PopupKind::Menu if self.menu_page == 1 => {
+                    match self.menu_folders_route(local, x, y) {
+                        ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
+                        ui::ClickRoute::SettingsClose => Hit::SettingsClose,
+                        _ => Hit::None,
+                    }
+                }
+                PopupKind::Menu => match ui::menu_item_at(local, x, y, self.scale) {
+                    Some(i) => Hit::MenuItem(i),
+                    None => Hit::None,
+                },
+                PopupKind::Settings => match self.settings_route(local, x, y) {
+                    ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
+                    ui::ClickRoute::SettingsClose => Hit::SettingsClose,
+                    _ => Hit::None,
+                },
+                PopupKind::Tuning => {
+                    if ui::settings_close_rect(local, self.scale).contains(x, y) {
+                        Hit::TuningClose
+                    } else {
+                        match self.tuning_row_at(local, x, y) {
+                            Some(r) => Hit::TuningRow(r),
+                            None => Hit::None,
+                        }
+                    }
+                }
+                _ => Hit::None,
+            }
+        };
+        let row = match hit {
+            Hit::MenuItem(i) | Hit::SettingsRow(i) | Hit::TuningRow(i) => Some(i),
+            _ => None,
+        };
+        let prev_hit = self.hover;
+        let prev_tuning_hover = self.tuning_hover;
+        self.hover = hit;
+        if kind == PopupKind::Tuning {
+            self.tuning_hover = row;
+        }
+        match row.and_then(|i| self.hover_row_rect(kind, i).map(|r| (i, r))) {
+            Some((i, to)) => {
+                // Landing frame shows it at full strength; an
+                // already-correct block keeps its state (no
+                // re-fade flicker when paths overlap).
+                let already = matches!(self.hover_glass,
+                    Some(a) if a.kind == kind && a.row == Some(i)
+                        && a.a_to >= 1.0);
+                if !already {
+                    self.hover_glass = Some(HoverGlass {
+                        kind, row: Some(i), from: to, to,
+                        started: Instant::now(), a_from: 1.0, a_to: 1.0,
+                    });
+                }
+                self.redraw_hover_glass(kind);
+            }
+            None => {
+                if matches!(self.hover_glass, Some(a) if a.kind == kind) {
+                    self.hover_glass = None;
+                }
+                self.redraw_hover_glass(kind);
+            }
+        }
+        // Content-layer text/pill colours sync in the same
+        // frame, mirroring the mouse-move path.
+        if hit != prev_hit {
+            match kind {
+                PopupKind::Settings if self.settings_scroll_anim.is_none() => {
+                    self.redraw_settings_content_only();
+                }
+                PopupKind::Tuning => {
+                    let reset = crate::tuning::PANEL.len();
+                    if (prev_tuning_hover == Some(reset))
+                        != (self.tuning_hover == Some(reset))
+                        && self.tuning_scroll_anim.is_none()
+                    {
+                        self.redraw_tuning_content_only();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Scroll moved the rows: keep the block glued to its row.
     fn follow_hover_glass(&mut self, kind: PopupKind) {
         let Some(mut a) = self.hover_glass.filter(|a| a.kind == kind)
@@ -9077,6 +9193,9 @@ impl App {
                 PopupKind::Menu => self.redraw_menu(),
                 _ => self.redraw_settings(),
             }
+            // build-new 111: page landing (favorites sub-page
+            // included) also shows hover without a mouse move.
+            self.refresh_hover_glass_at_cursor(anim.kind);
         } else {
             self.page_anim = Some(anim);
         }
@@ -11462,8 +11581,19 @@ impl App {
             {
                 self.finish_popup_assemble(kind);
             }
+            // build-new 111: normal entrance landing clears
+            // the anim and shows hover at the cursor.
             if matches!(self.popup_anims[kind.index()],
-                Some(a) if a.assembling)
+                Some(a) if !a.exiting && !a.assembling
+                    && Instant::now() >= a.deadline())
+            {
+                self.popup_anims[kind.index()] = None;
+                if self.popup_open() == Some(kind) {
+                    self.refresh_hover_glass_at_cursor(kind);
+                }
+            }
+            if matches!(self.popup_anims[kind.index()],
+                Some(a) if a.assembling || !a.exiting)
             {
                 active = true;
             }
