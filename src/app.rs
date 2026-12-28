@@ -2271,7 +2271,9 @@ impl App {
         // build-new 77: same list (plain folder view, no
         // search filter) keeps playlist + row heights as-is;
         // rebuilding 1164 rows on every click was pure stall.
-        let keep_list = same_list && !self.favorites_mode && !self.search_open;
+        // build-new 96: while searching, the clicked file is in
+        // the filtered list; rebuilding would drop the filter.
+        let keep_list = same_list && (self.search_open || !self.favorites_mode);
         if keep_list {
             // playlist unchanged
         } else if self.favorites_mode {
@@ -7896,6 +7898,9 @@ impl App {
         let scroll = self.sidebar_scroll;
         self.settings.sidebar_sort = ui::next_sort(self.settings.sidebar_sort);
         ui::sort_items(&mut self.playlist, self.settings.sidebar_sort);
+        if let Some(backup) = self.search_backup.as_mut() {
+            ui::sort_items(backup, self.settings.sidebar_sort);
+        }
         if let Some(file) = &self.current_file {
             self.current_index = self.playlist.iter().position(|i| same_path(&i.path, file));
         }
@@ -9124,6 +9129,12 @@ impl App {
         if self.favorites_mode {
             let old = self.current_index.or(self.gap_index);
             self.playlist = self.favorites_items();
+            if self.search_open {
+                // build-new 96: refresh the backup, keep the filter.
+                self.search_backup = Some(self.playlist.clone());
+                let q = self.search_text.trim().to_lowercase();
+                self.playlist.retain(|i| i.name_lower.contains(&q));
+            }
             self.current_index = self.playlist.iter().position(|i| same_path(&i.path, &file));
             self.gap_index = if self.current_index.is_none() { old } else { None };
             self.refresh_sidebar_row_heights();
@@ -9638,10 +9649,17 @@ impl App {
         self.spring_tick = Some((running, pending));
     }
 
+    /// Press spring is still moving. A button held longer
+    /// than this is at rest and needs no more frames.
+    fn press_springing(&self) -> bool {
+        self.pressed_hit != Hit::None
+            && matches!(self.pressed_at, Some(at) if at.elapsed().as_secs_f32() < 0.6)
+    }
+
     fn spring_anims_active(&self) -> bool {
         self.magnifier_anim.is_some()
             || matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45)
-            || self.pressed_hit != Hit::None
+            || self.press_springing()
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
             || self.favorite_anim.is_some()
             || self.float_zoom.is_some()
@@ -9681,7 +9699,7 @@ impl App {
         if matches!(self.icon_state.get(), Some((_, at)) if at.elapsed().as_secs_f32() < 0.45) {
             control = true;
         }
-        if self.pressed_hit != Hit::None
+        if self.press_springing()
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
         {
             control = true;
