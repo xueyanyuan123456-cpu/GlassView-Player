@@ -86,42 +86,68 @@ impl App {
             self.scale_layer(ring, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
             self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)]);
         } else {
-            // build-new 86: bubble pop replaces the dust
-            // dissolve. The button frame (button surface)
-            // never moves; inside it the yellow star wobbles
-            // in a growing bubble, the bubble bursts at
-            // ~0.55 s (shell + droplets scale out and fade),
-            // the yellow star vanishes with it and the white
-            // star springs in with a bounce.
-            glass.draw_bubble_layer(ring, side, radius);
+            // build-new 87: glass bubble, no burst. Same UI
+            // liquid-glass material as the buttons, redrawn
+            // live on the DwmFlush tick (tick_glass_bubble)
+            // with a growing radius while the yellow star
+            // wobbles inside; bubble and yellow star fade
+            // away slowly, white star springs in late.
+            // Button frame never moves.
+            self.favorite_bubble = true;
+            let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            glass.draw_glass_bubble(ring, side, center, radius * 0.9,
+                                    self.scale, self.settings.glass_opacity);
             ring.set_visible(true);
-            // Yellow star: gentle wobble while the bubble
-            // grows, gone at the pop.
+            self.scale_layer(ring, &[(0.0, 1.0), (1.0, 1.0)]);
+            // Translucent so the star shows through the glass;
+            // slow fade-out, no pop.
+            self.fade_layer(ring, &[(0.0, 0.0), (0.10, 0.62),
+                (0.55, 0.62), (1.0, 0.0)]);
+            // Yellow star: wobble with the bubble, then
+            // shrink and fade away gently.
             self.scale_layer(on, &[(0.0, 1.0), (0.18, 1.06), (0.36, 0.97),
-                (0.52, 1.10), (0.56, 1.10), (0.60, 0.0)]);
-            self.fade_layer(on, &[(0.0, 1.0), (0.55, 1.0), (0.60, 0.0)]);
+                (0.54, 1.05), (0.72, 0.92), (0.92, 0.70)]);
+            self.fade_layer(on, &[(0.0, 1.0), (0.45, 1.0), (0.92, 0.0)]);
             if let Err(e) = self.dcomp_device.animate_offset_x(
-                &on.visual, &[(0.0, ox), (0.14, ox - 2.0), (0.28, ox + 2.0),
-                    (0.42, ox - 1.5), (0.55, ox)]) {
+                &on.visual, &[(0.0, ox), (0.16, ox - 2.0), (0.32, ox + 2.0),
+                    (0.48, ox - 1.5), (0.64, ox + 1.0), (0.80, ox)]) {
                 self.log(&format!("bubble wobble failed: {e}"));
             }
-            // Bubble: grows with a wobble, bursts outward.
-            self.scale_layer(ring, &[(0.0, 0.55), (0.16, 0.92), (0.30, 1.02),
-                (0.44, 0.98), (0.55, 1.08), (0.72, 1.45)]);
-            self.fade_layer(ring, &[(0.0, 0.0), (0.08, 1.0), (0.55, 1.0),
-                (0.72, 0.0)]);
-            // White star: hidden until the pop, then springs
-            // in with overshoot (bounce).
+            // White star springs in as the bubble dissolves.
             off.set_visible(true);
-            self.scale_layer(off, &spring_keys(0.35, 1.0, 0.56, 0.38, 0.52, 0.42));
-            self.fade_layer(off, &[(0.0, 0.0), (0.56, 0.0), (0.62, 1.0)]);
+            self.scale_layer(off, &spring_keys(0.35, 1.0, 0.70, 0.38, 0.52, 0.42));
+            self.fade_layer(off, &[(0.0, 0.0), (0.70, 0.0), (0.78, 1.0)]);
         }
         self.favorite_anim = Some(Instant::now());
-        self.favorite_anim_dur = if favorited { STAR_SECONDS } else { 1.0 };
+        if favorited { self.favorite_bubble = false; }
+        self.favorite_anim_dur = if favorited { STAR_SECONDS } else { 1.15 };
         self.redraw_float_buttons();
         self.redraw_control();
         self.commit_dcomp("star anim");
         self.ensure_spring_tick();
+    }
+
+    /// build-new 87: one DwmFlush frame of the glass bubble.
+    /// Radius grows (ease-out, slight wobble synced with the
+    /// star) and the glass shader recomputes refraction at
+    /// the new size over the current backdrop -- real-time
+    /// UI glass, not a scaled picture. Fade is the layer
+    /// opacity animation set at start.
+    pub(super) fn tick_glass_bubble(&mut self) {
+        let Some(at) = self.favorite_anim else { return };
+        let Some(glass) = &self.glass else { return };
+        if self.native.star.len() < 3 { return; }
+        let rect = self.layout.favorite_btn;
+        let side = (rect.w * 2.0).round().max(2.0);
+        let radius = rect.w * (11.5 / 46.0);
+        let t = (at.elapsed().as_secs_f32() / 1.15).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let wobble = 1.0 + 0.05 * (t * 22.0).sin() * (1.0 - t);
+        let r = radius * (0.9 + 1.15 * ease) * wobble;
+        let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let ring = &self.native.star[2];
+        glass.draw_glass_bubble(ring, side, center, r,
+                                self.scale, self.settings.glass_opacity);
     }
 
     pub(super) fn star_anim_done(&self) -> bool {
@@ -135,6 +161,7 @@ impl App {
     /// stretch up, slam back with spring settle (locked).
     /// Unpin: loose side-to-side wiggle, small lift, settle.
     pub(super) fn start_pin_anim(&mut self, pinned: bool, favorited: bool) {
+        self.favorite_bubble = false;
         if let Some(dust) = &self.dust { dust.cancel(); }
         self.unmount_dust_host();
         let rect = self.layout.favorite_btn;
@@ -183,6 +210,7 @@ impl App {
     /// Hand the glyph back to the button surface.
     pub(super) fn finish_star_anim(&mut self) {
         self.favorite_anim = None;
+        self.favorite_bubble = false;
         // Unpin while UI hidden: button leaves with the glyph.
         if !self.favorite_on_screen() {
             if let Some(panel) = &self.panel_favorite {

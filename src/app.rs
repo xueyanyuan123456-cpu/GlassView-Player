@@ -709,6 +709,9 @@ struct App {
     /// Seconds the current star animation owns the glyph
     /// (dust unfavorite 1.25, pin/unpin 0.65).
     favorite_anim_dur: f32,
+    /// build-new 87: unfavorite glass bubble is live; the
+    /// spring tick redraws it (growing radius, live glass).
+    favorite_bubble: bool,
     /// Favorite button drag (QuickView): grab offset inside the
     /// button + press point; movement past threshold = drag
     /// (move + persist), below = click (toggle favorite).
@@ -1410,6 +1413,7 @@ impl App {
             autoscroll: None,
             favorite_anim: None,
             favorite_anim_dur: 1.25,
+            favorite_bubble: false,
             fav_grab: None,
             fav_press: (0, 0),
             fav_dragged: false,
@@ -9440,6 +9444,9 @@ impl App {
         {
             control = true;
             frame = true;
+        }
+        if self.favorite_bubble && self.favorite_anim.is_some() && !self.star_anim_done() {
+            self.tick_glass_bubble();
         }
         if self.favorite_anim.is_some() && self.star_anim_done() {
             self.finish_star_anim();
