@@ -184,6 +184,8 @@ struct FloatPop { motion: MorphMotion, last: Instant }
 /// testing already targets the destination and a back tap
 /// mid-flight reverses from the current position/speed.
 struct PageAnim {
+    /// Host popup (Settings pages, or Menu items<->favorites).
+    kind: PopupKind,
     from: u8,
     to: u8,
     /// +1 entering a sub-page, -1 returning.
@@ -525,6 +527,14 @@ struct App {
     sidebar_page_anim: Option<SidebarPageAnim>,
     /// Right-click point the menu grows out of.
     menu_anchor: (f32, f32),
+    /// build-new 107: menu page (0 items, 1 favorites folders
+    /// hosted from settings page 3) + its wheel scroll.
+    menu_page: u8,
+    menu_fav_scroll: f32,
+    /// Menu hover glass slide: (from_y, to_y, started, fade
+    /// from, fade to) in panel-local px; spring-tick driven.
+    menu_hover_anim: Option<(f32, f32, Instant, f32, f32)>,
+    menu_hover_y: f32,
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -695,6 +705,9 @@ struct App {
     highlight_parts: std::cell::RefCell<Vec<Panel>>,
     /// (width, cap height) the parts were last drawn at.
     highlight_geom: std::cell::Cell<Option<(f32, f32)>>,
+    /// build-new 107: (hl_fill, hl_stroke) the parts were
+    /// last drawn with; F6 edits redraw the parts live.
+    highlight_style: std::cell::Cell<Option<(f32, f32)>>,
     scroll_ms_override: Option<u32>,
     highlight_hold: std::cell::Cell<bool>,
     highlight: std::cell::Cell<Option<HighlightMove>>,
@@ -745,9 +758,13 @@ struct App {
     settings_scroll_base_page: std::cell::Cell<u8>,
     /// New-folder name input (settings popup).
     name_open: bool,
+    /// build-new 107: popup hosting the name capsule
+    /// (Settings page 3 or the menu favorites page).
+    name_host: PopupKind,
     name_text: String,
     name_error: &'static str,
     name_panel: std::cell::RefCell<Option<Panel>>,
+    name_panel_host: std::cell::Cell<Option<PopupKind>>,
     /// build-new 74: sidebar search.
     search_open: bool,
     search_text: String,
@@ -1445,6 +1462,10 @@ impl App {
             page_anim: None,
             sidebar_page_anim: None,
             menu_anchor: (0.0, 0.0),
+            menu_page: 0,
+            menu_fav_scroll: 0.0,
+            menu_hover_anim: None,
+            menu_hover_y: 0.0,
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
             slider_drag: None,
@@ -1515,6 +1536,7 @@ impl App {
             panel_highlight: std::cell::RefCell::new(panel_highlight),
             highlight_parts: std::cell::RefCell::new(highlight_parts),
             highlight_geom: std::cell::Cell::new(None),
+            highlight_style: std::cell::Cell::new(None),
             highlight: std::cell::Cell::new(None),
             scroll_ms_override: None,
             highlight_hold: std::cell::Cell::new(false),
@@ -1545,9 +1567,11 @@ impl App {
             settings_scroll_base: std::cell::Cell::new(0.0),
             settings_scroll_base_page: std::cell::Cell::new(255),
             name_open: false,
+            name_host: PopupKind::Settings,
             name_text: String::new(),
             name_error: "",
             name_panel: Default::default(),
+            name_panel_host: std::cell::Cell::new(None),
             search_open: false,
             search_text: String::new(),
             ime_comp: String::new(),
@@ -2966,12 +2990,12 @@ impl App {
         let caret_x = self.input_caret_x(bar, &self.name_text, false);
         let caret = (caret_x, bar.y + bar.h / 2.0);
         let candidate = (caret_x, bar.bottom() + 4.0 * self.scale);
-        let popup_hwnd = self.settings_popup.as_ref().map(|p| p.hwnd);
+        let popup_hwnd = self.popup_ref(self.name_host).map(|p| p.hwnd);
         let focus = unsafe { GetFocus() };
         if Some(focus) == popup_hwnd || (focus != self.hwnd && popup_hwnd.is_some()) {
             // Popup focus (or focus on neither, e.g. the IME
             // candidate window: naming belongs to the popup).
-            let pop = self.popup_rect(PopupKind::Settings);
+            let pop = self.popup_rect(self.name_host);
             self.set_ime_caret(popup_hwnd.unwrap(),
                 (caret.0 - pop.x, caret.1 - pop.y),
                 (candidate.0 - pop.x, candidate.1 - pop.y));
@@ -5003,10 +5027,25 @@ impl App {
         }
         self.popup_anims[kind.index()] = None;
         if self.popup_open() == Some(kind) {
+            // build-new 107: dust capture hid the content/knob
+            // layers and the backdrop tick then repainted only
+            // the glass base, so options flashed blank at the
+            // handoff. Restore every layer in one redraw BEFORE
+            // pinning opacity, same reveal commit. Morph land
+            // already drew the real panel; skip it there.
+            if self.morph.is_none() {
+                self.dust_live = None;
+                if let Some(glass) = &self.glass { glass.end_live(); }
+                match kind {
+                    PopupKind::Settings => self.redraw_settings(),
+                    PopupKind::Tuning => self.redraw_tuning(),
+                    PopupKind::Menu => self.redraw_menu(),
+                    PopupKind::Stats => {}
+                }
+            }
             // Crossfade was scheduled at assemble start and is
             // complete by this deadline; just pin exact final
-            // opacity. No redraw here: a fresh backdrop/hover
-            // frame at reveal was a visible jump (build-new 30).
+            // opacity.
             if let Some(popup) = self.popup_ref(kind) {
                 popup.panel.set_offset(0.0, 0.0);
                 popup.panel.set_visible(true);
@@ -5263,8 +5302,18 @@ impl App {
     fn tick_dust_live(&mut self) {
         let Some(live) = &self.dust_live else { return };
         if Instant::now() >= live.until {
+            let surface = live.surface;
             self.dust_live = None;
             if let Some(glass) = &self.glass { glass.end_live(); }
+            // build-new 107: live capture hid the split layers;
+            // restore them now instead of leaving a base-only
+            // panel for the backdrop tick to flash blank.
+            match surface {
+                DustSurface::Settings => self.redraw_settings(),
+                DustSurface::Tuning => self.redraw_tuning(),
+                DustSurface::Menu => self.redraw_menu(),
+                _ => {}
+            }
             return;
         }
         if live.last.elapsed() < std::time::Duration::from_millis(12) {
@@ -5467,6 +5516,13 @@ impl App {
             self.stop_page_anim(false);
             self.end_name_input();
         }
+        if kind == PopupKind::Menu {
+            self.stop_page_anim(false);
+            if self.name_host == PopupKind::Menu {
+                self.end_name_input();
+            }
+            self.menu_hover_anim = None;
+        }
         if kind == PopupKind::Tuning {
             // Closing mid-drag must not lose the value.
             self.finish_tuning_drag();
@@ -5586,6 +5642,9 @@ impl App {
             self.width as f32, self.height as f32, x as f32, y as f32, self.scale);
         self.menu_rect = Some(rect);
         self.menu_anchor = (x as f32, y as f32);
+        self.menu_page = 0;
+        self.menu_fav_scroll = 0.0;
+        self.menu_hover_anim = None;
         self.hover = Hit::None;
         let morph = self.try_morph_open(PopupKind::Menu, rect);
         match morph.then_some(3.0).or_else(|| self.try_dust_assemble(PopupKind::Menu, rect)) {
@@ -5622,21 +5681,27 @@ impl App {
     /// nothing. All other items close first, then execute.
     /// Every activation logs item + action + result.
     fn menu_activate(&mut self, index: usize) {
+        // build-new 107 order: play / open / locate / speed /
+        // AMF / mode / switch favorites / settings / fullscreen
+        // / exit. Prev/next removed from the menu only.
         let (action, keep_open): (&str, bool) = match index {
             0 => ("toggle_pause", false),
             1 => ("open_file", false),
-            2 => ("prev", false),
-            3 => ("next", false),
-            // build-new 17: magnifier/favorite/favorites entries
-            // removed from menu only; functions kept elsewhere.
-            4 => ("cycle_speed", true),
-            5 => ("toggle_amf_frc", true),
-            6 => ("toggle_playback_mode", true),
+            2 => ("open_file_location", false),
+            3 => ("cycle_speed", true),
+            4 => ("toggle_amf_frc", true),
+            5 => ("toggle_playback_mode", true),
+            6 => ("switch_favorites", true),
             7 => ("settings", false),
             8 => ("toggle_fullscreen", false),
             9 => ("exit", false),
             _ => ("unknown", false),
         };
+        if index == 2 && (self.live_mode || self.current_file.is_none()) {
+            // Disabled row: no file to reveal (or live .m3u).
+            self.log("menu action item=2 action=open_file_location disabled");
+            return;
+        }
         if index == 7 {
             // Menu -> settings is a popup switch, not a close:
             // no dust flash before settings opens.
@@ -5647,11 +5712,11 @@ impl App {
         match index {
             0 => self.toggle_pause(),
             1 => self.open_file_dialog(),
-            2 => self.play_relative(-1),
-            3 => self.play_relative(1),
-            4 => self.cycle_speed(),
-            5 => self.settings_row_activate(2),
-            6 => self.toggle_playback_mode(),
+            2 => self.open_file_location(),
+            3 => self.cycle_speed(),
+            4 => self.settings_row_activate(2),
+            5 => self.toggle_playback_mode(),
+            6 => self.open_menu_folders(),
             7 => self.toggle_settings(),
             8 => self.toggle_fullscreen(),
             9 => unsafe {
@@ -5666,9 +5731,46 @@ impl App {
             self.settings.playback_mode.label(),
             self.get_property_flag("pause"),
         ));
-        if keep_open {
+        if keep_open && index != 6 {
             self.redraw_menu();
         }
+    }
+
+    /// Reveal the current file in Explorer, selected.
+    fn open_file_location(&mut self) {
+        let Some(file) = self.current_file.clone() else { return };
+        if self.live_mode {
+            return;
+        }
+        let wide_path = wide(&file.to_string_lossy());
+        unsafe {
+            let pidl = windows::Win32::UI::Shell::ILCreateFromPathW(
+                PCWSTR(wide_path.as_ptr()));
+            if pidl.is_null() {
+                self.log(&format!("open file location: ILCreateFromPathW failed {}", file.display()));
+                return;
+            }
+            let hr = windows::Win32::UI::Shell::SHOpenFolderAndSelectItems(
+                pidl, None, 0);
+            windows::Win32::UI::Shell::ILFree(Some(pidl));
+            if hr.is_err() {
+                self.log(&format!("open file location failed {hr:?} {}", file.display()));
+            }
+        }
+    }
+
+    /// Menu favorites page: same folder list/refresh as the
+    /// settings sub-page, hosted in the menu panel.
+    fn open_menu_folders(&mut self) {
+        self.fav_folders = crate::favorites::list_folders(&self.paths.data_dir());
+        if !self.fav_folders.is_empty() {
+            let name = crate::favorites::resolve_folder(
+                &self.fav_folders, &self.settings.favorites_name);
+            self.select_folder(name);
+        }
+        self.menu_fav_scroll = 0.0;
+        self.name_error = "";
+        self.goto_menu_page(1, 1.0);
     }
 
     /// Top strip (capsule / window-button row and the blank area
@@ -6243,6 +6345,11 @@ impl App {
                 || self.pending_seek.get().is_some()
                 || self.pressed_hit == Hit::Progress,
             has_file: self.current_file.is_some(),
+            can_locate: !self.live_mode && self.current_file.is_some(),
+            menu_page: if self.menu_rect.is_some() { self.menu_page } else { 0 },
+            menu_fav_scroll: self.menu_fav_scroll,
+            menu_hover_y: self.menu_hover_present().0,
+            menu_hover_alpha: self.menu_hover_present().1,
             scale: self.scale,
             maximized: self.is_maximized(),
             subtitle_enabled: self.settings.subtitle_enabled,
@@ -6378,16 +6485,23 @@ impl App {
         // backdrop path must not repaint settings at all or
         // it fights the offset animation for the UI thread.
         // Settled, only the glass base tracks the backdrop.
-        if self.settings_scroll_anim.is_none() {
+        // build-new 107: while dust assembles, the base-only
+        // tick would erase the captured options mid-handoff;
+        // particles own the panel until finish restores layers.
+        if self.settings_scroll_anim.is_none()
+            && !self.popup_assembling(PopupKind::Settings) {
             self.redraw_settings_base_only();
         }
-        if self.tuning_scroll_anim.is_none() {
+        if self.tuning_scroll_anim.is_none()
+            && !self.popup_assembling(PopupKind::Tuning) {
             self.redraw_tuning_base_only();
         }
         self.redraw_stats();
-        if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
-            let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-            glass.draw_menu(&popup.panel, local, rect, &snap);
+        if !self.popup_assembling(PopupKind::Menu) {
+            if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
+                let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+                glass.draw_menu(&popup.panel, local, rect, &snap);
+            }
         }
     }
 
@@ -6427,7 +6541,11 @@ impl App {
         // and ZERO redraw, so nothing can flash.
         let cap = (16.0 * s).round().max(4.0);
         let unit = (8.0 * s).round().max(2.0);
-        let geom_changed = self.highlight_geom.get()
+        let hl = crate::tuning::get();
+        let style_changed = self.highlight_style.get()
+            .is_none_or(|(f, s)| (f - hl.hl_fill).abs() > 0.0001
+                || (s - hl.hl_stroke).abs() > 0.0001);
+        let geom_changed = style_changed || self.highlight_geom.get()
             .is_none_or(|(gw, gc)| (gw - w).abs() > 0.5 || (gc - cap).abs() > 0.5);
         if geom_changed {
             let alloc_w = (640.0 * s).max(w);
@@ -6441,6 +6559,7 @@ impl App {
                 glass.draw_highlight_part(part, w, cap, self.scale, i as u8);
             }
             self.highlight_geom.set(Some((w, cap)));
+            self.highlight_style.set(Some((hl.hl_fill, hl.hl_stroke)));
         }
         let prev = self.highlight.get();
         let y = |top: f32| sidebar_overscan(self.scale) + top + 3.0 * s - base;
@@ -8349,6 +8468,57 @@ impl App {
         self.redraw_ui();
     }
 
+    /// build-new 107: presented menu hover glass block
+    /// (top y panel-local, fade). Slides between rows with
+    /// the shared ease-out; fades in/out at the edges.
+    fn menu_hover_present(&self) -> (Option<f32>, f32) {
+        if self.menu_page != 0 || self.menu_rect.is_none() {
+            return (None, 0.0);
+        }
+        match self.menu_hover_anim {
+            Some((from, to, at, a_from, a_to)) => {
+                let p = (at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                let e = 1.0 - (1.0 - p).powi(3);
+                let alpha = a_from + (a_to - a_from) * e;
+                if alpha <= 0.01 && p >= 1.0 {
+                    (None, 0.0)
+                } else {
+                    (Some(from + (to - from) * e), alpha)
+                }
+            }
+            None => (None, 0.0),
+        }
+    }
+
+    fn menu_hover_animating(&self) -> bool {
+        matches!(self.menu_hover_anim, Some((_, _, at, _, _))
+            if at.elapsed().as_secs_f32() < 0.18)
+    }
+
+    /// Retarget the hover glass block to a menu row (None =
+    /// fade out in place). Disabled rows get no block.
+    fn set_menu_hover(&mut self, row: Option<usize>) {
+        let s = ui::sane_scale(self.scale);
+        let (cur_y, cur_a) = self.menu_hover_present();
+        let from_y = cur_y.unwrap_or(self.menu_hover_y);
+        match row {
+            Some(i) if !(i == 2 && (self.live_mode || self.current_file.is_none())) => {
+                let to_y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s + 2.0 * s;
+                self.menu_hover_y = to_y;
+                self.menu_hover_anim = Some((from_y, to_y, Instant::now(), cur_a, 1.0));
+            }
+            _ => {
+                if cur_a <= 0.01 {
+                    self.menu_hover_anim = None;
+                    return;
+                }
+                self.menu_hover_anim = Some((from_y, from_y, Instant::now(), cur_a, 0.0));
+            }
+        }
+        self.ensure_spring_tick();
+        self.kick_spring_tick();
+    }
+
     fn hover_level(&self) -> f32 {
         let x = (self.hover_since.elapsed().as_secs_f32() / HOVER_IN).min(1.0);
         let eased = 1.0 - (1.0 - x).powi(3);
@@ -8405,7 +8575,11 @@ impl App {
     /// GetFocus and log the result; the main-window gate also
     /// forwards edit keys as a second line of defence.
     fn focus_settings_popup(&mut self) {
-        if let Some(popup) = self.popup_ref(PopupKind::Settings) {
+        self.focus_popup(self.name_host);
+    }
+
+    fn focus_popup(&mut self, kind: PopupKind) {
+        if let Some(popup) = self.popup_ref(kind) {
             let hwnd = popup.hwnd;
             unsafe {
                 let _ = SetForegroundWindow(hwnd);
@@ -8479,7 +8653,11 @@ impl App {
     /// compositor, used only when the page spring cannot run
     /// (no backdrop / shader unavailable).
     fn animate_settings_page(&self, dir: f32) {
-        if let Some(popup) = self.popup_ref(PopupKind::Settings) {
+        self.animate_popup_page(PopupKind::Settings, dir);
+    }
+
+    fn animate_popup_page(&self, kind: PopupKind, dir: f32) {
+        if let Some(popup) = self.popup_ref(kind) {
             let log = self.paths.logs.join("app.log");
             let ms = self.normal_anim_ms();
             glass::animate(&self.dcomp_device, &popup.panel.visual,
@@ -8495,21 +8673,32 @@ impl App {
     /// knobs recorded for the shader) exactly as the morph
     /// content capture does. Hover is cleared so neither page
     /// carries a frozen highlight into the slide.
-    fn capture_settings_content(
+    /// Capture one page's content in either host. Menu page 0
+    /// is the item list, page 1 the favorites folders page.
+    fn capture_page_content(
         &mut self,
+        kind: PopupKind,
         page: u8,
         rect: ui::Rect,
     ) -> Option<(SharedTexture, Vec<[f32; 4]>)> {
         let glass = self.glass.as_ref()?;
-        let (saved_page, saved_hover) = (self.settings_page, self.hover);
-        self.settings_page = page;
+        let (saved_page, saved_menu_page, saved_hover) =
+            (self.settings_page, self.menu_page, self.hover);
+        match kind {
+            PopupKind::Menu => self.menu_page = page,
+            _ => self.settings_page = page,
+        }
         self.hover = Hit::None;
         glass.begin_content(rect.w.round() as u32, rect.h.round() as u32);
-        self.redraw_settings();
+        match kind {
+            PopupKind::Menu => self.redraw_menu(),
+            _ => self.redraw_settings(),
+        }
         let knobs = self.glass.as_ref()
             .map(|g| g.take_content_knobs()).unwrap_or_default();
         let content = self.glass.as_ref().and_then(|g| g.take_content());
         self.settings_page = saved_page;
+        self.menu_page = saved_menu_page;
         self.hover = saved_hover;
         content.map(|c| (c, knobs))
     }
@@ -8522,9 +8711,13 @@ impl App {
     /// content layers slide inside it, old page blurring and
     /// fading as it leaves. False = caller uses the fallback.
     fn start_settings_page_transition(&mut self, from: u8, to: u8, dir: f32) -> bool {
+        self.start_page_transition(PopupKind::Settings, from, to, dir)
+    }
+
+    fn start_page_transition(&mut self, kind: PopupKind, from: u8, to: u8, dir: f32) -> bool {
         // Mid-flight reversal: same two pages, swap endpoints
         // and carry position + velocity through.
-        if matches!(&self.page_anim, Some(a) if a.from == to && a.to == from) {
+        if matches!(&self.page_anim, Some(a) if a.kind == kind && a.from == to && a.to == from) {
             if let Some(a) = self.page_anim.as_mut() {
                 std::mem::swap(&mut a.old, &mut a.new);
                 std::mem::swap(&mut a.from, &mut a.to);
@@ -8535,7 +8728,10 @@ impl App {
                 a.motion.reverse();
                 a.last = Instant::now();
             }
-            self.settings_page = to;
+            match kind {
+                PopupKind::Menu => self.menu_page = to,
+                _ => self.settings_page = to,
+            }
             if let Some(a) = &self.page_anim {
                 let _ = self.render_page_frame(a);
             }
@@ -8546,13 +8742,13 @@ impl App {
             self.log("page: no backdrop yet, slide+fade fallback");
             return false;
         }
-        let rect = self.popup_rect(PopupKind::Settings);
-        let Some((old, mut knobs)) = self.capture_settings_content(from, rect)
+        let rect = self.popup_rect(kind);
+        let Some((old, mut knobs)) = self.capture_page_content(kind, from, rect)
         else {
             self.log("page: old content capture failed, slide+fade fallback");
             return false;
         };
-        let Some((new, new_knobs)) = self.capture_settings_content(to, rect)
+        let Some((new, new_knobs)) = self.capture_page_content(kind, to, rect)
         else {
             self.log("page: new content capture failed, slide+fade fallback");
             return false;
@@ -8563,6 +8759,7 @@ impl App {
         knobs.extend(new_knobs.into_iter().map(|mut k| { k[3] = 1.0; k }));
         knobs.truncate(12);
         let anim = PageAnim {
+            kind,
             from,
             to,
             dir,
@@ -8579,14 +8776,21 @@ impl App {
         // progress 0 it is the old page, pixel-equal content.
         // The row layer hides first or it would cover the
         // sliding frame painted into the base panel.
-        self.set_settings_layers_visible(false);
+        if kind == PopupKind::Settings {
+            self.set_settings_layers_visible(false);
+        }
         if let Err(e) = self.render_page_frame(&anim) {
             self.log(&format!("page: first frame failed ({e}), slide+fade fallback"));
-            self.set_settings_layers_visible(true);
+            if kind == PopupKind::Settings {
+                self.set_settings_layers_visible(true);
+            }
             return false;
         }
         self.commit_dcomp("settings page slide");
-        self.settings_page = to;
+        match kind {
+            PopupKind::Menu => self.menu_page = to,
+            _ => self.settings_page = to,
+        }
         // One message per compositor frame (240 Hz here),
         // same clock as the morph tick.
         let (running, pending, hwnd) =
@@ -8614,7 +8818,7 @@ impl App {
 
     fn render_page_frame(&self, anim: &PageAnim) -> Result<(), String> {
         let glass = self.glass.as_ref().ok_or("no glass renderer")?;
-        let popup = self.settings_popup.as_ref().ok_or("no settings popup")?;
+        let popup = self.popup_ref(anim.kind).ok_or("no page popup")?;
         let rect = anim.rect;
         let mut knobs = [[0.0f32; 4]; 12];
         for (dst, src) in knobs.iter_mut().zip(&anim.knobs) {
@@ -8623,7 +8827,7 @@ impl App {
         let params = MorphParams {
             pop_box: [1.0, 1.0, rect.w - 2.0, rect.h - 2.0],
             src_box: [0.0; 4],
-            radii_field: [28.0 * self.scale, 0.0, 0.0, 0.0],
+            radii_field: [if anim.kind == PopupKind::Menu { 20.0 } else { 28.0 } * self.scale, 0.0, 0.0, 0.0],
             content_look: [anim.motion.progress(), anim.dir, crate::tuning::get().page_blur_px * self.scale, 0.0],
             content_size: [rect.w.round(), rect.h.round(),
                            rect.w.round(), rect.h.round()],
@@ -8638,7 +8842,11 @@ impl App {
     pub(super) fn on_page_tick(&mut self) {
         let Some(mut anim) = self.page_anim.take() else { return };
         anim.pending.store(false, Ordering::Release);
-        if !self.settings_open {
+        let host_open = match anim.kind {
+            PopupKind::Menu => self.menu_rect.is_some(),
+            _ => self.settings_open,
+        };
+        if !host_open {
             anim.running.store(false, Ordering::Release);
             return;
         }
@@ -8657,7 +8865,10 @@ impl App {
             anim.running.store(false, Ordering::Release);
             // Landed page redrawn normally: same glass, same
             // knob shade, hover highlight live again.
-            self.redraw_settings();
+            match anim.kind {
+                PopupKind::Menu => self.redraw_menu(),
+                _ => self.redraw_settings(),
+            }
         } else {
             self.page_anim = Some(anim);
         }
@@ -8670,8 +8881,27 @@ impl App {
         if let Some(anim) = self.page_anim.take() {
             anim.running.store(false, Ordering::Release);
             if redraw {
-                self.redraw_settings();
+                match anim.kind {
+                    PopupKind::Menu => self.redraw_menu(),
+                    _ => self.redraw_settings(),
+                }
             }
+        }
+    }
+
+    /// Menu page navigation (items <-> favorites), same
+    /// PSPage spring as settings; fallback slide+fade.
+    fn goto_menu_page(&mut self, to: u8, dir: f32) {
+        let from = self.menu_page;
+        if from == to {
+            return;
+        }
+        self.menu_hover_anim = None;
+        self.hover = Hit::None;
+        if !self.start_page_transition(PopupKind::Menu, from, to, dir) {
+            self.menu_page = to;
+            self.redraw_menu();
+            self.animate_popup_page(PopupKind::Menu, dir);
         }
     }
 
@@ -10890,6 +11120,7 @@ impl App {
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
             || self.favorite_anim.is_some()
             || self.float_zoom.is_some()
+            || self.menu_hover_animating()
     }
 
     /// One compositor frame of the small spring animations.
@@ -10941,6 +11172,9 @@ impl App {
         if self.favorite_anim.is_some() && self.star_anim_done() {
             self.finish_star_anim();
             control = true;
+        }
+        if self.menu_hover_animating() && self.menu_rect.is_some() {
+            self.redraw_menu();
         }
         if control {
             self.redraw_control();
@@ -11283,7 +11517,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return LRESULT(0);
     }
     if let Some(kind) = app.popup_open() {
-        if kind == PopupKind::Settings && app.name_open {
+        if kind == app.name_host && app.name_open {
             // IME composition must reach DefWindowProcW or
             // Chinese text can never commit as WM_CHAR.
             if is_ime_message(msg) {
@@ -11312,6 +11546,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         if kind == PopupKind::Tuning && msg == WM_MOUSEWHEEL {
             app.tuning_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+            return LRESULT(0);
+        }
+        if kind == PopupKind::Menu && app.menu_page == 1 && msg == WM_MOUSEWHEEL {
+            app.menu_fav_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
             return LRESULT(0);
         }
         // Numeric-edit keys that land on the main window
@@ -11842,8 +12080,12 @@ unsafe extern "system" fn popup_wnd_proc(
         app.tuning_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
         return LRESULT(0);
     }
-    if kind == PopupKind::Settings {
-        if msg == WM_MOUSEWHEEL && !app.name_open {
+    if kind == PopupKind::Menu && app.menu_page == 1 && msg == WM_MOUSEWHEEL {
+        app.menu_fav_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+        return LRESULT(0);
+    }
+    if kind == PopupKind::Settings || (kind == PopupKind::Menu && app.name_open) {
+        if kind == PopupKind::Settings && msg == WM_MOUSEWHEEL && !app.name_open {
             app.settings_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
             return LRESULT(0);
         }
@@ -11915,6 +12157,13 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
             let hit = match kind {
+                PopupKind::Menu if app.menu_page == 1 => {
+                    match app.menu_folders_route(local, x as f32, y as f32) {
+                        ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
+                        ui::ClickRoute::SettingsClose => Hit::SettingsClose,
+                        _ => Hit::None,
+                    }
+                }
                 PopupKind::Menu => match ui::menu_item_at(local, x as f32, y as f32, app.scale) {
                     Some(i) => Hit::MenuItem(i),
                     None => Hit::None,
@@ -11942,7 +12191,13 @@ unsafe extern "system" fn popup_wnd_proc(
             if hit != app.hover {
                 app.hover = hit;
                 match kind {
-                    PopupKind::Menu => app.redraw_menu(),
+                    PopupKind::Menu => {
+                        app.set_menu_hover(match hit {
+                            Hit::MenuItem(i) => Some(i),
+                            _ => None,
+                        });
+                        app.redraw_menu();
+                    }
                     // Scroll animation owns the rows; hover is
                     // stored and painted by the settle redraw.
                     PopupKind::Settings if app.settings_scroll_anim.is_none() =>
@@ -11977,6 +12232,16 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
             match kind {
+                PopupKind::Menu if app.menu_page == 1 => {
+                    match app.menu_folders_route(local, x as f32, y as f32) {
+                        ui::ClickRoute::SettingsClose => app.close_menu(),
+                        ui::ClickRoute::Settings(Some(row)) => {
+                            app.log(&format!("menu folders click row={row} via=popup"));
+                            app.folders_click(row);
+                        }
+                        _ => {}
+                    }
+                }
                 PopupKind::Menu => {
                     if let Some(i) = ui::menu_item_at(local, x as f32, y as f32, app.scale) {
                         app.log(&format!("menu click item={i} via=popup"));
@@ -12095,6 +12360,9 @@ unsafe extern "system" fn popup_wnd_proc(
                 match kind {
                     PopupKind::Settings => app.set_settings_open(false, "esc"),
                     PopupKind::Stats => app.set_stats_open(false, "esc"),
+                    PopupKind::Menu if app.menu_page == 1 => {
+                        app.goto_menu_page(0, -1.0)
+                    }
                     PopupKind::Menu => app.close_menu(),
                     PopupKind::Tuning => app.set_tuning_open(false, "esc"),
                 }

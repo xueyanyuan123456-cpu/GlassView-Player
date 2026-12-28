@@ -21,6 +21,28 @@ impl App {
     }
 
     pub(super) fn folders_click(&mut self, row: usize) {
+        // build-new 107: same page hosted in the menu; back and
+        // select slide back to the menu items, create opens
+        // the name capsule on the menu popup.
+        if self.menu_rect.is_some() && self.menu_page == 1 {
+            if row == ui::FOLDERS_BACK_ROW {
+                self.name_error = "";
+                self.goto_menu_page(0, -1.0);
+                return;
+            }
+            self.stop_page_anim(true);
+            if row == ui::FOLDERS_CREATE_ROW {
+                self.open_name_input(PopupKind::Menu);
+                return;
+            }
+            self.name_error = "";
+            let index = row - ui::FOLDERS_FIRST_ROW;
+            if let Some(name) = self.fav_folders.get(index).cloned() {
+                self.select_folder(name);
+            }
+            self.goto_menu_page(0, -1.0);
+            return;
+        }
         if row == ui::FOLDERS_BACK_ROW {
             self.name_error = "";
             self.goto_settings_page(0, -1.0);
@@ -28,7 +50,7 @@ impl App {
         }
         self.stop_page_anim(true);
         if row == ui::FOLDERS_CREATE_ROW {
-            self.open_name_input();
+            self.open_name_input(PopupKind::Settings);
             return;
         }
         self.name_error = "";
@@ -37,6 +59,57 @@ impl App {
             self.select_folder(name);
         }
         self.redraw_settings();
+    }
+
+    pub(super) fn redraw_name_host(&self) {
+        match self.name_host {
+            PopupKind::Menu => self.redraw_menu(),
+            _ => self.redraw_settings(),
+        }
+    }
+
+    /// Scrolled view rect of the folders page in its host.
+    pub(super) fn folders_view(&self, panel: ui::Rect) -> ui::Rect {
+        match self.name_host {
+            PopupKind::Menu => ui::settings_scrolled(panel, self.menu_fav_scroll),
+            _ => self.settings_view(panel),
+        }
+    }
+
+    /// Route for the menu-hosted folders page (same geometry
+    /// as settings, menu scroll).
+    pub(super) fn menu_folders_route(&self, panel: ui::Rect, x: f32, y: f32) -> ui::ClickRoute {
+        if ui::settings_close_rect(panel, self.scale).contains(x, y) {
+            return ui::ClickRoute::SettingsClose;
+        }
+        let view = ui::settings_scrolled(panel, self.menu_fav_scroll);
+        let row = ui::settings_in_view(panel, y, self.scale)
+            .then(|| ui::settings_row_at(view, x, y, self.scale))
+            .flatten()
+            .filter(|r| *r < ui::FOLDERS_FIRST_ROW + self.fav_folders.len());
+        ui::ClickRoute::Settings(row)
+    }
+
+    pub(super) fn menu_fav_wheel(&mut self, delta: i32) {
+        if self.page_anim.is_some() || self.name_open {
+            return;
+        }
+        let step = (delta as f32 / 120.0)
+            * crate::tuning::get().anim_wheel_step_px * self.scale
+            * self.settings.wheel_scroll_multiplier as f32;
+        let target = (self.menu_fav_scroll - step)
+            .clamp(0.0, self.menu_fav_max_scroll());
+        if (target - self.menu_fav_scroll).abs() > 0.01 {
+            self.menu_fav_scroll = target;
+            self.hover = Hit::None;
+            self.redraw_menu();
+        }
+    }
+
+    pub(super) fn menu_fav_max_scroll(&self) -> f32 {
+        let h = self.popup_rect(PopupKind::Menu).h;
+        ui::settings_max_scroll(
+            h, ui::FOLDERS_FIRST_ROW + self.fav_folders.len(), self.scale)
     }
 
     pub(super) fn settings_rows(&self) -> usize {
@@ -280,7 +353,7 @@ impl App {
         }
     }
 
-    fn select_folder(&mut self, name: String) {
+    pub(super) fn select_folder(&mut self, name: String) {
         if name == self.settings.favorites_name {
             return;
         }
@@ -307,21 +380,22 @@ impl App {
         self.redraw_ui();
     }
 
-    fn open_name_input(&mut self) {
+    fn open_name_input(&mut self, host: PopupKind) {
+        self.name_host = host;
         self.name_open = true;
         self.name_text.clear();
         self.clear_ime_comp();
         self.name_error = "";
         self.hover = Hit::None;
         self.stop_settings_scroll();
-        self.focus_settings_popup();
+        self.focus_popup(host);
         if !self.start_name_morph(true) {
             self.show_name_resting();
         }
         // The "+" leaves the panel as the capsule grows.
-        self.redraw_settings();
+        self.redraw_name_host();
         self.update_name_ime();
-        if let Some(popup) = &self.settings_popup {
+        if let Some(popup) = self.popup_ref(host) {
             self.ime_suppress_comp_window(popup.hwnd);
         }
     }
@@ -338,7 +412,7 @@ impl App {
         if !morphing {
             self.hide_name_resting();
         }
-        self.redraw_settings();
+        self.redraw_name_host();
     }
 
     /// Immediate teardown (popup closing).
@@ -374,14 +448,14 @@ impl App {
             }
         }
         self.name_error = "";
-        self.redraw_settings();
+        self.redraw_name_host();
         self.update_name_ime();
     }
 
     /// Click while naming: inside the capsule keeps typing
     /// (its x closes); anywhere else in the panel cancels.
     pub(super) fn name_click(&mut self, panel: ui::Rect, x: f32, y: f32) {
-        let bar = ui::folders_name_bar(self.settings_view(panel), self.scale);
+        let bar = ui::folders_name_bar(self.folders_view(panel), self.scale);
         if !bar.contains(x, y) || x >= bar.right() - 44.0 * self.scale {
             self.close_name_input();
         }
@@ -414,7 +488,7 @@ impl App {
         };
         if !error.is_empty() {
             self.name_error = error;
-            self.redraw_settings();
+            self.redraw_name_host();
             return;
         }
         self.fav_folders = list_folders(&self.paths.data_dir());
@@ -426,24 +500,44 @@ impl App {
         let at = self.fav_folders.iter().position(|n| *n == name).unwrap_or(0);
         let below = (ui::FOLDERS_FIRST_ROW + at + 1) as f32 * ui::settings_row_h(self.scale)
             + ui::settings_header_h(self.scale) + 8.0 * self.scale
-            - self.popup_rect(PopupKind::Settings).h;
-        self.settings_scroll[3] = below.clamp(0.0, self.settings_max_scroll());
+            - self.popup_rect(self.name_host).h;
+        match self.name_host {
+            PopupKind::Menu => {
+                self.menu_fav_scroll = below.clamp(0.0, self.menu_fav_max_scroll());
+            }
+            _ => {
+                self.settings_scroll[3] = below.clamp(0.0, self.settings_max_scroll());
+            }
+        }
         self.close_name_input();
     }
 
     /// Capsule in client coordinates.
     pub(super) fn name_bar_client(&self) -> ui::Rect {
-        let pop = self.popup_rect(PopupKind::Settings);
-        let r = ui::folders_name_bar(self.settings_view(pop), self.scale);
+        let pop = self.popup_rect(self.name_host);
+        let r = ui::folders_name_bar(self.folders_view(pop), self.scale);
         ui::Rect::new(r.x.round(), r.y.round(), r.w.round(), r.h.round())
     }
 
     pub(super) fn draw_name_capsule(&self, rect: ui::Rect) {
-        let pop = self.popup_rect(PopupKind::Settings);
+        let pop = self.popup_rect(self.name_host);
         let local = ui::Rect::new(rect.x - pop.x, rect.y - pop.y, rect.w, rect.h);
         let mut slot = self.name_panel.borrow_mut();
+        // Capsule panel lives under its host popup's root;
+        // switching hosts recreates it there.
+        if slot.is_some() && self.name_panel_host.get() != Some(self.name_host) {
+            if let (Some(old), Some(panel)) =
+                (self.name_panel_host.get(), slot.as_ref())
+            {
+                if let Some(popup) = self.popup_ref(old) {
+                    unsafe { let _ = popup._root.RemoveVisual(&panel.visual); }
+                }
+            }
+            *slot = None;
+        }
         if slot.is_none() {
-            let Some(popup) = self.popup_ref(PopupKind::Settings) else { return };
+            let Some(popup) = self.popup_ref(self.name_host) else { return };
+            self.name_panel_host.set(Some(self.name_host));
             *slot = glass::create_panel(
                 &self.dcomp_device, &self.factory, &self.device, &popup._root, local,
                 "folder-name", self.paths.logs.join("app.log"),

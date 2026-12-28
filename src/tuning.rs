@@ -193,7 +193,10 @@ tuning_fields! {
     beh_edge_wake_px: "行为_右边缘唤醒px", "右边缘唤醒侧边栏的感应带宽(逻辑px)。范围1~200,默认16", 16.0, 1.0, 200.0;
     beh_control_rise_px: "行为_控制栏升降px", "控制栏隐藏时下沉距离(逻辑px)。范围0~200,默认28", 28.0, 0.0, 200.0;
     beh_hold_ms: "行为_长按判定ms", "右方向键长按倍速判定延时(毫秒)。范围10~5000,默认400", 400.0, 10.0, 5000.0;
-    beh_sidebar_grace_ms: "行为_侧边栏开启宽限ms", "手动开启侧边栏后不自动收起的宽限(毫秒)。范围0~30000,默认2000", 2000.0, 0.0, 30000.0
+    beh_sidebar_grace_ms: "行为_侧边栏开启宽限ms", "手动开启侧边栏后不自动收起的宽限(毫秒)。范围0~30000,默认2000", 2000.0, 0.0, 30000.0;
+    // ---- build-new 107: shared highlight frame ----
+    hl_fill: "玻璃_亮框白填充", "侧边栏当前行亮框与右键菜单悬停玻璃共用的白色填充浓度:0为纯玻璃只靠描边,越大越醒目。范围0~0.3,默认0.02", 0.02, 0.0, 0.3;
+    hl_stroke: "玻璃_亮框描边白", "侧边栏亮框与菜单悬停玻璃共用的白色描边不透明度。范围0~1,默认0.55", 0.55, 0.0, 1.0
 }
 
 /// build-new 105: live snapshot behind a lock so the F6 panel
@@ -233,7 +236,7 @@ pub struct PanelParam {
     pub decimals: usize,
 }
 
-/// The 20 most useful parameters, priority order.
+/// The 22 most useful parameters, priority order.
 pub const PANEL: &[PanelParam] = &[
     PanelParam { key: "玻璃_色散偏移系数", label: "色散偏移", decimals: 2 },
     PanelParam { key: "玻璃_鲜艳度", label: "鲜艳度", decimals: 2 },
@@ -255,6 +258,8 @@ pub const PANEL: &[PanelParam] = &[
     PanelParam { key: "动画_星标damping", label: "星标弹簧", decimals: 2 },
     PanelParam { key: "动画_灭霸粒子上限", label: "灭霸粒子量", decimals: 0 },
     PanelParam { key: "动画_光标闪烁ms", label: "光标闪烁", decimals: 0 },
+    PanelParam { key: "玻璃_亮框白填充", label: "亮框白填充", decimals: 3 },
+    PanelParam { key: "玻璃_亮框描边白", label: "亮框描边白", decimals: 2 },
 ];
 
 /// (min, max, default) for a panel key.
@@ -282,7 +287,7 @@ pub fn reset_one(key: &str) -> Option<f32> {
     Some(param.def)
 }
 
-/// Panel "恢复默认": the 20 panel parameters back to the
+/// Panel "恢复默认": the 22 panel parameters back to the
 /// shipped defaults, live. Caller persists.
 pub fn reset_panel() {
     let mut guard = TUNING.write().unwrap();
@@ -450,7 +455,7 @@ pub fn render_file(
     unknown: &serde_json::Map<String, serde_json::Value>,
 ) -> String {
     let mut out = String::from(
-        "{\n  \"_说明\": \"GlassView-Player 调试参数后门(build-new 105)。F6面板可实时调20项并自动写回本文件;其余改数字后重启播放器生效;不改与原版完全一致。写错的值自动回退默认并记日志,删掉本文件下次启动重新生成。数组参数按说明里的顺序逐位对应。\",\n  \"_版本\": 105,\n",
+        "{\n  \"_说明\": \"GlassView-Player 调试参数后门(build-new 107)。F6面板可实时调22项并自动写回本文件;其余改数字后重启播放器生效;不改与原版完全一致。写错的值自动回退默认并记日志,删掉本文件下次启动重新生成。数组参数按说明里的顺序逐位对应。\",\n  \"_版本\": 107,\n",
     );
     // Collect (group, note, key, rendered value) in table order.
     let mut rows: Vec<(&str, &str, &str, String)> = Vec::new();
@@ -605,12 +610,12 @@ pub fn init(path: &Path) -> Vec<String> {
                     let version = value.get("_版本").and_then(|v| v.as_f64());
                     let complete = PARAMS.iter().all(|p| value.get(p.key).is_some())
                         && ARRAY_PARAMS.iter().all(|p| value.get(p.key).is_some());
-                    if version != Some(105.0) || !complete {
+                    if version != Some(107.0) || !complete {
                         let bak = path.with_extension("json.bak");
                         let _ = std::fs::copy(path, &bak);
                         write_atomic(path, &render_file(&t, &unknown));
                         warnings.push(
-                            "tuning.json: 已合并升级到105版式(保留已改值,旧文件备份为tuning.json.bak)".into(),
+                            "tuning.json: 已合并升级到107版式(保留已改值,旧文件备份为tuning.json.bak)".into(),
                         );
                     }
                     (t, unknown)
@@ -707,7 +712,7 @@ mod tests {
         assert_eq!(value["玻璃_色散偏移系数"], serde_json::json!(0));
         assert_eq!(value["动画_侧边栏时长ms"], serde_json::json!(1000));
         assert_eq!(value["我的备注"], serde_json::json!("别删"));
-        assert_eq!(value["_版本"], serde_json::json!(105));
+        assert_eq!(value["_版本"], serde_json::json!(107));
         // New 104 params present with defaults.
         assert!(value.get("morph_开_kick脉冲").is_some());
         assert!(value.get("行为_长按判定ms").is_some());
@@ -719,7 +724,7 @@ mod tests {
 
     #[test]
     fn panel_params_exist_and_clamp() {
-        assert_eq!(PANEL.len(), 20);
+        assert_eq!(PANEL.len(), 22);
         for pp in PANEL {
             let (min, max, def) = panel_range(pp.key).expect(pp.key);
             assert!(min <= def && def <= max, "{}", pp.key);

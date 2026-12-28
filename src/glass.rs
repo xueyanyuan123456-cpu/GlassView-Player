@@ -82,6 +82,7 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
 }
 
 /// Snapshot of everything the panels draw, built by the app each redraw.
+#[derive(Clone)]
 pub struct UiSnapshot<'a> {
     pub paused: bool,
     pub pos: f64,
@@ -172,6 +173,17 @@ pub struct UiSnapshot<'a> {
     /// Progress knob pressed/dragging (glass knob enlarges).
     pub seek_active: bool,
     pub has_file: bool,
+    /// build-new 107: menu can reveal the current file in
+    /// Explorer (false with no file / live .m3u).
+    pub can_locate: bool,
+    /// build-new 107: menu page (0 items, 1 favorites folders,
+    /// the settings page-3 component hosted in the menu).
+    pub menu_page: u8,
+    pub menu_fav_scroll: f32,
+    /// Animated menu hover glass block top (panel-local px)
+    /// and its fade level; None = no hover block.
+    pub menu_hover_y: Option<f32>,
+    pub menu_hover_alpha: f32,
     /// DPI scale factor (1.0 = 96 DPI); rects are physical pixels.
     pub scale: f32,
     /// Window is maximized: window button shows the restore glyph.
@@ -2211,8 +2223,9 @@ impl GlassRenderer {
         let r = Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0));
         // build-new 83: 2% white fill + rim (82 rim-only read
         // too faint; 2% barely washes the thumbnail).
-        self.fill_rounded(r, 14.0 * s, white(0.02));
-        self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
+        let hl = crate::tuning::get();
+        self.fill_rounded(r, 14.0 * s, white(hl.hl_fill));
+        self.stroke_rounded(r, 14.0 * s, white(hl.hl_stroke), 1.2 * s);
         self.end(panel);
     }
 
@@ -2232,21 +2245,24 @@ impl GlassRenderer {
         match part {
             0 => {
                 let r = Rect::new(1.0, 1.0, iw, (cap * 2.0 - 2.0).max(0.0));
-                self.fill_rounded(r, 14.0 * s, white(0.02));
-                self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
+                let hl = crate::tuning::get();
+                self.fill_rounded(r, 14.0 * s, white(hl.hl_fill));
+                self.stroke_rounded(r, 14.0 * s, white(hl.hl_stroke), 1.2 * s);
             }
             2 => {
                 let r = Rect::new(1.0, 1.0 - cap, iw, (cap * 2.0 - 2.0).max(0.0));
-                self.fill_rounded(r, 14.0 * s, white(0.02));
-                self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
+                let hl = crate::tuning::get();
+                self.fill_rounded(r, 14.0 * s, white(hl.hl_fill));
+                self.stroke_rounded(r, 14.0 * s, white(hl.hl_stroke), 1.2 * s);
             }
             _ => {
                 let uh = panel.rect.h.max(1.0);
                 // Middle fill: plain rect (caps own the corners);
                 // ScaleY stretch keeps the 2% wash uniform.
-                self.fill_rounded(Rect::new(1.0, 0.0, iw, uh), 0.0, white(0.02));
-                self.line(1.0, 0.0, 1.0, uh, white(0.55), 1.2 * s);
-                self.line(w - 1.0, 0.0, w - 1.0, uh, white(0.55), 1.2 * s);
+                let hl = crate::tuning::get();
+                self.fill_rounded(Rect::new(1.0, 0.0, iw, uh), 0.0, white(hl.hl_fill));
+                self.line(1.0, 0.0, 1.0, uh, white(hl.hl_stroke), 1.2 * s);
+                self.line(w - 1.0, 0.0, w - 1.0, uh, white(hl.hl_stroke), 1.2 * s);
             }
         }
         self.end(panel);
@@ -2446,8 +2462,9 @@ impl GlassRenderer {
                 // pixels bake in and smear against the video
                 // while scrolling (41 glass frame looked stuck).
                 // build-new 83: baked highlight 2% fill + rim
-                self.fill_rounded(row, 14.0 * s, white(0.02));
-                self.stroke_rounded(row, 14.0 * s, white(0.45), 1.0 * s);
+                let hl = crate::tuning::get();
+                self.fill_rounded(row, 14.0 * s, white(hl.hl_fill));
+                self.stroke_rounded(row, 14.0 * s, white(hl.hl_stroke * (0.45 / 0.55)), 1.0 * s);
             } else if !is_current && snap.hover == Hit::SidebarItem(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
             }
@@ -2986,7 +3003,7 @@ impl GlassRenderer {
                 let hov = snap.tuning_hover == Some(i);
                 self.fill_rounded(pill, 16.0 * s, white(if hov { 0.24 } else { 0.14 }));
                 self.stroke_rounded(pill, 16.0 * s, white(0.20), 1.0 * s);
-                self.text("重置20项", pill, &fmt.center, fg);
+                self.text("重置22项", pill, &fmt.center, fg);
                 continue;
             }
             let pp = &crate::tuning::PANEL[i];
@@ -3047,7 +3064,8 @@ impl GlassRenderer {
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
         let fg = ink(0.92);
         if !matches!(mode, SettingsDrawMode::Content { .. }) {
-        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
+        let corner = if snap.menu_page == 1 { 20.0 } else { 28.0 } * s;
+        self.glass_panel(client, local, corner, s, snap.glass_opacity);
         self.text(
             match snap.settings_page {
                 1 => "玻璃外观",
@@ -3476,7 +3494,23 @@ impl GlassRenderer {
 
     /// Right-click context menu (dark glass, white text). Item order
     /// must match app::menu_activate indices 0..ui::MENU_ITEMS.
+    /// build-new 107: page 1 is the settings favorites-folder
+    /// page (page 3) hosted verbatim in the menu panel: same
+    /// draw, rows, create button and check mark.
     pub fn draw_menu(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        if snap.menu_page == 1 {
+            let mut s = snap.clone();
+            s.settings_page = 3;
+            s.settings_scroll = snap.menu_fav_scroll;
+            if !matches!(s.hover, Hit::SettingsRow(_) | Hit::SettingsClose) {
+                s.hover = Hit::None;
+            }
+            if !matches!(s.pressed, Hit::SettingsRow(_) | Hit::SettingsClose) {
+                s.pressed = Hit::None;
+            }
+            self.draw_settings_inner(panel, rect, client, &s, SettingsDrawMode::Full);
+            return;
+        }
         self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
         let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
@@ -3489,23 +3523,34 @@ impl GlassRenderer {
         let items: [(String, String); ui::MENU_ITEMS] = [
             (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, String::new()),
             ("打开文件…".into(), String::new()),
-            ("上一个".into(), String::new()),
-            ("下一个".into(), String::new()),
+            ("打开文件所在位置".into(), String::new()),
             ("播放倍速".into(), format!("{:.2}x", snap.speed)),
             ("AMD 插帧".into(), if snap.amf_frc_enabled { "开".into() } else { "关".into() }),
             ("播放模式".into(), snap.playback_mode.label().into()),
+            ("切换收藏夹".into(), "›".into()),
             ("设置…".into(), String::new()),
             (if snap.fullscreen { "退出全屏".into() } else { "全屏".into() }, String::new()),
             ("退出".into(), String::new()),
         ];
+        // build-new 107: hover is a true glass block (same
+        // shader/material as the menu panel, so every F6 glass
+        // parameter moves it) plus the shared highlight white
+        // fill/stroke, sliding between rows on the spring tick.
+        if let Some(hy) = snap.menu_hover_y {
+            let row = Rect::new(8.0 * s, hy, rect.w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s);
+            let row_client = Rect::new(client.x + row.x, client.y + row.y, row.w, row.h);
+            self.glass_panel_at(row_client, row, 10.0 * s, s, snap.glass_opacity, row.x, row.y);
+            let hl = crate::tuning::get();
+            let a = snap.menu_hover_alpha.clamp(0.0, 1.0);
+            self.fill_rounded(row, 10.0 * s, white(hl.hl_fill * a));
+            self.stroke_rounded(row, 10.0 * s, white(hl.hl_stroke * a), 1.2 * s);
+        }
         for (i, (label, hint)) in items.iter().enumerate() {
             let y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s;
             let row = Rect::new(8.0 * s, y + 2.0 * s, rect.w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s);
             let hovered = snap.hover == Hit::MenuItem(i) || snap.pressed == Hit::MenuItem(i);
-            if hovered {
-                self.fill_rounded(row, 10.0 * s, accent(0.85));
-            }
-            let text_c = if hovered { white(0.98) } else { fg };
+            let disabled = i == 2 && !snap.can_locate;
+            let text_c = if disabled { muted(0.45) } else if hovered { white(0.98) } else { fg };
             let hint_c = if hovered { white(0.85) } else { muted(0.9) };
             self.text(
                 label,
@@ -3515,13 +3560,10 @@ impl GlassRenderer {
             );
             if !hint.is_empty() {
                 let hint_rect = Rect::new(row.right() - 84.0 * s, row.y, 70.0 * s, row.h);
-                // Right-aligned hint via center format in a narrow box
-                // would misalign; draw with small format, right edge
-                // approximated by the box.
                 self.text(hint, hint_rect, &fmt.menu_hint, hint_c);
             }
-            // Separator after open-file group and before exit.
-            if i == 1 || i == 7 {
+            // Separators: file group / state group / system.
+            if i == 2 || i == 6 {
                 self.line(
                     16.0 * s,
                     y + ui::MENU_ITEM_H * s,

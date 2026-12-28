@@ -374,8 +374,8 @@ impl App {
         }
         self.cancel_dust();
         let s = self.scale;
-        let pop = self.popup_rect(PopupKind::Settings);
-        let btn = whole(ui::folders_create_button(self.settings_view(pop), s));
+        let pop = self.popup_rect(self.name_host);
+        let btn = whole(ui::folders_create_button(self.folders_view(pop), s));
         let target = ui::Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0);
         let pivot = ui::Rect::new(btn.x + 1.0, btn.y + 1.0, btn.w - 2.0, btn.h - 2.0);
         let Some(glass) = &self.glass else { return false };
@@ -404,7 +404,7 @@ impl App {
             let _ = visual.SetOffsetY2(overlay.y - pop.y.round());
         }
         let run = MorphRun {
-            kind: PopupKind::Settings,
+            kind: self.name_host,
             search: false,
             naming: true,
             rect,
@@ -427,7 +427,7 @@ impl App {
             pending: Arc::new(AtomicBool::new(false)),
         };
         if self.render_morph_frame(&run).is_err() { return false; }
-        let Some(popup) = self.popup_ref(PopupKind::Settings) else { return false };
+        let Some(popup) = self.popup_ref(self.name_host) else { return false };
         if unsafe { popup._root.AddVisual(&run.visual, false, None) }.is_err() {
             return false;
         }
@@ -613,7 +613,7 @@ impl App {
     fn drop_morph(&mut self, run: MorphRun) {
         run.running.store(false, Ordering::Release);
         if run.naming {
-            if let Some(popup) = self.popup_ref(PopupKind::Settings) {
+            if let Some(popup) = self.popup_ref(run.kind) {
                 unsafe { let _ = popup._root.RemoveVisual(&run.visual); }
             }
         } else {
@@ -626,8 +626,8 @@ impl App {
         }
         self.commit_dcomp("morph unmount");
         // Name morph gone: give the "+" button back.
-        if run.naming && self.settings_open {
-            self.redraw_settings();
+        if run.naming && (self.settings_open || self.menu_rect.is_some()) {
+            self.redraw_name_host();
         }
     }
 
