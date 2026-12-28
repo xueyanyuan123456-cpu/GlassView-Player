@@ -1200,7 +1200,19 @@ impl App {
         let panel_favorite = make_panel("favorite", layout.favorite_btn);
         let panel_settings_btn = make_panel("settings-btn", layout.settings_btn);
         if let Some(button) = &panel_favorite {
-            native.star = (0..3).filter_map(|_| make_layer(&button.visual, "star-layer")).collect();
+            // build-new 89: create the ring/bubble layer FIRST
+            // (later siblings sit above earlier ones), then the
+            // yellow and white stars on top of it. The glass
+            // bubble no longer covers the stars at 80% opacity,
+            // so star brightness stays constant through the
+            // unfavorite animation and matches the resting
+            // button surface (star drawn over glass) at handoff.
+            let ring = make_layer(&button.visual, "star-layer");
+            let on = make_layer(&button.visual, "star-layer");
+            let off = make_layer(&button.visual, "star-layer");
+            if let (Some(on), Some(off), Some(ring)) = (on, off, ring) {
+                native.star = vec![on, off, ring];
+            }
         }
         // Settings/F5 are popup windows now (created lazily by
         // ensure_popup), not panels in this visual tree.

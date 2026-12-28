@@ -89,8 +89,8 @@ impl App {
             // build-new 88: glass bubble replaces the outer
             // ring (snapshot flag hides the button circle).
             // Same UI liquid-glass material, redrawn live on
-            // the DwmFlush tick: constant-speed growth past
-            // the ring size, then spring shrink back to
+            // the DwmFlush tick: ease-out growth (fast first,
+            // slowing) past the ring size, then spring shrink back to
             // exactly the ring, where finish hands the
             // circle back to the button surface.
             self.favorite_bubble = true;
@@ -99,8 +99,9 @@ impl App {
                                     self.scale, self.settings.glass_opacity);
             ring.set_visible(true);
             self.scale_layer(ring, &[(0.0, 1.0), (1.0, 1.0)]);
-            // Mostly solid like the ring it replaces, still
-            // translucent enough for the star to show through.
+            // Mostly solid like the ring it replaces. The
+            // stars sit ABOVE this layer (build-new 89), so
+            // their brightness is unaffected.
             // No fade-out: it settles as the ring itself.
             self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.80),
                 (1.15, 0.80)]);
@@ -128,8 +129,8 @@ impl App {
         self.ensure_spring_tick();
     }
 
-    /// build-new 88: one DwmFlush frame of the glass bubble.
-    /// Constant-speed growth past the outer ring, then a
+    /// build-new 88/89: one DwmFlush frame of the glass bubble.
+    /// Ease-out growth past the outer ring, then a
     /// spring shrink back to ring size; the glass shader
     /// recomputes refraction at the new size over the
     /// current backdrop every frame -- real-time UI glass,
@@ -144,14 +145,18 @@ impl App {
         // Outer ring radius (button glass circle).
         let ring_r = ((rect.w - 2.0) / 2.0).max(1.0);
         let elapsed = at.elapsed().as_secs_f32();
-        // Phase 1 (0..0.55s): constant-speed (linear) growth
-        // from inside the star to past the ring size.
+        // Phase 1 (0..0.55s): ease-out growth (fast first,
+        // slowing down) from inside the star to past the ring
+        // size -- build-new 89 replaced the constant-speed
+        // linear growth, which looked stiff. Velocity eases
+        // to ~0 at the peak, handing off smoothly to phase 2.
         // Phase 2: spring shrink back to exactly ring_r,
         // overshooting slightly under before settling --
         // synced with the star wobble keys above.
         let r = if elapsed < 0.55 {
-            let t = elapsed / 0.55;
-            radius * 0.9 + (ring_r * 1.18 - radius * 0.9) * t
+            let t = (elapsed / 0.55).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            radius * 0.9 + (ring_r * 1.18 - radius * 0.9) * ease
         } else {
             let e = crate::morph::spring_progress(
                 elapsed - 0.55, 0.38, 0.55);
