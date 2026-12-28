@@ -919,7 +919,15 @@ impl GlassRenderer {
             return;
         }
         let s = ui::sane_scale(scale);
-        let shape = Rect::new(1.0, 1.0, r.w, r.h);
+        // build-new 110: shader shape must sit at the same
+        // rect the caller strokes/fills, expressed in bitmap
+        // coordinates (r relative to the blit dest). The old
+        // hard-coded (1,1) only matched panels whose local
+        // rect starts at (1,1); the hover layer local is
+        // (0,0,w,h), so its shader rim landed 1px inside the
+        // D2D stroke on the top/left and clipped on the
+        // right/bottom: the double-edge ghost.
+        let shape = Rect::new(r.x - dest_x, r.y - dest_y, r.w, r.h);
         let shader = self.draw_liquid_glass_at(client, shape, radius, s, opacity, dest_x, dest_y);
         self.shader_active.set(shader);
         if shader {
@@ -2901,7 +2909,14 @@ impl GlassRenderer {
         self.glass_panel_at(client, local, radius, s, snap.glass_opacity, 0.0, 0.0);
         let hl = crate::tuning::get();
         self.fill_rounded(local, radius, white(hl.hl_fill));
-        self.stroke_rounded(local, radius, white(hl.hl_stroke), 1.2 * s);
+        // build-new 110: stroke inset by half its width so
+        // the full line sits inside the row-sized layer
+        // (a centred stroke on the layer edge clips half
+        // away on every side) and concentric with the
+        // shader rim: one edge, no ghost.
+        let inset = 0.6 * s;
+        self.stroke_rounded(local.inset(inset, inset),
+            (radius - inset).max(0.0), white(hl.hl_stroke), 1.2 * s);
         self.end(panel);
     }
 
@@ -3640,7 +3655,9 @@ impl GlassRenderer {
             let hl = crate::tuning::get();
             let a = snap.menu_hover_alpha.clamp(0.0, 1.0);
             self.fill_rounded(row, 10.0 * s, white(hl.hl_fill * a));
-            self.stroke_rounded(row, 10.0 * s, white(hl.hl_stroke * a), 1.2 * s);
+            let inset = 0.6 * s;
+            self.stroke_rounded(row.inset(inset, inset),
+                (10.0 * s - inset).max(0.0), white(hl.hl_stroke * a), 1.2 * s);
         }
         for (i, (label, hint)) in items.iter().enumerate() {
             let y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s;
