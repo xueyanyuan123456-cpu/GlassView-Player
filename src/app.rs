@@ -3961,6 +3961,12 @@ impl App {
     fn dust_play_pixels_cell(&mut self, pixels: Vec<u8>, rect: ui::Rect,
                         radius: f32, duration: f32, reverse: bool,
                         cell_min: f32) -> bool {
+        self.dust_play_pixels_drift(pixels, rect, radius, duration, reverse, cell_min, 1.0, 0.35)
+    }
+
+    fn dust_play_pixels_drift(&mut self, pixels: Vec<u8>, rect: ui::Rect,
+                        radius: f32, duration: f32, reverse: bool,
+                        cell_min: f32, drift_mul: f32, fade_start: f32) -> bool {
         let mut origin = windows::Win32::Foundation::POINT {
             x: rect.x.round() as i32, y: rect.y.round() as i32,
         };
@@ -3972,13 +3978,13 @@ impl App {
         let log = self.paths.logs.join("app.log");
         let ok = self.dust
             .get_or_insert_with(|| crate::dust::Dust::start(log.clone()))
-            .play_pixels(pixels, screen, self.scale, radius, duration, reverse, cell_min, host);
+            .play_pixels(pixels, screen, self.scale, radius, duration, reverse, cell_min, drift_mul, fade_start, host);
         if ok { return true; }
         self.unmount_dust_host();
         match retry {
             Some(pixels) => self.dust
                 .get_or_insert_with(|| crate::dust::Dust::start(log))
-                .play_pixels(pixels, screen, self.scale, radius, duration, reverse, cell_min, None),
+                .play_pixels(pixels, screen, self.scale, radius, duration, reverse, cell_min, drift_mul, fade_start, None),
             None => false,
         }
     }

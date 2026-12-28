@@ -49,8 +49,8 @@ VsOut VSMain(uint id : SV_VertexID) {
     float clock = reverse > 0.5 ? duration - time : time;
     float t = saturate((clock - start) / (0.28 * ratio));
     float ease = t * t;
-    float2 drift = float2(30.0 + 90.0 * a, -70.0 + 90.0 * b) * scale;
-    drift.y -= 40.0 * scale * t;
+    float2 drift = float2(30.0 + 90.0 * a, -70.0 + 90.0 * b) * scale * max(pad.y, 0.01);
+    drift.y -= 40.0 * scale * max(pad.y, 0.01) * t;
     float2 wobble = float2(sin(t * 7.0 + a * 6.28), cos(t * 6.0 + b * 6.28)) * 7.0 * scale * t;
     float2 centre = min(at + cell * 0.5, size);
     float2 pos = origin + centre + (local - centre) * (1.0 - 0.6 * t)
@@ -62,7 +62,7 @@ VsOut VSMain(uint id : SV_VertexID) {
     // particles are visible while they fly home.
     o.alpha = reverse > 0.5
         ? smoothstep(0.0, 0.4, 1.0 - t)
-        : 1.0 - smoothstep(0.35, 1.0, t);
+        : 1.0 - smoothstep(pad.z > 0.01 ? pad.z : 0.35, 1.0, t);
     // build-new 29 handoff: assemble particles fade out over
     // the last 120 ms while the real panel fades in under
     // them (DUST_HANDOFF_MS in app.rs), so the two layers

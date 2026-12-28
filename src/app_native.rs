@@ -105,8 +105,8 @@ impl App {
             let captured = glass.take_capture();
             let dust_rect = ui::Rect::new(rect.x + ox, rect.y + oy, side, side);
             let dissolved = match captured {
-                Some((_w, _h, pixels)) => self.dust_play_pixels_cell(
-                    pixels, dust_rect, side / 2.0, 1.2, false, 1.0),
+                Some((_w, _h, pixels)) => self.dust_play_pixels_drift(
+                    pixels, dust_rect, side / 2.0, 1.2, false, 1.0, 2.0, 0.65),
                 None => false,
             };
             if dissolved {
