@@ -9,12 +9,9 @@
 use crate::ui::Rect;
 use std::f32::consts::TAU;
 
-/// Slider default equals Apple's measured opening response.
-const BASE_RESPONSE: f32 = 0.35;
-const OPEN_DAMPING: f32 = 0.75;
-const CLOSE_DAMPING: f32 = 0.8;
-/// Closing response / opening response (0.49 / 0.35).
-const CLOSE_RATIO: f32 = 1.4;
+/// build-new 103: spring response/damping/close-ratio live in
+/// tuning.json (defaults 0.35 / 0.75 / 0.8 / 1.4, Apple's
+/// measured values).
 /// Kick pulses were measured with a 55.33 pt upward travel.
 const TRAVEL: f32 = -55.33;
 
@@ -111,7 +108,7 @@ impl Motion {
             v: 0.0,
             opening,
             t: 0.0,
-            k: duration_s.clamp(0.05, 1.0) / BASE_RESPONSE,
+            k: duration_s.clamp(0.05, 1.0) / crate::tuning::get().anim_spring_response,
             carry: Effects::default(),
         }
     }
@@ -136,7 +133,7 @@ impl Motion {
     /// build-new 37 float-button pop: scale from 0.55 with the
     /// spring overshoot carrying past 1.0, opacity clamped.
     pub fn pop_scale(&self) -> f32 {
-        (0.55 + 0.45 * self.x).max(0.05)
+        (crate::tuning::get().anim_pop_from_scale + (1.0 - crate::tuning::get().anim_pop_from_scale) * self.x).max(0.05)
     }
     pub fn pop_opacity(&self) -> f32 {
         self.x.clamp(0.0, 1.0)
@@ -156,9 +153,9 @@ impl Motion {
         let dt = dt.clamp(0.0, 0.05);
         let target = if self.opening { 1.0 } else { 0.0 };
         let (response, damping) = if self.opening {
-            (BASE_RESPONSE * self.k, OPEN_DAMPING)
+            (crate::tuning::get().anim_spring_response * self.k, crate::tuning::get().anim_spring_open_damping)
         } else {
-            (BASE_RESPONSE * CLOSE_RATIO * self.k, CLOSE_DAMPING)
+            (crate::tuning::get().anim_spring_response * crate::tuning::get().anim_spring_close_ratio * self.k, crate::tuning::get().anim_spring_close_damping)
         };
         let w = TAU / response;
         let steps = (dt / 0.001).ceil().max(1.0) as u32;
@@ -253,7 +250,7 @@ impl PageMotion {
             v: 0.0,
             forward,
             t: 0.0,
-            k: duration_s.clamp(0.10, 1.0) / BASE_RESPONSE,
+            k: duration_s.clamp(0.10, 1.0) / crate::tuning::get().anim_spring_response,
         }
     }
 
@@ -280,9 +277,9 @@ impl PageMotion {
     pub fn advance(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.05);
         let (response, damping) = if self.forward {
-            (BASE_RESPONSE * self.k, OPEN_DAMPING)
+            (crate::tuning::get().anim_spring_response * self.k, crate::tuning::get().anim_spring_open_damping)
         } else {
-            (BASE_RESPONSE * CLOSE_RATIO * self.k, CLOSE_DAMPING)
+            (crate::tuning::get().anim_spring_response * crate::tuning::get().anim_spring_close_ratio * self.k, crate::tuning::get().anim_spring_close_damping)
         };
         let w = TAU / response;
         let steps = (dt / 0.001).ceil().max(1.0) as u32;

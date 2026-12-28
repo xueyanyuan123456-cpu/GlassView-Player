@@ -84,7 +84,7 @@ impl App {
             panel.set_visible(true);
         }
         if favorited {
-            self.scale_layer(on, &spring_keys(0.2, 1.0, 0.06, 0.42, 0.48, 0.65));
+            self.scale_layer(on, &spring_keys(0.2, 1.0, crate::tuning::get().anim_star_delay_s, crate::tuning::get().anim_star_response, crate::tuning::get().anim_star_damping, crate::tuning::get().anim_star_s));
             self.fade_layer(on, &[(0.0, 0.0), (0.06, 0.0), (0.12, 1.0)]);
             self.scale_layer(off, &[(0.0, 1.0), (0.10, 0.2)]);
             self.fade_layer(off, &[(0.0, 1.0), (0.10, 0.0)]);
@@ -100,11 +100,14 @@ impl App {
             // circle back to the button surface.
             self.favorite_bubble = true;
             let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-            glass.draw_glass_bubble(ring, side, center, radius * 0.05,
+            glass.draw_glass_bubble(ring, side, center, radius * crate::tuning::get().anim_bubble_start,
                                     self.scale, self.settings.glass_opacity,
                                     self.hover == Hit::FavoriteButton
                                         || self.pressed_hit == Hit::FavoriteButton);
             ring.set_visible(true);
+            // build-new 103: bubble key times scale with the
+            // tuned total duration (factor 1 at the default).
+            let bf = crate::tuning::get().anim_bubble_s / 1.15;
             self.scale_layer(ring, &[(0.0, 1.0), (1.0, 1.0)]);
             // Mostly solid like the ring it replaces. The
             // stars sit ABOVE this layer (build-new 89), so
@@ -113,26 +116,26 @@ impl App {
             // the last 0.2s so the handoff to the 100%
             // button ring has no brightness step (the 20%
             // video bleed used to vanish in one frame).
-            self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.80),
-                (0.95, 0.80), (1.15, 1.0)]);
+            self.fade_layer(ring, &[(0.0, 0.0), (0.08 * bf, 0.80),
+                (0.95 * bf, 0.80), (1.15 * bf, 1.0)]);
             // Yellow star: wobble with the bubble, then
             // shrink and fade away gently.
-            self.scale_layer(on, &[(0.0, 1.0), (0.18, 1.06), (0.36, 0.97),
-                (0.54, 1.05), (0.72, 0.92), (0.92, 0.70)]);
-            self.fade_layer(on, &[(0.0, 1.0), (0.45, 1.0), (0.92, 0.0)]);
+            self.scale_layer(on, &[(0.0, 1.0), (0.18 * bf, 1.06), (0.36 * bf, 0.97),
+                (0.54 * bf, 1.05), (0.72 * bf, 0.92), (0.92 * bf, 0.70)]);
+            self.fade_layer(on, &[(0.0, 1.0), (0.45 * bf, 1.0), (0.92 * bf, 0.0)]);
             if let Err(e) = self.dcomp_device.animate_offset_x(
-                &on.visual, &[(0.0, ox), (0.16, ox - 2.0), (0.32, ox + 2.0),
-                    (0.48, ox - 1.5), (0.64, ox + 1.0), (0.80, ox)]) {
+                &on.visual, &[(0.0, ox), (0.16 * bf, ox - 2.0), (0.32 * bf, ox + 2.0),
+                    (0.48 * bf, ox - 1.5), (0.64 * bf, ox + 1.0), (0.80 * bf, ox)]) {
                 self.log(&format!("bubble wobble failed: {e}"));
             }
             // White star springs in as the bubble dissolves.
             off.set_visible(true);
-            self.scale_layer(off, &spring_keys(0.35, 1.0, 0.70, 0.38, 0.52, 0.42));
-            self.fade_layer(off, &[(0.0, 0.0), (0.70, 0.0), (0.78, 1.0)]);
+            self.scale_layer(off, &spring_keys(0.35, 1.0, 0.70 * bf, 0.38, 0.52, 0.42 * bf));
+            self.fade_layer(off, &[(0.0, 0.0), (0.70 * bf, 0.0), (0.78 * bf, 1.0)]);
         }
         self.favorite_anim = Some(Instant::now());
         if favorited { self.favorite_bubble = false; }
-        self.favorite_anim_dur = if favorited { STAR_SECONDS } else { 1.15 };
+        self.favorite_anim_dur = if favorited { STAR_SECONDS } else { crate::tuning::get().anim_bubble_s };
         self.redraw_float_buttons();
         self.redraw_control();
         self.commit_dcomp("star anim");
@@ -163,14 +166,15 @@ impl App {
         // Phase 2: spring shrink back to exactly ring_r,
         // overshooting slightly under before settling --
         // synced with the star wobble keys above.
-        let r = if elapsed < 0.55 {
-            let t = (elapsed / 0.55).clamp(0.0, 1.0);
+        let phase = 0.55 * crate::tuning::get().anim_bubble_s / 1.15;
+        let r = if elapsed < phase {
+            let t = (elapsed / phase).clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - t).powi(3);
-            radius * 0.05 + (ring_r * 1.18 - radius * 0.05) * ease
+            radius * crate::tuning::get().anim_bubble_start + (ring_r * crate::tuning::get().anim_bubble_grow - radius * crate::tuning::get().anim_bubble_start) * ease
         } else {
             let e = crate::morph::spring_progress(
-                elapsed - 0.55, 0.38, 0.55);
-            ring_r * 1.18 + (ring_r - ring_r * 1.18) * e
+                elapsed - phase, crate::tuning::get().anim_bubble_response, crate::tuning::get().anim_bubble_damping);
+            ring_r * crate::tuning::get().anim_bubble_grow + (ring_r - ring_r * crate::tuning::get().anim_bubble_grow) * e
         };
         let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         let ring = &self.native.star[2];
@@ -222,17 +226,29 @@ impl App {
                  &[(0.0, ox), (0.10, ox - 4.0), (0.22, ox + 4.0), (0.34, ox - 2.5), (0.46, ox + 1.2), (0.58, ox)],
                  &[(0.0, oy), (0.16, oy - 4.0), (0.34, oy + 1.5), (0.50, oy)])
             };
-        if let Err(e) = self.dcomp_device.animate_scale_xy(&star.visual, cx, cy, kx, ky) {
+        // build-new 103: pin strength/time from tuning.json
+        // (both 1.0 at default = the keyframes above verbatim).
+        let (pin_k, pin_t) = (crate::tuning::get().anim_pin_strength,
+                              crate::tuning::get().anim_pin_time_scale);
+        let scale_keys = |keys: &[(f32, f32)]| -> Vec<(f32, f32)> {
+            keys.iter().map(|&(t, v)| (t * pin_t, 1.0 + (v - 1.0) * pin_k)).collect()
+        };
+        let offset_keys = |keys: &[(f32, f32)], base: f32| -> Vec<(f32, f32)> {
+            keys.iter().map(|&(t, v)| (t * pin_t, base + (v - base) * pin_k)).collect()
+        };
+        let (kx, ky) = (scale_keys(kx), scale_keys(ky));
+        let (dx, dy) = (offset_keys(dx, ox), offset_keys(dy, oy));
+        if let Err(e) = self.dcomp_device.animate_scale_xy(&star.visual, cx, cy, &kx, &ky) {
             self.log(&format!("pin scale failed: {e}"));
         }
-        if let Err(e) = self.dcomp_device.animate_offset_x(&star.visual, dx) {
+        if let Err(e) = self.dcomp_device.animate_offset_x(&star.visual, &dx) {
             self.log(&format!("pin offset x failed: {e}"));
         }
-        if let Err(e) = self.dcomp_device.animate_offset_y(&star.visual, dy) {
+        if let Err(e) = self.dcomp_device.animate_offset_y(&star.visual, &dy) {
             self.log(&format!("pin offset y failed: {e}"));
         }
         self.favorite_anim = Some(Instant::now());
-        self.favorite_anim_dur = 0.65;
+        self.favorite_anim_dur = 0.65 * crate::tuning::get().anim_pin_time_scale;
         self.redraw_float_buttons();
         self.commit_dcomp("pin anim");
         self.ensure_spring_tick();
@@ -307,7 +323,7 @@ impl App {
                 glass.draw_cover(panel, r.w.round(), r.h.round(), self.scale);
                 panel.set_offset(r.x, r.y);
                 panel.set_visible(true);
-                self.fade_layer(panel, &spring_keys(1.0, 0.0, 0.02, 0.30, 1.0, 0.36));
+                self.fade_layer(panel, &spring_keys(1.0, 0.0, 0.02, 0.30, 1.0, crate::tuning::get().anim_thumb_fade_s));
                 *owner = Some((path, Instant::now()));
                 touched = true;
             }
@@ -334,7 +350,7 @@ impl App {
     /// from its old place to its new one. The real list is
     /// hidden by a compositor step until the slide lands.
     pub(super) fn animate_sort(&self, old_tops: &std::collections::HashMap<PathBuf, f32>) {
-        const DUR: f32 = 0.50;
+        let dur = crate::tuning::get().anim_sort_s;
         if !self.sidebar_on_screen() { return; }
         let (Some(glass), Some(content)) = (&self.glass, &self.panel_sidebar_content) else { return };
         let view = sidebar_content_rect(self.layout.sidebar, self.scale).h;
@@ -355,18 +371,18 @@ impl App {
             panel.set_offset(0.0, from);
             panel.set_visible(true);
             if let Err(e) = self.dcomp_device.animate_offset_y(
-                &panel.visual, &spring_keys(from, to, 0.0, 0.38, 0.85, DUR)) {
+                &panel.visual, &spring_keys(from, to, 0.0, crate::tuning::get().anim_sort_response, crate::tuning::get().anim_sort_damping, dur)) {
                 self.log(&format!("native sort failed: {e}"));
                 panel.set_offset(0.0, to);
             }
-            self.fade_layer(panel, &[(0.0, 1.0), (DUR, 1.0), (DUR + 0.001, 0.0)]);
+            self.fade_layer(panel, &[(0.0, 1.0), (dur, 1.0), (dur + 0.001, 0.0)]);
             used += 1;
         }
         if used == 0 { return; }
         for panel in rows.iter().skip(used) {
             panel.set_visible(false);
         }
-        self.fade_layer(content, &[(0.0, 0.0), (DUR, 0.0), (DUR + 0.001, 1.0)]);
+        self.fade_layer(content, &[(0.0, 0.0), (dur, 0.0), (dur + 0.001, 1.0)]);
         self.native.rows_busy.set(true);
         self.commit_dcomp("sort slide");
     }
@@ -378,7 +394,7 @@ impl App {
     pub(super) fn animate_magnifier(&self, opening: bool, from_t: f32) {
         let Some(panel) = &self.panel_magnifier else { return };
         let to_t = if opening { 1.0 } else { 0.0 };
-        let (response, damping) = if opening { (0.42, 0.68) } else { (0.30, 1.0) };
+        let (response, damping) = if opening { (crate::tuning::get().anim_magnifier_open_response, crate::tuning::get().anim_magnifier_open_damping) } else { (crate::tuning::get().anim_magnifier_close_response, crate::tuning::get().anim_magnifier_close_damping) };
         let scale = |t: f32| 0.55 + 0.45 * t;
         self.scale_layer(panel, &spring_keys(scale(from_t), scale(to_t), 0.0, response, damping, 0.60));
         self.fade_layer(panel, &spring_keys(from_t, to_t, 0.0, 0.24, 1.0, 0.36));

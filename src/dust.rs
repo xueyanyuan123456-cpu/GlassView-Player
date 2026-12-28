@@ -33,7 +33,7 @@ const HLSL: &str = include_str!("dust.hlsl");
 /// Build-new 20 total duration; other durations scale the
 /// sweep delay and per-particle motion proportionally.
 const BASE_DURATION: f32 = 0.55;
-const MAX_PARTICLES: f32 = 120_000.0;
+// build-new 103: particle cap lives in tuning.json (default 120000).
 
 /// build-new 27: static pixels (build-new 25) or shared
 /// textures written by the main renderer and opened on this
@@ -285,6 +285,8 @@ struct Params {
     // build-new 23: 1 = assemble (reverse playback).
     reverse: f32,
     _pad: [f32; 3],
+    /// build-new 103 tuning (tuning::dust_uniform).
+    tune: [[f32; 4]; 2],
 }
 
 struct Gpu {
@@ -482,7 +484,7 @@ impl Gpu {
                 }
             };
 
-            let cell = ((w * h) as f32 / MAX_PARTICLES).sqrt().ceil().max(job.cell_min.max(1.0));
+            let cell = ((w * h) as f32 / crate::tuning::get().anim_dust_max_particles).sqrt().ceil().max(job.cell_min.max(1.0));
             let columns = (w as f32 / cell).ceil();
             let count = columns as u32 * (h as f32 / cell).ceil() as u32;
             let mut params = Params {
@@ -497,6 +499,7 @@ impl Gpu {
                 duration: job.duration,
                 reverse: if job.reverse { 1.0 } else { 0.0 },
                 _pad: [if job.host.is_some() { 1.0 } else { 0.0 }, job.drift_mul, job.fade_start],
+                tune: crate::tuning::get().dust_uniform(),
             };
             let c = &self.context;
             let mut start: Option<Instant> = None;

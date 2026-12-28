@@ -107,7 +107,7 @@ impl App {
         }
         let page = self.settings_page.min(3) as usize;
         let max = self.settings_max_scroll();
-        let step = (delta as f32 / 120.0) * 72.0 * self.scale
+        let step = (delta as f32 / 120.0) * crate::tuning::get().anim_wheel_step_px * self.scale
             * self.settings.wheel_scroll_multiplier as f32;
         let target = (self.settings_scroll[page].min(max) - step).clamp(0.0, max);
         let from = self.settings_scroll_now();
@@ -120,7 +120,7 @@ impl App {
         let had_hover = self.hover != Hit::None;
         self.hover = Hit::None;
         let duration_ms =
-            (150.0 + (target - from).abs() * 0.12).min(300.0) as u32;
+            (crate::tuning::get().anim_scroll_base_ms + (target - from).abs() * crate::tuning::get().anim_scroll_per_px).min(crate::tuning::get().anim_scroll_max_ms) as u32;
         let over = sidebar_overscan(self.scale);
         let layered = self.settings_popup.as_ref()
             .map(|p| p.content.borrow().is_some()).unwrap_or(false);

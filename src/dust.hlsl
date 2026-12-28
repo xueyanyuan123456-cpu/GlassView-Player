@@ -12,6 +12,9 @@ cbuffer Params : register(b0) {
     float duration;  // total effect duration, seconds
     float reverse;   // 1 = assemble (open), 0 = dissolve (close)
     float3 pad;
+    // build-new 103 tuning, defaults = old constants.
+    float4 tune0; // sweep s, life s, drift x base, drift x span
+    float4 tune1; // drift y base, drift y span, rise px, wobble px
 };
 Texture2D snap : register(t0);
 SamplerState samp : register(s0);
@@ -42,16 +45,16 @@ VsOut VSMain(uint id : SV_VertexID) {
     // other durations scale delay and motion together, so
     // drift distance and particle count never change.
     float ratio = duration / 0.55;
-    float start = ((at.x / size.x) * 0.20 + c * 0.06) * ratio;
+    float start = ((at.x / size.x) * tune0.x + c * 0.06) * ratio;
     // Assemble is the exact reverse playback: evaluate the
     // dissolve at (duration - time) so particles start fully
     // dispersed and land back on their home cells.
     float clock = reverse > 0.5 ? duration - time : time;
-    float t = saturate((clock - start) / (0.28 * ratio));
+    float t = saturate((clock - start) / (tune0.y * ratio));
     float ease = t * t;
-    float2 drift = float2(30.0 + 90.0 * a, -70.0 + 90.0 * b) * scale * max(pad.y, 0.01);
-    drift.y -= 40.0 * scale * max(pad.y, 0.01) * t;
-    float2 wobble = float2(sin(t * 7.0 + a * 6.28), cos(t * 6.0 + b * 6.28)) * 7.0 * scale * t;
+    float2 drift = float2(tune0.z + tune0.w * a, tune1.x + tune1.y * b) * scale * max(pad.y, 0.01);
+    drift.y -= tune1.z * scale * max(pad.y, 0.01) * t;
+    float2 wobble = float2(sin(t * 7.0 + a * 6.28), cos(t * 6.0 + b * 6.28)) * tune1.w * scale * t;
     float2 centre = min(at + cell * 0.5, size);
     float2 pos = origin + centre + (local - centre) * (1.0 - 0.6 * t)
         + drift * ease + wobble;

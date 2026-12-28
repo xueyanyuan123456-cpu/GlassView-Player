@@ -211,7 +211,7 @@ impl UiSnapshot<'_> {
 /// Glass toggle knob position 0..1 with a short ease-out.
 fn toggle_t(from: f32, on: bool, started: std::time::Instant) -> f32 {
     let target = if on { 1.0 } else { 0.0 };
-    let p = (started.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+    let p = (started.elapsed().as_secs_f32() / crate::tuning::get().anim_toggle_s).clamp(0.0, 1.0);
     let e = 1.0 - (1.0 - p).powi(3);
     from + (target - from) * e
 }
@@ -829,6 +829,7 @@ impl GlassRenderer {
                 self.lens.get().0,
                 self.lens.get().1,
             ],
+            tune: crate::tuning::get().glass_uniform(),
         };
         let Some(bitmap) = fx.render(&self.d2d, &bd.blurred.srv, &bd.sharp.srv, &params) else {
             self.log_once("glass: shader pass failed".into());
@@ -988,6 +989,7 @@ impl GlassRenderer {
                             snap.glass_refraction as f32,
                             snap.glass_dispersion as f32,
                         ],
+                        tune: crate::tuning::get().glass_uniform(),
                     };
                     if let Some(bitmap) = fx.render_magnifier(&self.d2d, &bd.sharp.srv, &params) {
                         unsafe {
@@ -1390,6 +1392,7 @@ impl GlassRenderer {
                 self.lens.get().0,
                 self.lens.get().1,
             ],
+            tune: crate::tuning::get().glass_uniform(),
         };
         unsafe {
             let back = swap_chain.GetBuffer::<ID3D11Texture2D>(0)
@@ -2324,7 +2327,7 @@ impl GlassRenderer {
         // composition cursor never blinks away mid-edit.
         let blink_on = !comp.is_empty() || std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_millis() / 530) % 2 == 0).unwrap_or(true);
+            .map(|d| (d.as_millis() / crate::tuning::get().anim_caret_blink_ms as u128) % 2 == 0).unwrap_or(true);
         if blink_on {
             let caret_x = (tx + caret_off + 2.0 * s).min(w - 44.0 * s);
             self.line(caret_x, h / 2.0 - 11.0 * s, caret_x, h / 2.0 + 11.0 * s, fg, 2.0 * s);
@@ -3917,7 +3920,8 @@ pub fn ease_out_value(from: f32, to: f32, elapsed_s: f32, duration_s: f32) -> f3
         return to;
     }
     let u = (elapsed_s / duration_s).clamp(0.0, 1.0);
-    let f = 1.0 - (1.0 - u).powi(3);
+    let t = crate::tuning::get();
+    let f = t.anim_ease_a * u + t.anim_ease_b * u * u + t.anim_ease_c * u * u * u;
     from + (to - from) * f
 }
 
@@ -3934,8 +3938,12 @@ fn ease_out_animation(
     let d = (to - from) as f64;
     unsafe {
         let anim = dcomp.create_animation().ok()?;
-        // value(t) = from + d*(3u - 3u^2 + u^3), u = t/T
-        anim.AddCubic(0.0, from, (d * 3.0 / t) as f32, (d * -3.0 / (t * t)) as f32, (d / (t * t * t)) as f32)
+        // value(t) = from + d*(a*u + b*u^2 + c*u^3), u = t/T
+        // (build-new 103 tuning coefficients, default 3/-3/1)
+        let tune = crate::tuning::get();
+        anim.AddCubic(0.0, from, (d * tune.anim_ease_a as f64 / t) as f32,
+            (d * tune.anim_ease_b as f64 / (t * t)) as f32,
+            (d * tune.anim_ease_c as f64 / (t * t * t)) as f32)
             .ok()?;
         anim.End(t, to).ok()?;
         Some(anim)

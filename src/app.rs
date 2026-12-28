@@ -34,7 +34,6 @@ use crate::glass::{self, AnimProp, DcompDevice, GlassRenderer, Panel, ThumbPixel
 use crate::thumbs::ThumbWorker;
 use crate::glass_shader::{MorphParams, SharedTexture};
 use crate::morph::{Motion as MorphMotion, PageMotion};
-use crate::motion;
 use crate::ui::{self, Hit, Layout, PlaylistItem};
 use crate::mpv_ffi::*;
 use crate::paths::PortablePaths;
@@ -157,8 +156,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy)]
 struct SpeedRamp { from: f64, to: f64, step: u32 }
-const SPEED_RAMP_STEPS: u32 = 12;
-const SPEED_RAMP_STEP_MS: u32 = 8;
+// build-new 103: ramp steps/step-ms live in tuning.json.
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode { None, Progress, Volume, SidebarResize, SidebarScroll, FavoriteBtn, SettingsBtn }
@@ -1049,7 +1047,7 @@ struct HighlightMove {
     ms: u32,
 }
 
-const CENTER_MS: u32 = 360;
+// build-new 103: centre/highlight ms lives in tuning.json.
 
 impl App {
     fn new(hwnd: HWND, paths: PortablePaths, mut settings: Settings) -> windows::core::Result<Self> {
@@ -2865,11 +2863,11 @@ impl App {
             // frame, then glide list and frame together.
             self.highlight_hold.set(true);
             self.sync_sidebar_scroll(true);
-            self.scroll_ms_override = Some(CENTER_MS);
+            self.scroll_ms_override = Some(crate::tuning::get().anim_center_ms as u32);
             self.set_sidebar_scroll(centered, true);
             self.scroll_ms_override = None;
             self.highlight_hold.set(false);
-            self.place_highlight(Some(CENTER_MS));
+            self.place_highlight(Some(crate::tuning::get().anim_center_ms as u32));
         } else {
             self.sync_sidebar_scroll(true);
         }
@@ -3075,14 +3073,14 @@ impl App {
     fn speed_ramp_tick(&mut self) {
         let Some(mut ramp) = self.speed_ramp else { return };
         ramp.step += 1;
-        let done = ramp.step >= SPEED_RAMP_STEPS;
+        let done = ramp.step >= crate::tuning::get().anim_speed_ramp_steps as u32;
         let speed = if done { ramp.to } else {
-            ramp.from + (ramp.to - ramp.from) * ramp.step as f64 / SPEED_RAMP_STEPS as f64
+            ramp.from + (ramp.to - ramp.from) * ramp.step as f64 / crate::tuning::get().anim_speed_ramp_steps as u32 as f64
         };
         self.speed_ramp = if done { None } else { Some(ramp) };
         self.apply_speed(speed, done);
         if !done {
-            unsafe { SetTimer(Some(self.hwnd), TIMER_SPEED_RAMP, SPEED_RAMP_STEP_MS, None); }
+            unsafe { SetTimer(Some(self.hwnd), TIMER_SPEED_RAMP, crate::tuning::get().anim_speed_ramp_step_ms as u32, None); }
         }
     }
 
@@ -5563,15 +5561,15 @@ impl App {
                 0.0
             }
             Some((_, at)) => crate::morph::spring_progress(
-                at.elapsed().as_secs_f32(), 0.28, 0.82).clamp(0.0, 1.0),
+                at.elapsed().as_secs_f32(), crate::tuning::get().anim_icon_response, crate::tuning::get().anim_icon_damping).clamp(0.0, 1.0),
         };
         let (press_hit, press_scale) = if self.pressed_hit != Hit::None {
             let e = self.pressed_at.map(|at| crate::morph::spring_progress(
-                at.elapsed().as_secs_f32(), 0.22, 0.90)).unwrap_or(1.0);
-            (self.pressed_hit, 1.0 - 0.08 * e.clamp(0.0, 1.0))
+                at.elapsed().as_secs_f32(), crate::tuning::get().anim_press_response, crate::tuning::get().anim_press_damping)).unwrap_or(1.0);
+            (self.pressed_hit, 1.0 - crate::tuning::get().anim_press_depth * e.clamp(0.0, 1.0))
         } else if let Some(at) = self.released_at {
             // Underdamped spring: overshoots past 1.0, rebound.
-            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), 0.32, 0.55);
+            let e = crate::morph::spring_progress(at.elapsed().as_secs_f32(), crate::tuning::get().anim_release_response, crate::tuning::get().anim_release_damping);
             (self.released_hit,
              self.released_from + (1.0 - self.released_from) * e)
         } else { (Hit::None, 1.0) };
@@ -5922,7 +5920,7 @@ impl App {
         // the playing row) still morphs, never hard-jumps.
         let ms = slide_ms.unwrap_or(if (current_h - h).abs() > 0.5
             || (current - to).abs() > 0.5 {
-            remaining.max(CENTER_MS)
+            remaining.max(crate::tuning::get().anim_center_ms as u32)
         } else {
             remaining
         });
@@ -6158,7 +6156,7 @@ impl App {
         }
         let dist = (target - from).abs();
         let duration = self.scroll_ms_override.take()
-            .unwrap_or((150.0 + dist * 0.12).min(300.0) as u32);
+            .unwrap_or((crate::tuning::get().anim_scroll_base_ms + dist * crate::tuning::get().anim_scroll_per_px).min(crate::tuning::get().anim_scroll_max_ms) as u32);
         if let Some(panel) = &self.panel_sidebar_content {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY,
                 -(over + (from - self.sidebar_scroll_base)),
@@ -6376,17 +6374,17 @@ impl App {
             .unwrap_or(self.layout.control_bar.y + 28.0 * self.scale);
         let to_y = self.layout.control_bar.y;
         if let Some(panel) = &self.panel_control {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
-        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS, linear: false });
-        self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
+        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: crate::tuning::get().anim_control_bar_ms as u32, linear: false });
+        self.arm_settle(crate::tuning::get().anim_control_bar_ms as u32 as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
         if !self.window_revealed {
             if let Some(root) = &self.window_root {
-                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             }
         }
         // Floating buttons: eye mode follows the selected
@@ -6402,18 +6400,18 @@ impl App {
             if self.current_file.is_some() && !self.favorite_revealed
                 && !self.settings.favorite_pinned {
                 if let Some(panel) = &self.panel_favorite {
-                    glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                    glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
                 }
             }
             if !self.settings_btn_revealed {
                 if let Some(panel) = &self.panel_settings_btn {
-                    glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                    glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
                 }
             }
         }
         if self.sidebar_revealed {
             if let Some(root) = &self.sidebar_root {
-                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             }
         }
         // DComp fade/slide runs on the compositor; the timer
@@ -6472,10 +6470,10 @@ impl App {
                 glass::animate(&self.dcomp_device, root, AnimProp::Opacity,
                     if revealed { 0.0 } else { 1.0 },
                     if revealed { 1.0 } else { 0.0 },
-                    motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                    crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             }
             unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
-            self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
+            self.arm_settle(crate::tuning::get().anim_control_bar_ms as u32 as u64 + 60);
             if revealed {
                 self.restore_cursor();
                 // Paused video produces no frames: resample the
@@ -7073,22 +7071,22 @@ impl App {
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
         let to_y = self.layout.control_bar.y + 28.0 * self.scale;
         if let Some(panel) = &self.panel_control {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
-        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: motion::CONTROL_BAR_MS, linear: false });
-        self.arm_settle(motion::CONTROL_BAR_MS as u64 + 60);
+        self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: crate::tuning::get().anim_control_bar_ms as u32, linear: false });
+        self.arm_settle(crate::tuning::get().anim_control_bar_ms as u32 as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
         if !(self.settings.control_autohide && self.window_revealed) {
             if let Some(root) = &self.window_root {
-                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             }
         }
         if let Some(root) = self.sidebar_root.as_ref()
             .filter(|_| !self.settings.sidebar_pinned && !self.settings.control_autohide && !self.sidebar_temp_reveal) {
-            glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         if self.settings.control_autohide {
@@ -7100,11 +7098,11 @@ impl App {
         }
         if !self.settings.favorite_pinned {
             if let Some(panel) = &self.panel_favorite {
-                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             }
         }
         if let Some(panel) = &self.panel_settings_btn {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
     }
 
@@ -7224,7 +7222,7 @@ impl App {
                 // build-new 67: response 0.32 -> 0.45,
                 // ~40% slower open/close (xue request).
                 let e = crate::morph::spring_progress(
-                    at.elapsed().as_secs_f32(), 0.45, 0.85);
+                    at.elapsed().as_secs_f32(), crate::tuning::get().anim_magnifier_follow_response, crate::tuning::get().anim_magnifier_follow_damping);
                 let target = if opening { 1.0 } else { 0.0 };
                 (from + (target - from) * e).clamp(0.0, 1.0)
             }
@@ -7340,14 +7338,14 @@ impl App {
             .unwrap_or(if revealed { hidden_x } else { shown_x });
         let to = if revealed { shown_x } else { hidden_x };
         if let Some(root) = &self.sidebar_root {
-            glass::animate(&self.dcomp_device, root, AnimProp::OffsetX, from, to, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+            glass::animate(&self.dcomp_device, root, AnimProp::OffsetX, from, to, crate::tuning::get().anim_sidebar_ms as u32, &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity,
                 if revealed { 0.0 } else { 1.0 },
-                if revealed { 1.0 } else { 0.0 }, motion::SIDEBAR_MS, &self.paths.logs.join("app.log"));
+                if revealed { 1.0 } else { 0.0 }, crate::tuning::get().anim_sidebar_ms as u32, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
-        self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: motion::SIDEBAR_MS, linear: false });
-        self.arm_settle(motion::SIDEBAR_MS as u64 + 60);
+        self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: crate::tuning::get().anim_sidebar_ms as u32, linear: false });
+        self.arm_settle(crate::tuning::get().anim_sidebar_ms as u32 as u64 + 60);
         self.log(&format!("sidebar revealed={revealed} ({why}) enabled={}", self.settings.sidebar_visible));
     }
 
@@ -8727,8 +8725,8 @@ impl App {
         // reached, not hard-coded 0.92 (quick-tap flash).
         self.released_from = self.pressed_at.map(|at| {
             let e = crate::morph::spring_progress(
-                at.elapsed().as_secs_f32(), 0.22, 0.90);
-            1.0 - 0.08 * e.clamp(0.0, 1.0)
+                at.elapsed().as_secs_f32(), crate::tuning::get().anim_press_response, crate::tuning::get().anim_press_damping);
+            1.0 - crate::tuning::get().anim_press_depth * e.clamp(0.0, 1.0)
         }).unwrap_or(0.92);
         self.pressed_hit = Hit::None;
         self.pressed_at = None;
@@ -9204,7 +9202,7 @@ impl App {
         let now = Instant::now();
         match &mut self.float_zoom {
             Some(z) => {
-                z.target = (z.target * 1.1f32.powf(notches)).clamp(28.0, 120.0);
+                z.target = (z.target * crate::tuning::get().anim_float_zoom_step.powf(notches)).clamp(28.0, 120.0);
                 z.last_wheel = now;
             }
             None => {
@@ -9220,7 +9218,7 @@ impl App {
                 };
                 self.float_zoom = Some(FloatZoom {
                     which,
-                    target: (cur * 1.1f32.powf(notches)).clamp(28.0, 120.0),
+                    target: (cur * crate::tuning::get().anim_float_zoom_step.powf(notches)).clamp(28.0, 120.0),
                     center: (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
                     last_wheel: now,
                     last_tick: now,
@@ -9298,7 +9296,7 @@ impl App {
         } else {
             self.settings.settings_btn_size
         };
-        let alpha = 1.0 - (-dt / 0.045).exp();
+        let alpha = 1.0 - (-dt / crate::tuning::get().anim_float_zoom_tau_s).exp();
         let next = cur + (target - cur) * alpha;
         if (target - next).abs() < 0.05 {
             if (target - cur).abs() >= 0.01 {
@@ -9373,7 +9371,7 @@ impl App {
             return;
         }
         if self.sidebar_revealed && self.layout.sidebar.contains(x as f32, y as f32) {
-            let target = self.sidebar_scroll - (delta as f32 / 120.0) * 72.0 * self.scale
+            let target = self.sidebar_scroll - (delta as f32 / 120.0) * crate::tuning::get().anim_wheel_step_px * self.scale
                 * self.settings.wheel_scroll_multiplier as f32;
             self.set_sidebar_scroll(target, true);
         } else if self.magnifier_enabled && delta != 0 {

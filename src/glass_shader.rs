@@ -34,6 +34,8 @@ pub struct GlassParams {
     pub frame_radius_unit: [f32; 4],
     /// Tint opacity, frost 0/1, refraction, dispersion.
     pub look: [f32; 4],
+    /// build-new 103 tuning uniform (tuning::glass_uniform).
+    pub tune: [[f32; 4]; 7],
 }
 
 #[repr(C)]

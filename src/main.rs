@@ -19,6 +19,7 @@ mod glass;
 #[cfg(windows)]
 mod glass_shader;
 mod thumbs;
+mod tuning;
 
 use paths::PortablePaths;
 use settings::Settings;
@@ -60,6 +61,14 @@ fn main() {
     let _ = paths.ensure_dirs();
     paths.prune_logs();
     let settings = Settings::load(&paths.settings_file()).sanitized();
+    // build-new 103: tuning backdoor, read once at startup.
+    for warning in tuning::init(&paths.config.join("tuning.json")) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true).append(true).open(paths.logs.join("app.log")) {
+            let _ = writeln!(f, "{warning}");
+        }
+    }
     let file: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from)
         // A bare file name has an empty parent: the sidebar stayed empty.
         .map(|p| std::path::absolute(&p).unwrap_or(p));
