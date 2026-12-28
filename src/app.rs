@@ -81,9 +81,9 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::Ime::{
-    ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
-    ImmSetCompositionWindow, CANDIDATEFORM, COMPOSITIONFORM,
-    CFS_CANDIDATEPOS, CFS_POINT,
+    ImmAssociateContext, ImmGetContext, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM,
+    COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
@@ -2341,10 +2341,29 @@ impl App {
     /// the IME last left it (build-new 99).
     fn set_ime_caret(&self, hwnd: HWND, caret: (f32, f32), candidate: (f32, f32)) {
         unsafe {
-            let himc = ImmGetContext(hwnd);
+            // build-new 100: both windows share the thread's
+            // default HIMC (no per-window context was ever
+            // created), and the IME interprets the form
+            // coordinates in the client space of the window
+            // the context is ASSOCIATED with, not the window
+            // ImmGetContext was called on. Transfer the
+            // association to the target window first, then
+            // write exactly one set of coordinates in that
+            // window's space. Writing both windows' spaces
+            // into the shared HIMC (99) let the second write
+            // (popup-local, ~36px) win and be read as
+            // main-window coordinates: candidate box at the
+            // far left edge.
+            let mut source = hwnd;
+            let mut himc = ImmGetContext(hwnd);
+            if himc.is_invalid() && hwnd != self.hwnd {
+                source = self.hwnd;
+                himc = ImmGetContext(self.hwnd);
+            }
             if himc.is_invalid() {
                 return;
             }
+            let _ = ImmAssociateContext(hwnd, himc);
             let comp = COMPOSITIONFORM {
                 dwStyle: CFS_POINT,
                 ptCurrentPos: windows::Win32::Foundation::POINT {
@@ -2364,7 +2383,7 @@ impl App {
                 rcArea: RECT::default(),
             };
             let _ = ImmSetCandidateWindow(himc, &cand);
-            let _ = ImmReleaseContext(hwnd, himc);
+            let _ = ImmReleaseContext(source, himc);
         }
     }
 
@@ -2381,10 +2400,14 @@ impl App {
         (bar.x + tx + tw + 2.0 * s).min(bar.right() - 44.0 * s)
     }
 
-    /// Name capsule: focus lives on the settings popup, so
-    /// its IME context gets popup-local coordinates; the main
-    /// window context gets the same point in main-client
-    /// coordinates in case focus stayed there.
+    /// Name capsule (build-new 100): write ONE position, in
+    /// the client space of the window that actually holds
+    /// focus (set_ime_caret transfers the shared HIMC
+    /// association to match). Focus is forced to the
+    /// settings popup when naming opens, but clicks can
+    /// leave it on the main window; either way the
+    /// composition/candidate boxes land beside the capsule
+    /// instead of the far left edge (99 double-write bug).
     pub(super) fn update_name_ime(&self) {
         if !self.name_open {
             return;
@@ -2393,12 +2416,17 @@ impl App {
         let caret_x = self.input_caret_x(bar, &self.name_text, false);
         let caret = (caret_x, bar.y + bar.h / 2.0);
         let candidate = (caret_x, bar.bottom() + 4.0 * self.scale);
-        self.set_ime_caret(self.hwnd, caret, candidate);
-        if let Some(popup) = &self.settings_popup {
+        let popup_hwnd = self.settings_popup.as_ref().map(|p| p.hwnd);
+        let focus = unsafe { GetFocus() };
+        if Some(focus) == popup_hwnd || (focus != self.hwnd && popup_hwnd.is_some()) {
+            // Popup focus (or focus on neither, e.g. the IME
+            // candidate window: naming belongs to the popup).
             let pop = self.popup_rect(PopupKind::Settings);
-            self.set_ime_caret(popup.hwnd,
+            self.set_ime_caret(popup_hwnd.unwrap(),
                 (caret.0 - pop.x, caret.1 - pop.y),
                 (candidate.0 - pop.x, candidate.1 - pop.y));
+        } else {
+            self.set_ime_caret(self.hwnd, caret, candidate);
         }
     }
 
@@ -7027,6 +7055,18 @@ impl App {
     /// current presentation value; state changes instantly,
     /// animation only shows it - interrupt-ui).
     fn set_sidebar_revealed(&mut self, revealed: bool, why: &str) {
+        // build-new 100: while the search capsule is open the
+        // sidebar must not retract under the user. The IME
+        // candidate window sits over the sidebar, so moving
+        // onto it fires WM_MOUSELEAVE, clicking a candidate
+        // can fire focus-lost, and the edge check sees the
+        // pointer outside the apron: all three funnel here.
+        // Only an explicit toggle (user disabling the
+        // sidebar) still retracts mid-search. Closing the
+        // search re-evaluates the edge (close_search).
+        if !revealed && self.search_open && why != "toggle" {
+            return;
+        }
         if self.sidebar_revealed == revealed || (!revealed && self.settings.sidebar_pinned) {
             return;
         }
@@ -9669,6 +9709,17 @@ impl App {
         }
         self.animate_search(false);
         self.redraw_ui();
+        // build-new 100: retract was suppressed while search
+        // was open; re-evaluate from the last known pointer
+        // position so the sidebar does not stay stuck out
+        // with the pointer already gone. The (-10000)
+        // sentinel means WM_MOUSELEAVE fired (pointer may
+        // just be over the candidate window): leave the
+        // state and let the next real mouse move decide.
+        let (mx, my) = self.last_mouse;
+        if mx > -1000 && my > -1000 {
+            self.update_sidebar_edge(mx, my);
+        }
     }
 
     /// build-new 74: true liquid neck via the settings-menu
