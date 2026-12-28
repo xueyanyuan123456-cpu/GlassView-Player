@@ -71,7 +71,7 @@ impl PortablePaths {
     /// One favorites folder: data/<name>.txt, one path per line.
     /// An unsafe name (hand-edited settings) falls back.
     pub fn favorites_file(&self, name: &str) -> PathBuf {
-        let name = if crate::favorites::valid_folder_name(name) {
+        let name = if crate::favorites::usable_folder_stem(name) {
             name
         } else {
             crate::favorites::DEFAULT_FOLDER

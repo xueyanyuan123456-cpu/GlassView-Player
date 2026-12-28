@@ -121,7 +121,13 @@ pub fn valid_folder_name(name: &str) -> bool {
     !device
 }
 
-/// The default folder first, then the other `*.txt` stems.
+/// A stem that stays inside data/ (files made by hand may
+/// break the stricter rules used when creating).
+pub fn usable_folder_stem(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
+/// Exactly the `*.txt` files present, nothing invented.
 pub fn list_folders(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
@@ -133,13 +139,22 @@ pub fn list_folders(dir: &Path) -> Vec<String> {
             if !p.extension()?.eq_ignore_ascii_case("txt") {
                 return None;
             }
-            let name = p.file_stem()?.to_str()?.to_string();
-            (!name.eq_ignore_ascii_case(DEFAULT_FOLDER)).then_some(name)
+            Some(p.file_stem()?.to_str()?.to_string()).filter(|n| usable_folder_stem(n))
         })
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
-    names.insert(0, DEFAULT_FOLDER.to_string());
     names
+}
+
+/// Keep the current choice if its file exists, else the first
+/// file; the default name only when there is no file at all.
+pub fn resolve_folder(list: &[String], current: &str) -> String {
+    let lower = current.to_lowercase();
+    list.iter()
+        .find(|n| n.to_lowercase() == lower)
+        .or_else(|| list.first())
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_FOLDER.to_string())
 }
 
 #[cfg(test)]
@@ -170,7 +185,11 @@ mod tests {
         std::fs::write(dir.join("b.txt"), "").unwrap();
         std::fs::write(dir.join("A.txt"), "").unwrap();
         std::fs::write(dir.join("x.txt.tmp1"), "").unwrap();
-        assert_eq!(list_folders(&dir), ["favorites", "A", "b"]);
+        let list = list_folders(&dir);
+        assert_eq!(list, ["A", "b"]);
+        assert_eq!(resolve_folder(&list, "B"), "b");
+        assert_eq!(resolve_folder(&list, "favorites"), "A");
+        assert_eq!(resolve_folder(&[], "gone"), "favorites");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

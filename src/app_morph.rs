@@ -364,7 +364,7 @@ impl App {
         self.cancel_dust();
         let s = self.scale;
         let pop = self.popup_rect(PopupKind::Settings);
-        let btn = whole(ui::folders_create_button(pop, s));
+        let btn = whole(ui::folders_create_button(self.settings_view(pop), s));
         let target = ui::Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0);
         let pivot = ui::Rect::new(btn.x + 1.0, btn.y + 1.0, btn.w - 2.0, btn.h - 2.0);
         let Some(glass) = &self.glass else { return false };
@@ -613,6 +613,10 @@ impl App {
             panel.set_visible(true);
         }
         self.commit_dcomp("morph unmount");
+        // Name morph gone: give the "+" button back.
+        if run.naming && self.settings_open {
+            self.redraw_settings();
+        }
     }
 
     /// True when a morph has had no tick for far longer than

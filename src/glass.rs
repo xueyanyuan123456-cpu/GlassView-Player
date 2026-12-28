@@ -151,7 +151,9 @@ pub struct UiSnapshot<'a> {
     pub thumb_disk_cache: bool,
     pub favorites_name: &'a str,
     pub fav_folders: &'a [String],
-    pub fav_scroll: usize,
+    pub settings_scroll: f32,
+    /// Name input (or its morph) owns the "+" button.
+    pub folder_naming: bool,
     pub folder_error: &'a str,
     pub cache_secs: f64,
     pub thumb_cache_mb: f64,
@@ -2720,7 +2722,7 @@ impl GlassRenderer {
             folder_rows.push(("返回", "‹".to_string(), ""));
             let create = if snap.folder_error.is_empty() { "创建新收藏夹" } else { snap.folder_error };
             folder_rows.push((create, "+".to_string(), ""));
-            for name in snap.fav_folders.iter().skip(snap.fav_scroll).take(ui::FOLDERS_VISIBLE) {
+            for name in snap.fav_folders {
                 let selected = name.to_lowercase() == snap.favorites_name.to_lowercase();
                 folder_rows.push((name, if selected { "✓".to_string() } else { String::new() }, ""));
             }
@@ -2731,9 +2733,17 @@ impl GlassRenderer {
             2 => &media_rows,
             _ => &main_rows,
         };
+        let panel_local = Rect::new(0.0, 0.0, rect.w, rect.h);
+        let view = ui::settings_scrolled(panel_local, snap.settings_scroll);
+        let clip = Rect::new(0.0, header_h, rect.w, (rect.h - header_h - 8.0 * s).max(1.0));
+        unsafe {
+            self.d2d.PushAxisAlignedClip(&d2d_rect(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
         for (i, (label, value, hint)) in rows.iter().enumerate() {
-            let y = header_h + i as f32 * row_h;
-            let row = ui::settings_row_rect(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
+            let y = header_h + i as f32 * row_h - snap.settings_scroll;
+            // Fully hidden rows draw nothing (no stray knobs).
+            if y + row_h <= clip.y || y >= clip.bottom() { continue; }
+            let row = ui::settings_row_rect(view, i, s);
             if snap.hover == Hit::SettingsRow(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
             }
@@ -2752,9 +2762,9 @@ impl GlassRenderer {
                 fg,
             );
             if snap.settings_page == 3 && i >= ui::FOLDERS_CREATE_ROW {
-                let panel_rect = Rect::new(0.0, 0.0, rect.w, rect.h);
                 if i == ui::FOLDERS_CREATE_ROW {
-                    let btn = ui::folders_create_button(panel_rect, s);
+                    if snap.folder_naming { continue; }
+                    let btn = ui::folders_create_button(view, s);
                     let hov = snap.hover == Hit::SettingsRow(i);
                     self.fill_rounded(btn, btn.h / 2.0, white(if hov { 0.20 } else { 0.12 }));
                     self.stroke_rounded(btn, btn.h / 2.0, white(0.30), 1.0 * s);
@@ -2775,14 +2785,13 @@ impl GlassRenderer {
                 // Three-segment mode switch (build-new 23):
                 // selected = accent fill (state visible, HIG),
                 // Apple greyed as a later-version placeholder.
-                let local_panel = Rect::new(0.0, 0.0, rect.w, rect.h);
                 let modes = [
                     (crate::settings::PopupAnimMode::Normal, "普通"),
                     (crate::settings::PopupAnimMode::Dust, "消散"),
                     (crate::settings::PopupAnimMode::Apple, "Apple"),
                 ];
                 for (seg, (mode, text)) in modes.iter().enumerate() {
-                    let r = ui::anim_mode_segment_rect(local_panel, seg, s);
+                    let r = ui::anim_mode_segment_rect(view, seg, s);
                     let selected = snap.popup_anim_mode == *mode;
                     self.fill_rounded(r, 10.0 * s,
                         if selected { accent(0.90) } else { white(0.14) });
@@ -2796,7 +2805,7 @@ impl GlassRenderer {
                 || (snap.settings_page == 2 && ui::is_media_slider_row(i)) {
                 // Slider instead of value pill: track + fill + knob,
                 // geometry shared with drag via ui::glass_slider_track.
-                let track = ui::slider_track(Rect::new(0.0, 0.0, rect.w, rect.h), i, s);
+                let track = ui::slider_track(view, i, s);
                 let cy = track.y + track.h / 2.0;
                 let frac = match (snap.settings_page, i) {
                     (2, ui::MEDIA_MAG_SIZE_ROW) => (snap.magnifier_size - 160.0) / 1440.0,
@@ -2885,6 +2894,13 @@ impl GlassRenderer {
                 else if editing.is_some() { white(0.28) } else { white(0.14) });
             self.stroke_rounded(pill, 16.0 * s, if editing.is_some() { accent(0.95) } else { white(0.20) }, if editing.is_some() {2.0*s} else {1.0*s});
             self.text(&value, pill, &fmt.center, fg);
+        }
+        unsafe { self.d2d.PopAxisAlignedClip(); }
+        let max = ui::settings_max_scroll(rect.h, rows.len(), s);
+        if max > 0.5 {
+            let thumb = (clip.h * clip.h / (clip.h + max)).max(24.0 * s).min(clip.h);
+            let ty = clip.y + (clip.h - thumb) * (snap.settings_scroll / max).clamp(0.0, 1.0);
+            self.fill_rounded(Rect::new(rect.w - 8.0 * s, ty, 3.0 * s, thumb), 1.5 * s, white(0.35));
         }
         self.end(panel);
     }

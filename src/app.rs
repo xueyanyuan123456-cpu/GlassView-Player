@@ -121,6 +121,7 @@ const WM_SIDEBAR_PAGE_TICK: u32 = WM_APP + 8;
 /// (magnifier/thumb/sort/highlight/icon/press/favorite),
 /// DwmFlush 240 Hz like morph/page/float, not WM_TIMER.
 const WM_SPRING_TICK: u32 = WM_APP + 9;
+const WM_SETTINGS_SCROLL_TICK: u32 = WM_APP + 10;
 const TIMER_KEY_HOLD: usize = 2;
 const TIMER_TITLE: usize = 3;
 const TIMER_UI: usize = 4;
@@ -698,7 +699,10 @@ struct App {
     favorites_mode: bool,
     /// Folder page cache + wheel offset.
     fav_folders: Vec<String>,
-    fav_scroll: usize,
+    /// Per page, so page-slide captures stay correct.
+    settings_scroll: [f32; 4],
+    settings_scroll_anim: Option<AnimState>,
+    settings_scroll_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     /// New-folder name input (settings popup).
     name_open: bool,
     name_text: String,
@@ -1292,9 +1296,8 @@ impl App {
             paths.favorites_file(&settings.favorites_name).display()));
 
         // A selected folder that was deleted outside the app.
-        if !paths.favorites_file(&settings.favorites_name).is_file() {
-            settings.favorites_name = crate::favorites::DEFAULT_FOLDER.to_string();
-        }
+        settings.favorites_name = crate::favorites::resolve_folder(
+            &crate::favorites::list_folders(&paths.data_dir()), &settings.favorites_name);
         let favorites = FavoritesStore::load(&paths.favorites_file(&settings.favorites_name));
 
         Ok(Self {
@@ -1456,7 +1459,9 @@ impl App {
             favorites,
             favorites_mode: false,
             fav_folders: Vec::new(),
-            fav_scroll: 0,
+            settings_scroll: [0.0; 4],
+            settings_scroll_anim: None,
+            settings_scroll_tick: None,
             name_open: false,
             name_text: String::new(),
             name_error: "",
@@ -5088,7 +5093,8 @@ impl App {
             favorites_mode: self.favorites_mode,
             favorites_name: &self.settings.favorites_name,
             fav_folders: &self.fav_folders,
-            fav_scroll: self.fav_scroll,
+            settings_scroll: self.settings_scroll_now(),
+            folder_naming: self.name_open || matches!(&self.morph, Some(m) if m.naming),
             folder_error: self.name_error,
             folder_name: self.playlist.first()
                 .and_then(|i| i.path.parent().map(|p| p.to_path_buf()))
@@ -6837,6 +6843,8 @@ impl App {
             self.stop_page_anim(false);
             self.settings_open = true;
             self.settings_page = 0;
+            self.stop_settings_scroll();
+            self.settings_scroll = [0.0; 4];
             self.settings_edit = None;
             self.hover = Hit::None;
             self.wake_ui_for_popup();
@@ -7514,6 +7522,7 @@ impl App {
         if from == to {
             return;
         }
+        self.stop_settings_scroll();
         if !self.start_settings_page_transition(from, to, dir) {
             self.settings_page = to;
             self.redraw_settings();
@@ -7841,6 +7850,7 @@ impl App {
     }
 
     fn set_slider(&mut self, row: usize, panel: ui::Rect, px: f32) {
+        let panel = self.settings_view(panel);
         let track = ui::slider_track(panel, row, self.scale);
         let f = ui::track_fraction(track, px) as f64;
         if self.settings_page == 2 {
@@ -10100,6 +10110,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 _ => {}
             }
         }
+        if kind == PopupKind::Settings && msg == WM_MOUSEWHEEL && !app.name_open {
+            app.settings_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+            return LRESULT(0);
+        }
         // Numeric-edit keys that land on the main window
         // (focus did not move to the popup) are forwarded to
         // the edit instead of being swallowed by the gate.
@@ -10251,6 +10265,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         app_morph::WM_MORPH_TICK => {
             app.on_morph_tick();
+            LRESULT(0)
+        }
+        WM_SETTINGS_SCROLL_TICK => {
+            app.on_settings_scroll_tick();
             LRESULT(0)
         }
         WM_PAGE_TICK => {
@@ -10604,8 +10622,8 @@ unsafe extern "system" fn popup_wnd_proc(
     let rect = app.popup_rect(kind);
     let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
     if kind == PopupKind::Settings {
-        if msg == WM_MOUSEWHEEL && app.settings_page == 3 {
-            app.folders_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+        if msg == WM_MOUSEWHEEL && !app.name_open {
+            app.settings_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
             return LRESULT(0);
         }
         // While naming, the input owns keys and clicks.
@@ -10657,7 +10675,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     None => Hit::None,
                 },
                 PopupKind::Settings => {
-                    match ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                    match app.settings_route(local, x as f32, y as f32) {
                         ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
                         ui::ClickRoute::SettingsClose => Hit::SettingsClose,
                         _ => Hit::None,
@@ -10698,7 +10716,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
                 PopupKind::Settings => {
                     if app.settings_edit.is_some() { app.commit_settings_edit(); }
-                    match ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                    match app.settings_route(local, x as f32, y as f32) {
                         ui::ClickRoute::SettingsClose => {
                             app.log("settings click close via=popup");
                             app.set_settings_open(false, "close button");
@@ -10708,7 +10726,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                 && row == ui::GLASS_ANIM_MODE_ROW => {
                             app.stop_page_anim(true);
                             if let Some(mode) =
-                                ui::anim_mode_segment_at(local, x as f32, y as f32, app.scale)
+                                ui::anim_mode_segment_at(app.settings_view(local), x as f32, y as f32, app.scale)
                             {
                                 app.set_popup_anim_mode(mode);
                             }
@@ -10755,7 +10773,7 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MBUTTONDOWN if kind == PopupKind::Settings => {
             let (x, y) = mouse_pos(lparam);
             if let ui::ClickRoute::Settings(Some(row)) =
-                ui::route_click(None, Some(local), x as f32, y as f32, app.scale) {
+                app.settings_route(local, x as f32, y as f32) {
                 app.stop_page_anim(true);
                 app.begin_settings_edit(row);
             }

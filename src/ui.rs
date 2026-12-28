@@ -282,7 +282,6 @@ pub const FOLDERS_ENTRY_ROW: usize = 13;
 pub const FOLDERS_BACK_ROW: usize = 0;
 pub const FOLDERS_CREATE_ROW: usize = 1;
 pub const FOLDERS_FIRST_ROW: usize = 2;
-pub const FOLDERS_VISIBLE: usize = SETTINGS_ROWS - FOLDERS_FIRST_ROW;
 /// Round "+" button on the create row (same as the chevrons).
 pub fn folders_create_button(settings: Rect, scale: f32) -> Rect {
     let s = sane_scale(scale);
@@ -466,14 +465,26 @@ pub fn sidebar_favorites_button(sidebar: Rect, scale: f32) -> Rect {
 
 /// Settings row rect (panel-local or client, matching `settings`),
 /// shared by drawing and hit testing so they can never disagree.
-/// Row pitch for a settings panel of this height: 52 logical
-/// when they fit, shrunk so all 11 rows + header + footer fit
-/// a short window instead of the last rows falling off the
-/// panel (unreachable + unclickable). Draw and hit share it.
-pub fn settings_row_pitch(settings: Rect, scale: f32) -> f32 {
+/// Row pitch is fixed: a short window scrolls instead of
+/// squeezing the rows.
+pub fn settings_row_pitch(_settings: Rect, scale: f32) -> f32 {
+    settings_row_h(scale)
+}
+
+pub fn settings_max_scroll(panel_h: f32, rows: usize, scale: f32) -> f32 {
     let s = sane_scale(scale);
-    let avail = (settings.h - settings_header_h(s) - 40.0 * s).max(SETTINGS_ROWS as f32);
-    settings_row_h(s).min(avail / SETTINGS_ROWS as f32)
+    (settings_header_h(s) + rows as f32 * settings_row_h(s) + 40.0 * s - panel_h).max(0.0)
+}
+
+/// Panel rect for row geometry (draw and hit test share it).
+pub fn settings_scrolled(panel: Rect, scroll: f32) -> Rect {
+    Rect::new(panel.x, panel.y - scroll, panel.w, panel.h)
+}
+
+/// The band rows are visible in: below the header.
+pub fn settings_in_view(panel: Rect, py: f32, scale: f32) -> bool {
+    let s = sane_scale(scale);
+    py >= panel.y + settings_header_h(s) && py < panel.bottom() - 8.0 * s
 }
 
 pub fn settings_row_rect(settings: Rect, row: usize, scale: f32) -> Rect {
@@ -489,7 +500,8 @@ pub fn settings_row_rect(settings: Rect, row: usize, scale: f32) -> Rect {
 
 pub fn settings_row_at(settings: Rect, px: f32, py: f32, scale: f32) -> Option<usize> {
     let pitch = settings_row_pitch(settings, scale);
-    (0..SETTINGS_ROWS).find(|&row| {
+    // Folder pages can be longer than the main page.
+    (0..512).find(|&row| {
         let r = settings_row_rect(settings, row, scale);
         // Hit band is the full row pitch, not just the drawn pill,
         // so gaps between rows still belong to the nearest row.
@@ -1130,6 +1142,7 @@ pub enum ClickRoute {
     Normal,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn route_click(
     menu: Option<Rect>,
     settings: Option<Rect>,
@@ -2086,19 +2099,17 @@ mod tests {
         assert_eq!(GLASS_PAGE_ROWS, 11);
     }
 
-    fn settings_rows_fit_short_panel() {
-        // 11 rows in a clamped short panel: last row still
-        // inside the panel and hits its own index.
-        for (h, s) in [(660.0, 1.0), (480.0, 1.0), (560.0, 1.5), (400.0, 0.7)] {
-            let settings = Rect::new(0.0, 0.0, SETTINGS_W * s, h);
-            for row in 0..SETTINGS_ROWS {
-                let r = settings_row_rect(settings, row, s);
-                assert!(r.bottom() <= h - 30.0 * s + 0.01, "h={h} s={s} row={row}");
-                assert_eq!(
-                    settings_row_at(settings, r.x + r.w / 2.0, r.y + r.h / 2.0, s),
-                    Some(row), "h={h} s={s} row={row}");
-            }
+    #[test]
+    fn short_settings_panel_scrolls_without_squeezing() {
+        for (h, s) in [(480.0, 1.0), (560.0, 1.5), (400.0, 0.7)] {
+            let panel = Rect::new(0.0, 0.0, SETTINGS_W * s, h);
+            assert_eq!(settings_row_pitch(panel, s), settings_row_h(s));
+            let view = settings_scrolled(panel, settings_max_scroll(h, SETTINGS_ROWS, s));
+            let last = settings_row_rect(view, SETTINGS_ROWS - 1, s);
+            assert!(settings_in_view(panel, last.y + last.h / 2.0, s), "h={h} s={s}");
+            assert_eq!(settings_row_at(view, last.x + 1.0, last.y + 1.0, s), Some(SETTINGS_ROWS - 1));
         }
+        assert_eq!(settings_max_scroll(SETTINGS_H, SETTINGS_ROWS, 1.0), 0.0);
     }
 
     #[test]
