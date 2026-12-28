@@ -129,6 +129,8 @@ pub struct UiSnapshot<'a> {
     pub float_scale: [f32; 2],
     /// Sidebar shows the favorites list instead of the folder.
     pub favorites_mode: bool,
+    /// build-new 90: real folder name for the sidebar title.
+    pub folder_name: String,
     /// build-new 75: search open/morphing hides its button.
     pub search_button_hidden: bool,
     pub amf_frc_enabled: bool,
@@ -1867,7 +1869,7 @@ impl GlassRenderer {
         let _ = local;
         let fg = ink(0.92);
         self.text_shadowed(
-            if snap.favorites_mode { "收藏夹" } else { "当前文件夹" },
+            if snap.favorites_mode { "收藏夹" } else if snap.folder_name.is_empty() { "当前文件夹" } else { &snap.folder_name },
             Rect::new(18.0 * s, 8.0 * s, sidebar.w - 282.0 * s, 28.0 * s),
             &fmt.title_ellipsis,
             fg,
@@ -2357,8 +2359,20 @@ impl GlassRenderer {
                 ty += 25.0 * s;
             }
             if snap.show_file_size {
+                // build-new 90: favorites rows label the file's
+                // own folder (name only, no path) beside the
+                // size, in the same size text.
+                let size_label = if snap.favorites_mode {
+                    match item.path.parent().and_then(|p| p.file_name()) {
+                        Some(name) => format!("{} · {}", ui::format_size(item.size),
+                            name.to_string_lossy()),
+                        None => ui::format_size(item.size),
+                    }
+                } else {
+                    ui::format_size(item.size)
+                };
                 self.text(
-                    &ui::format_size(item.size),
+                    &size_label,
                     Rect::new(text_x, ty, text_w, 20.0 * s),
                     &fmt.small_ellipsis,
                     muted(0.92),

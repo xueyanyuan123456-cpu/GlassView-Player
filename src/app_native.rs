@@ -55,6 +55,10 @@ impl App {
     /// (unmoving) button frame; the bubble bursts, the
     /// yellow star vanishes and the white star springs in.
     pub(super) fn start_star_anim(&mut self, favorited: bool) {
+        // build-new 90: zoom settles first; the animation
+        // snapshots this exact size and the mouse is locked
+        // for its duration, so layers never misalign.
+        self.stop_float_zoom();
         // One dust host only: a re-click supersedes particles
         // still flying from the previous toggle.
         if let Some(dust) = &self.dust { dust.cancel(); }
@@ -179,6 +183,7 @@ impl App {
     /// stretch up, slam back with spring settle (locked).
     /// Unpin: loose side-to-side wiggle, small lift, settle.
     pub(super) fn start_pin_anim(&mut self, pinned: bool, favorited: bool) {
+        self.stop_float_zoom();
         self.favorite_bubble = false;
         if let Some(dust) = &self.dust { dust.cancel(); }
         self.unmount_dust_host();

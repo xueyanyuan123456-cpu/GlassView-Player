@@ -680,10 +680,33 @@ mod win {
             let inst = self.instance.as_mut()?;
             match inst.extract(path, cancelled) {
                 Outcome::Image(image) => Some(image),
-                Outcome::Failed | Outcome::Cancelled => None,
+                Outcome::Cancelled => None,
                 Outcome::InstanceDead => {
                     self.instance = None;
                     None
+                }
+                Outcome::Failed => {
+                    // build-new 90: software decode failed (4K /
+                    // AV1 / HEVC 10bit can time out single-
+                    // threaded); retry this file once with
+                    // hardware decode. Normal files never touch
+                    // hwdec, so playback contention is unchanged;
+                    // only the failures pay for the second try.
+                    if cancelled() {
+                        return None;
+                    }
+                    let inst = self.instance.as_mut()?;
+                    inst.set_hwdec(true);
+                    let retry = inst.extract(path, cancelled);
+                    inst.set_hwdec(false);
+                    match retry {
+                        Outcome::Image(image) => Some(image),
+                        Outcome::InstanceDead => {
+                            self.instance = None;
+                            None
+                        }
+                        Outcome::Failed | Outcome::Cancelled => None,
+                    }
                 }
             }
         }
@@ -835,6 +858,20 @@ mod win {
 
         fn api(&self) -> MpvApi {
             self.loaded.api
+        }
+
+        /// build-new 90: toggle hardware decode for the retry
+        /// pass. Set before loadfile so it applies to the new
+        /// file; zero-copy matches the main player (frames stay
+        /// on the GPU into the D3D11 render context). mpv falls
+        /// back to software by itself for unsupported codecs.
+        fn set_hwdec(&self, on: bool) {
+            if on {
+                self.command("set d3d11va-zero-copy yes");
+                self.command("set hwdec d3d11va");
+            } else {
+                self.command("set hwdec no");
+            }
         }
 
         fn command(&self, cmd: &str) -> bool {

@@ -719,6 +719,11 @@ struct App {
     /// build-new 87: unfavorite glass bubble is live; the
     /// spring tick redraws it (growing radius, live glass).
     favorite_bubble: bool,
+    /// build-new 90: stepless wheel zoom of star/gear.
+    /// Wheel only moves the target; the DwmFlush spring tick
+    /// eases the real size there, redrawing just that button
+    /// (live glass at the true size, no relayout per notch).
+    float_zoom: Option<FloatZoom>,
     /// Favorite button drag (QuickView): grab offset inside the
     /// button + press point; movement past threshold = drag
     /// (move + persist), below = click (toggle favorite).
@@ -731,6 +736,16 @@ struct App {
     /// already handled on button-down; swallow it so it cannot
     /// pause / activate a stale control underneath.
     swallow_left_up: bool,
+}
+
+/// build-new 90: in-flight stepless float-button zoom.
+struct FloatZoom {
+    /// 0 = star, 1 = gear.
+    which: usize,
+    target: f32,
+    center: (f32, f32),
+    last_wheel: Instant,
+    last_tick: Instant,
 }
 
 /// build-new 48: has a pending progress seek settled enough to
@@ -1435,6 +1450,7 @@ impl App {
             favorite_anim: None,
             favorite_anim_dur: 1.25,
             favorite_bubble: false,
+            float_zoom: None,
             fav_grab: None,
             fav_press: (0, 0),
             fav_dragged: false,
@@ -3418,7 +3434,10 @@ impl App {
                 if self.favorite_on_screen()
                     && self.layout.favorite_btn.contains(x as f32, y as f32)
                     && self.layout.favorite_btn.contains(press.x as f32, press.y as f32) {
-                    self.toggle_favorite_pin();
+                    // build-new 90: locked during star animation.
+                    if self.favorite_anim.is_none() {
+                        self.toggle_favorite_pin();
+                    }
                     return;
                 }
                 // Video area only (sidebar middle-click is
@@ -5041,6 +5060,14 @@ impl App {
             star_animating: self.favorite_anim.is_some(),
             favorite_bubble: self.favorite_bubble,
             favorites_mode: self.favorites_mode,
+            folder_name: self.playlist.first()
+                .and_then(|i| i.path.parent().map(|p| p.to_path_buf()))
+                .or_else(|| self.current_file.as_ref()
+                    .and_then(|f| f.parent().map(|p| p.to_path_buf())))
+                .map(|dir| dir.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dir.to_string_lossy().into_owned()))
+                .unwrap_or_default(),
             search_button_hidden: self.search_open || matches!(&self.morph, Some(m) if m.search),
             amf_frc_enabled: self.settings.amf_frc_enabled,
             start_fullscreen: self.settings.start_fullscreen,
@@ -7949,6 +7976,15 @@ impl App {
         if hit == Hit::Video || hit == Hit::None {
             return false;
         }
+        // build-new 90: while a favorite/pin animation plays,
+        // the star ignores the mouse entirely (no click, no
+        // drag; wheel and middle-click are locked likewise).
+        if hit == Hit::FavoriteButton && self.favorite_anim.is_some() {
+            return true;
+        }
+        if matches!(hit, Hit::FavoriteButton | Hit::SettingsButton) {
+            self.stop_float_zoom();
+        }
         // Floating star/gear in eye mode must not wake the
         // suite (build-new 24 special case).
         if !(self.settings.control_autohide
@@ -8264,6 +8300,8 @@ impl App {
     /// Favorite button drag: 1:1 pointer tracking past the
     /// click threshold; position persists on release.
     fn drag_favorite_btn(&mut self, x: i32, y: i32) {
+        // build-new 90: animation owns the button; no dragging.
+        if self.favorite_anim.is_some() { return; }
         let tol = 4.0 * self.scale;
         if !self.fav_dragged
             && ((x - self.fav_press.0) as f32).hypot((y - self.fav_press.1) as f32) <= tol
@@ -8521,6 +8559,141 @@ impl App {
         }
     }
 
+    /// build-new 90: wheel retargets the float-button zoom.
+    /// Stepless: delta may be fractional (precision wheels),
+    /// target scales by 1.1 per notch exactly as before, but
+    /// nothing relayouts or writes disk per notch any more.
+    fn retarget_float_zoom(&mut self, which: usize, delta: i32) {
+        if delta == 0 { return; }
+        if matches!(&self.float_zoom, Some(z) if z.which != which) {
+            self.stop_float_zoom();
+        }
+        let notches = delta as f32 / 120.0;
+        let now = Instant::now();
+        match &mut self.float_zoom {
+            Some(z) => {
+                z.target = (z.target * 1.1f32.powf(notches)).clamp(28.0, 120.0);
+                z.last_wheel = now;
+            }
+            None => {
+                let rect = if which == 0 {
+                    self.layout.favorite_btn
+                } else {
+                    self.layout.settings_btn
+                };
+                let cur = if which == 0 {
+                    self.settings.favorite_btn_size
+                } else {
+                    self.settings.settings_btn_size
+                };
+                self.float_zoom = Some(FloatZoom {
+                    which,
+                    target: (cur * 1.1f32.powf(notches)).clamp(28.0, 120.0),
+                    center: (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+                    last_wheel: now,
+                    last_tick: now,
+                });
+            }
+        }
+        self.ensure_spring_tick();
+    }
+
+    /// build-new 90: apply a float-button size at the pinned
+    /// centre: layout + ratios + panel offset, panel chain
+    /// preallocated to the 120 max so the zoom does ZERO
+    /// ResizeBuffers; only that button redraws, glass shader
+    /// recomputed at the true size every tick (native, not a
+    /// stretched picture).
+    fn apply_float_size(&mut self, which: usize, size: f32, center: (f32, f32)) {
+        let edge = size * self.scale;
+        let x_ratio = ((center.0 - edge / 2.0) / self.width.max(1) as f32).clamp(0.0, 1.0);
+        let y_ratio = ((center.1 - edge / 2.0) / self.height.max(1) as f32).clamp(0.0, 1.0);
+        let alloc = 120.0 * self.scale;
+        if which == 0 {
+            self.settings.favorite_btn_size = size;
+            self.settings.favorite_btn_x_ratio = x_ratio;
+            self.settings.favorite_btn_y_ratio = y_ratio;
+            self.settings.favorite_btn_x = (center.0 - edge / 2.0) / self.scale;
+            self.settings.favorite_btn_y = (center.1 - edge / 2.0) / self.scale;
+            self.layout.favorite_btn = ui::favorite_btn_rect_ratio(
+                self.layout.favorite_btn, x_ratio, y_ratio, size,
+                self.width as f32, self.height as f32, self.scale);
+            if let Some(panel) = &mut self.panel_favorite {
+                let _ = panel.resize_prealloc(self.layout.favorite_btn, alloc, alloc);
+                panel.set_offset(self.layout.favorite_btn.x.round(),
+                                 self.layout.favorite_btn.y.round());
+            }
+        } else {
+            self.settings.settings_btn_size = size;
+            self.settings.settings_btn_x_ratio = x_ratio;
+            self.settings.settings_btn_y_ratio = y_ratio;
+            self.settings.settings_btn_x = (center.0 - edge / 2.0) / self.scale;
+            self.settings.settings_btn_y = (center.1 - edge / 2.0) / self.scale;
+            self.layout.settings_btn = ui::favorite_btn_rect_ratio(
+                self.layout.settings_btn, x_ratio, y_ratio, size,
+                self.width as f32, self.height as f32, self.scale);
+            if let Some(panel) = &mut self.panel_settings_btn {
+                let _ = panel.resize_prealloc(self.layout.settings_btn, alloc, alloc);
+                panel.set_offset(self.layout.settings_btn.x.round(),
+                                 self.layout.settings_btn.y.round());
+            }
+        }
+        if let Some(glass) = &self.glass {
+            let snap = self.snapshot();
+            if which == 0 {
+                if let Some(panel) = &self.panel_favorite {
+                    glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap);
+                }
+            } else if let Some(panel) = &self.panel_settings_btn {
+                glass.draw_settings_button(panel, self.layout.settings_btn, &snap);
+            }
+        }
+        self.commit_dcomp("float zoom");
+    }
+
+    /// One DwmFlush frame of the zoom spring (exponential
+    /// approach, time-based so 60 Hz and 240 Hz feel alike).
+    /// Settles on the target, then saves ONCE after the wheel
+    /// has been quiet 250 ms (no per-notch disk writes).
+    fn tick_float_zoom(&mut self) {
+        let Some(z) = &mut self.float_zoom else { return };
+        let now = Instant::now();
+        let dt = now.duration_since(z.last_tick).as_secs_f32().clamp(0.001, 0.05);
+        z.last_tick = now;
+        let (which, target, center) = (z.which, z.target, z.center);
+        let cur = if which == 0 {
+            self.settings.favorite_btn_size
+        } else {
+            self.settings.settings_btn_size
+        };
+        let alpha = 1.0 - (-dt / 0.045).exp();
+        let next = cur + (target - cur) * alpha;
+        if (target - next).abs() < 0.05 {
+            if (target - cur).abs() >= 0.01 {
+                self.apply_float_size(which, target, center);
+            }
+            let quiet = self.float_zoom.as_ref()
+                .map(|z| z.last_wheel.elapsed() >= std::time::Duration::from_millis(250))
+                .unwrap_or(true);
+            if quiet {
+                self.float_zoom = None;
+                self.save_settings();
+                self.log(&format!("float button zoom settled which={which} size={target:.1}"));
+            }
+        } else {
+            self.apply_float_size(which, next, center);
+        }
+    }
+
+    /// Stop an in-flight zoom at its current size (star
+    /// animation starting, press, switching buttons): the
+    /// size the animation snapshots is the size that stays.
+    fn stop_float_zoom(&mut self) {
+        if self.float_zoom.take().is_some() {
+            self.save_settings();
+        }
+    }
+
     fn on_wheel(&mut self, x: i32, y: i32, delta: i32) {
         // Modal popup: wheel is dead (no volume, no sidebar scroll).
         if self.popup_open().is_some() {
@@ -8540,45 +8713,31 @@ impl App {
         if !self.settings.control_autohide {
             self.show_ui();
         }
+        // build-new 90: wheel over star/gear = stepless zoom.
+        // The wheel only retargets; the spring tick animates
+        // the real size (see tick_float_zoom). An in-flight
+        // zoom keeps owning the wheel near its centre even
+        // if the shrinking button slips out from under the
+        // pointer, so the notch never falls through to volume.
+        if let Some(z) = &self.float_zoom {
+            let r = 70.0 * self.scale;
+            if (x as f32 - z.center.0).abs() <= r
+                && (y as f32 - z.center.1).abs() <= r {
+                let which = z.which;
+                self.retarget_float_zoom(which, delta);
+                return;
+            }
+        }
         if self.settings_btn_on_screen()
             && self.layout.settings_btn.contains(x as f32, y as f32) {
-            let notches = delta as f32 / 120.0;
-            let old = self.layout.settings_btn;
-            let center = (old.x + old.w / 2.0, old.y + old.h / 2.0);
-            self.settings.settings_btn_size =
-                (self.settings.settings_btn_size * 1.1f32.powf(notches)).clamp(28.0, 120.0);
-            let edge = self.settings.settings_btn_size * self.scale;
-            self.settings.settings_btn_x_ratio =
-                ((center.0 - edge / 2.0) / self.width.max(1) as f32).clamp(0.0, 1.0);
-            self.settings.settings_btn_y_ratio =
-                ((center.1 - edge / 2.0) / self.height.max(1) as f32).clamp(0.0, 1.0);
-            self.settings.settings_btn_x = (center.0 - edge / 2.0) / self.scale;
-            self.settings.settings_btn_y = (center.1 - edge / 2.0) / self.scale;
-            self.save_settings();
-            self.relayout();
-            self.log(&format!(
-                "settings button resized size={:.0}", self.settings.settings_btn_size));
+            self.retarget_float_zoom(1, delta);
             return;
         }
         if self.current_file.is_some() && self.layout.favorite_btn.contains(x as f32, y as f32) {
-            // Wheel over the star resizes it (QuickView), center
-            // pinned, persisted immediately.
-            let notches = delta as f32 / 120.0;
-            let old = self.layout.favorite_btn;
-            let center = (old.x + old.w / 2.0, old.y + old.h / 2.0);
-            self.settings.favorite_btn_size =
-                (self.settings.favorite_btn_size * 1.1f32.powf(notches)).clamp(28.0, 120.0);
-            let edge = self.settings.favorite_btn_size * self.scale;
-            self.settings.favorite_btn_x_ratio =
-                ((center.0 - edge / 2.0) / self.width.max(1) as f32).clamp(0.0, 1.0);
-            self.settings.favorite_btn_y_ratio =
-                ((center.1 - edge / 2.0) / self.height.max(1) as f32).clamp(0.0, 1.0);
-            self.settings.favorite_btn_x = (center.0 - edge / 2.0) / self.scale;
-            self.settings.favorite_btn_y = (center.1 - edge / 2.0) / self.scale;
-            self.save_settings();
-            self.relayout();
-            self.log(&format!(
-                "favorite button resized size={:.0}", self.settings.favorite_btn_size));
+            // build-new 90: locked while the star animates.
+            if self.favorite_anim.is_none() {
+                self.retarget_float_zoom(0, delta);
+            }
             return;
         }
         if self.sidebar_revealed && self.layout.sidebar.contains(x as f32, y as f32) {
@@ -9483,6 +9642,7 @@ impl App {
             || self.pressed_hit != Hit::None
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
             || self.favorite_anim.is_some()
+            || self.float_zoom.is_some()
     }
 
     /// One compositor frame of the small spring animations.
@@ -9524,6 +9684,9 @@ impl App {
         {
             control = true;
             frame = true;
+        }
+        if self.float_zoom.is_some() {
+            self.tick_float_zoom();
         }
         if self.favorite_bubble && self.favorite_anim.is_some() && !self.star_anim_done() {
             self.tick_glass_bubble();
