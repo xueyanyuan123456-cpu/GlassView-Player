@@ -84,7 +84,7 @@ use windows::Win32::UI::Input::Ime::{
     ImmAssociateContext, ImmGetCompositionStringW, ImmGetContext,
     ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
     CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT,
-    GCS_COMPSTR, GCS_CURSORPOS, ISC_SHOWUICANDIDATEWINDOW,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, ISC_SHOWUICANDIDATEWINDOW,
     ISC_SHOWUICOMPOSITIONWINDOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -734,6 +734,11 @@ struct App {
     /// one is open at a time), drawn inline underlined.
     ime_comp: String,
     ime_comp_cursor: usize,
+    /// build-new 102: result chars already inserted from
+    /// GCS_RESULTSTR; an echoing WM_IME_CHAR/WM_CHAR for the
+    /// same chars within 500ms is swallowed (no double commit).
+    ime_swallow: String,
+    ime_swallow_at: Option<Instant>,
     search_backup: Option<Vec<PlaylistItem>>,
     panel_search: std::cell::RefCell<Option<Panel>>,
     /// build-new 58: playlist is m3u live channels (read-only:
@@ -1515,6 +1520,8 @@ impl App {
             search_text: String::new(),
             ime_comp: String::new(),
             ime_comp_cursor: 0,
+            ime_swallow: String::new(),
+            ime_swallow_at: None,
             search_backup: None,
             panel_search: std::cell::RefCell::new(panel_search),
             live_mode: false,
@@ -2535,15 +2542,87 @@ impl App {
         }
     }
 
+    /// build-new 102: read GCS_RESULTSTR (committed text) from
+    /// the IME context of `hwnd`; empty when none.
+    fn read_ime_result(&self, hwnd: HWND) -> String {
+        unsafe {
+            let mut source = hwnd;
+            let mut himc = ImmGetContext(hwnd);
+            if himc.is_invalid() && hwnd != self.hwnd {
+                source = self.hwnd;
+                himc = ImmGetContext(self.hwnd);
+            }
+            if himc.is_invalid() {
+                return String::new();
+            }
+            let bytes = ImmGetCompositionStringW(
+                himc, GCS_RESULTSTR, None, 0);
+            let mut out = String::new();
+            if bytes > 0 {
+                let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+                let got = ImmGetCompositionStringW(
+                    himc, GCS_RESULTSTR,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    bytes as u32);
+                if got > 0 {
+                    buf.truncate((got as usize).div_ceil(2));
+                    out = String::from_utf16_lossy(&buf);
+                }
+            }
+            let _ = ImmReleaseContext(source, himc);
+            out
+        }
+    }
+
+    /// Insert committed IME text into whichever capsule is
+    /// open, and arm the echo swallow for the same chars.
+    fn commit_ime_result(&mut self, result: &str) {
+        let text: String = result.chars()
+            .filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        self.ime_swallow = text.clone();
+        self.ime_swallow_at = Some(Instant::now());
+        for ch in text.chars() {
+            if self.name_open {
+                self.name_char(ch);
+            } else if self.search_open {
+                self.search_char(ch);
+            }
+        }
+    }
+
+    /// True when `ch` is the echo of a just-committed result
+    /// char (consumed once, 500ms window so a later legit
+    /// keystroke of the same char is never eaten).
+    pub(super) fn ime_echo_swallowed(&mut self, ch: char) -> bool {
+        let fresh = self.ime_swallow_at
+            .map(|at| at.elapsed().as_millis() < 500)
+            .unwrap_or(false);
+        if !fresh {
+            self.ime_swallow.clear();
+            self.ime_swallow_at = None;
+            return false;
+        }
+        if self.ime_swallow.starts_with(ch) {
+            self.ime_swallow.remove(0);
+            if self.ime_swallow.is_empty() {
+                self.ime_swallow_at = None;
+            }
+            return true;
+        }
+        false
+    }
+
     /// build-new 101: inline composition. The composition
     /// string is read and drawn inside the capsule; the
-    /// system floating composition box is suppressed via
-    /// ISC_SHOWUICOMPOSITIONWINDOW, while the candidate
-    /// window stays system-drawn beside the capsule.
-    /// Commit still flows through DefWindowProcW ->
-    /// WM_IME_CHAR -> WM_CHAR exactly as in 99/100 (the
-    /// result string is never inserted here, so nothing
-    /// double-commits), and composition keys (Esc,
+    /// system floating composition box is suppressed by
+    /// handling composition here (build-new 102), while the
+    /// candidate window stays system-drawn beside the
+    /// capsule. Commit is inserted from GCS_RESULTSTR with
+    /// an echo swallow against WM_IME_CHAR/WM_CHAR, and
+    /// composition keys (Esc,
     /// Backspace, arrows, Enter) are consumed by the IME as
     /// VK_PROCESSKEY, never reaching the capsule's own
     /// close/create handling.
@@ -2562,25 +2641,46 @@ impl App {
                         LPARAM(flags as isize))
                 }
             }
+            // build-new 102: START/COMPOSITION/END are handled
+            // here and NOT passed to DefWindowProcW: its default
+            // handling draws the system composition floating
+            // box, and Microsoft Pinyin (TSF compat layer)
+            // ignores the ISC_SHOWUICOMPOSITIONWINDOW flag
+            // cleared in SETCONTEXT, so 101 showed both the
+            // inline composition and the system box. The
+            // candidate window still comes from WM_IME_NOTIFY
+            // via DefWindowProcW below.
             WM_IME_STARTCOMPOSITION => {
                 self.clear_ime_comp();
-                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
                 self.refresh_input_capsule();
-                r
+                LRESULT(0)
             }
             WM_IME_COMPOSITION => {
+                // Result first, then the (possibly new/empty)
+                // composition string: one message can carry both.
+                if lparam.0 as u32 & GCS_RESULTSTR.0 != 0 {
+                    let result = self.read_ime_result(hwnd);
+                    self.commit_ime_result(&result);
+                }
                 self.read_ime_comp(hwnd);
-                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
                 // Candidate window follows the inline caret
                 // on every composition change.
                 self.refresh_input_capsule();
-                r
+                LRESULT(0)
             }
             WM_IME_ENDCOMPOSITION => {
-                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
                 self.clear_ime_comp();
                 self.refresh_input_capsule();
-                r
+                LRESULT(0)
+            }
+            // Echo of a result we already inserted: swallow so
+            // the char never commits twice. A non-echo
+            // WM_IME_CHAR still goes to DefWindowProcW and
+            // becomes WM_CHAR as before (no lost text).
+            WM_IME_CHAR if char::from_u32(wparam.0 as u32)
+                .map(|ch| self.ime_echo_swallowed(ch))
+                .unwrap_or(false) => {
+                LRESULT(0)
             }
             // Defensive: an Esc delivered as WM_IME_CHAR while
             // composing must cancel composition only, never
@@ -10611,7 +10711,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             match msg {
                 WM_CHAR => {
-                    app.name_char(char::from_u32(wparam.0 as u32).unwrap_or('\0'));
+                    let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
+                    if !app.ime_echo_swallowed(ch) {
+                        app.name_char(ch);
+                    }
                     return LRESULT(0);
                 }
                 // Keys act through WM_CHAR (Enter/Esc/Backspace).
@@ -11021,7 +11124,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_CHAR if app.search_open => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                app.search_char(ch);
+                if !app.ime_echo_swallowed(ch) {
+                    app.search_char(ch);
+                }
             }
             LRESULT(0)
         }
@@ -11155,7 +11260,10 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             match msg {
                 WM_CHAR => {
-                    app.name_char(char::from_u32(wparam.0 as u32).unwrap_or('\0'));
+                    let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
+                    if !app.ime_echo_swallowed(ch) {
+                        app.name_char(ch);
+                    }
                     return LRESULT(0);
                 }
                 WM_KEYDOWN | WM_MBUTTONDOWN => return LRESULT(0),
