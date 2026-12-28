@@ -332,6 +332,19 @@ impl PopupAnim {
     }
 }
 
+/// build-new 108: one hover-glass block state shared by menu
+/// rows, menu favorites page, settings and its sub-pages.
+#[derive(Clone, Copy)]
+struct HoverGlass {
+    kind: PopupKind,
+    row: Option<usize>,
+    from: ui::Rect,
+    to: ui::Rect,
+    started: Instant,
+    a_from: f32,
+    a_to: f32,
+}
+
 struct PopupWindow {
     hwnd: HWND,
     _target: IDCompositionTarget,
@@ -347,6 +360,9 @@ struct PopupWindow {
     /// refraction resamples instead of riding frozen.
     knobs: std::cell::RefCell<Option<Panel>>,
     scroll_thumb: std::cell::RefCell<Option<Panel>>,
+    /// build-new 108: hover glass layer between base and
+    /// content (menu + settings), row-sized, moved by offset.
+    hover: std::cell::RefCell<Option<Panel>>,
 }
 
 /// build-new 77: observed-property cache. Hot properties are
@@ -531,10 +547,8 @@ struct App {
     /// hosted from settings page 3) + its wheel scroll.
     menu_page: u8,
     menu_fav_scroll: f32,
-    /// Menu hover glass slide: (from_y, to_y, started, fade
-    /// from, fade to) in panel-local px; spring-tick driven.
-    menu_hover_anim: Option<(f32, f32, Instant, f32, f32)>,
-    menu_hover_y: f32,
+    /// build-new 108: hover glass block (all popups share).
+    hover_glass: Option<HoverGlass>,
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -1464,8 +1478,7 @@ impl App {
             menu_anchor: (0.0, 0.0),
             menu_page: 0,
             menu_fav_scroll: 0.0,
-            menu_hover_anim: None,
-            menu_hover_y: 0.0,
+            hover_glass: None,
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
             slider_drag: None,
@@ -2338,10 +2351,13 @@ impl App {
         // so the capture is the whole panel, and never let the
         // name capsule consume the arm first.
         if glass.any_capture_armed() {
-            // Hide the row layer or it would double-draw over
-            // the captured full panel; the next normal redraw
-            // (morph land / page settle / reopen) restores it.
-            self.set_settings_layers_visible(false);
+            // build-new 108: dust capture/live is offscreen, so
+            // layers stay visible (hiding them blanked options
+            // at assemble land / dissolve start). Only morph
+            // content capture hides: its shader replays rows.
+            if glass.content_capture_armed() {
+                self.set_settings_layers_visible(false);
+            }
             glass.draw_settings(&popup.panel, local, r, &self.snapshot());
             return;
         }
@@ -2435,8 +2451,29 @@ impl App {
                 panel.set_visible(visible
                     && self.settings_thumb_geom(self.settings_scroll_now()).is_some());
             }
+            if !visible {
+                if let Some(panel) = popup.hover.borrow().as_ref() {
+                    panel.set_visible(false);
+                }
+            }
         }
         self.commit_dcomp("settings layers visible");
+    }
+
+    /// build-new 108: menu split layers visibility (page
+    /// slide / morph capture own the base panel then).
+    fn set_menu_layers_visible(&self, visible: bool) {
+        if let Some(popup) = &self.menu_popup {
+            if let Some(panel) = popup.content.borrow().as_ref() {
+                panel.set_visible(visible);
+            }
+            if !visible {
+                if let Some(panel) = popup.hover.borrow().as_ref() {
+                    panel.set_visible(false);
+                }
+            }
+        }
+        self.commit_dcomp("menu layers visible");
     }
 
     // ---- build-new 105: F6 tuning panel ----
@@ -2533,7 +2570,9 @@ impl App {
         let r = self.popup_rect(PopupKind::Tuning);
         let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
         if glass.any_capture_armed() {
-            self.set_tuning_layers_visible(false);
+            if glass.content_capture_armed() {
+                self.set_tuning_layers_visible(false);
+            }
             glass.draw_tuning(&popup.panel, local, r, &self.snapshot());
             return;
         }
@@ -4677,6 +4716,20 @@ impl App {
         // enter/exit/page-fallback motion carries them), with
         // the scrollbar thumb above it. Creation failure just
         // leaves the old single-panel draw in place.
+        // build-new 108: hover glass layer first (z: base <
+        // hover < content text < knobs < thumb).
+        let hover = if matches!(kind, PopupKind::Menu | PopupKind::Settings) {
+            let h = glass::create_panel(
+                &self.dcomp_device, &self.factory, &self.device,
+                &panel.visual, ui::Rect::new(8.0 * self.scale, 8.0 * self.scale,
+                    (home.w - 16.0 * self.scale).max(2.0), 36.0 * self.scale),
+                "hover-glass", self.paths.logs.join("app.log"),
+            ).map_err(|e| self.log(&format!("hover layer failed: {e}"))).ok();
+            if let Some(panel) = &h {
+                panel.set_visible(false);
+            }
+            h
+        } else { None };
         let (content, knobs, scroll_thumb) = if matches!(kind, PopupKind::Settings | PopupKind::Tuning) {
             let viewport = settings_content_rect(home, self.scale);
             let over = sidebar_overscan(self.scale);
@@ -4716,6 +4769,18 @@ impl App {
                 panel.set_visible(false);
             }
             (content, knobs, scroll_thumb)
+        } else if kind == PopupKind::Menu {
+            // build-new 108: menu text layer above hover glass.
+            let content = glass::create_panel(
+                &self.dcomp_device, &self.factory, &self.device,
+                &panel.visual, home, "menu-content",
+                self.paths.logs.join("app.log"),
+            ).map_err(|e| self.log(&format!("menu content layer failed: {e}"))).ok();
+            if let Some(panel) = &content {
+                panel.set_offset(0.0, 0.0);
+                panel.set_visible(true);
+            }
+            (content, None, None)
         } else {
             (None, None, None)
         };
@@ -4726,6 +4791,7 @@ impl App {
             content: std::cell::RefCell::new(content),
             knobs: std::cell::RefCell::new(knobs),
             scroll_thumb: std::cell::RefCell::new(scroll_thumb),
+            hover: std::cell::RefCell::new(hover),
         });
         true
     }
@@ -5027,21 +5093,13 @@ impl App {
         }
         self.popup_anims[kind.index()] = None;
         if self.popup_open() == Some(kind) {
-            // build-new 107: dust capture hid the content/knob
-            // layers and the backdrop tick then repainted only
-            // the glass base, so options flashed blank at the
-            // handoff. Restore every layer in one redraw BEFORE
-            // pinning opacity, same reveal commit. Morph land
-            // already drew the real panel; skip it there.
+            // build-new 108: layers were never hidden for the
+            // offscreen capture and ride the base opacity
+            // crossfade, so landing only pins opacity in this
+            // same commit; no redraw, no blank frame.
             if self.morph.is_none() {
                 self.dust_live = None;
                 if let Some(glass) = &self.glass { glass.end_live(); }
-                match kind {
-                    PopupKind::Settings => self.redraw_settings(),
-                    PopupKind::Tuning => self.redraw_tuning(),
-                    PopupKind::Menu => self.redraw_menu(),
-                    PopupKind::Stats => {}
-                }
             }
             // Crossfade was scheduled at assemble start and is
             // complete by this deadline; just pin exact final
@@ -5305,15 +5363,10 @@ impl App {
             let surface = live.surface;
             self.dust_live = None;
             if let Some(glass) = &self.glass { glass.end_live(); }
-            // build-new 107: live capture hid the split layers;
-            // restore them now instead of leaving a base-only
-            // panel for the backdrop tick to flash blank.
-            match surface {
-                DustSurface::Settings => self.redraw_settings(),
-                DustSurface::Tuning => self.redraw_tuning(),
-                DustSurface::Menu => self.redraw_menu(),
-                _ => {}
-            }
+            // build-new 108: capture never hid the layers, so
+            // expiry needs no restore redraw (that redraw was
+            // itself a visible jump).
+            let _ = surface;
             return;
         }
         if live.last.elapsed() < std::time::Duration::from_millis(12) {
@@ -5506,6 +5559,9 @@ impl App {
             return;
         }
         self.closing_popup = Some(kind);
+        if matches!(self.hover_glass, Some(a) if a.kind == kind) {
+            self.hover_glass = None;
+        }
         // build-new 50: popup close force-releases capture
         // and drops any half-finished drag (gear-stick fix).
         self.cancel_pointer_drag("popup close", CaptureOwner::Popup(kind));
@@ -5521,7 +5577,7 @@ impl App {
             if self.name_host == PopupKind::Menu {
                 self.end_name_input();
             }
-            self.menu_hover_anim = None;
+            self.hover_glass = None;
         }
         if kind == PopupKind::Tuning {
             // Closing mid-drag must not lose the value.
@@ -5568,7 +5624,7 @@ impl App {
                 if GetCapture() == popup.hwnd {
                     let _ = ReleaseCapture();
                 }
-                if !animated && !morphing {
+                if !animated && !morphing && !dusted {
                     let _ = ShowWindow(popup.hwnd, SW_HIDE);
                 }
                 let _ = SetFocus(Some(self.hwnd));
@@ -5605,6 +5661,32 @@ impl App {
                 to_opacity: 0.0,
             });
             self.commit_dcomp("popup close");
+            self.arm_popup_exit_timer();
+        } else if dusted {
+            // build-new 108: panel stays complete under the
+            // particle layer and crossfades out over the
+            // handoff window instead of vanishing before the
+            // first particle frame (close flash). Exit timer
+            // hides the HWND at the dust deadline.
+            self.set_popup_click_through(kind, true);
+            let duration_ms = ((self.dust_duration_s() * 1000.0).round() as u32).max(1);
+            if let Some(popup) = self.popup_ref(kind) {
+                let log = self.paths.logs.join("app.log");
+                glass::animate(&self.dcomp_device, &popup.panel.visual,
+                    AnimProp::Opacity, 1.0, 0.0,
+                    crate::tuning::get().dust_handoff_ms as u32, &log);
+            }
+            self.popup_anims[kind.index()] = Some(PopupAnim {
+                exiting: true,
+                assembling: false,
+                started: Instant::now(),
+                duration_ms,
+                from_offset_y: 0.0,
+                from_opacity: 1.0,
+                to_offset_y: 0.0,
+                to_opacity: 0.0,
+            });
+            self.commit_dcomp("popup dust close crossfade");
             self.arm_popup_exit_timer();
         } else {
             self.popup_anims[kind.index()] = None;
@@ -5644,7 +5726,7 @@ impl App {
         self.menu_anchor = (x as f32, y as f32);
         self.menu_page = 0;
         self.menu_fav_scroll = 0.0;
-        self.menu_hover_anim = None;
+        self.hover_glass = None;
         self.hover = Hit::None;
         let morph = self.try_morph_open(PopupKind::Menu, rect);
         match morph.then_some(3.0).or_else(|| self.try_dust_assemble(PopupKind::Menu, rect)) {
@@ -5670,7 +5752,33 @@ impl App {
             (&self.glass, &self.menu_popup, self.menu_rect)
         {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-            glass.draw_menu(&popup.panel, local, rect, &self.snapshot());
+            // build-new 108: layered like settings (base <
+            // hover glass < content text). Capture paths and
+            // page-slide frames collapse to the full draw;
+            // morph content capture hides the split layers.
+            if glass.any_capture_armed() || self.page_anim.is_some()
+                || popup.content.borrow().is_none() {
+                if glass.content_capture_armed() {
+                    if let Some(panel) = popup.content.borrow().as_ref() {
+                        panel.set_visible(false);
+                    }
+                    if let Some(panel) = popup.hover.borrow().as_ref() {
+                        panel.set_visible(false);
+                    }
+                }
+                glass.draw_menu(&popup.panel, local, rect, &self.snapshot());
+                return;
+            }
+            let snap = self.snapshot();
+            glass.draw_menu_base(&popup.panel, local, rect, &snap);
+            if let Some(panel) = popup.content.borrow_mut().as_mut() {
+                let _ = panel.resize(local);
+                panel.set_offset(0.0, 0.0);
+                glass.draw_menu_content(panel, local, rect, &snap);
+                panel.set_visible(true);
+            }
+            self.redraw_hover_glass(PopupKind::Menu);
+            self.commit_dcomp("menu layers");
         }
     }
 
@@ -6348,8 +6456,10 @@ impl App {
             can_locate: !self.live_mode && self.current_file.is_some(),
             menu_page: if self.menu_rect.is_some() { self.menu_page } else { 0 },
             menu_fav_scroll: self.menu_fav_scroll,
-            menu_hover_y: self.menu_hover_present().0,
-            menu_hover_alpha: self.menu_hover_present().1,
+            menu_hover_y: self.hover_glass_present(PopupKind::Menu)
+                .filter(|_| self.menu_page == 0).map(|(r, _)| r.y),
+            menu_hover_alpha: self.hover_glass_present(PopupKind::Menu)
+                .map(|(_, a)| a).unwrap_or(0.0),
             scale: self.scale,
             maximized: self.is_maximized(),
             subtitle_enabled: self.settings.subtitle_enabled,
@@ -6491,16 +6601,20 @@ impl App {
         if self.settings_scroll_anim.is_none()
             && !self.popup_assembling(PopupKind::Settings) {
             self.redraw_settings_base_only();
+            self.redraw_hover_glass(PopupKind::Settings);
         }
         if self.tuning_scroll_anim.is_none()
             && !self.popup_assembling(PopupKind::Tuning) {
             self.redraw_tuning_base_only();
         }
         self.redraw_stats();
-        if !self.popup_assembling(PopupKind::Menu) {
+        if !self.popup_assembling(PopupKind::Menu) && self.page_anim.is_none() {
             if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
                 let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-                glass.draw_menu(&popup.panel, local, rect, &snap);
+                // build-new 108: base only; content text and
+                // hover glass are their own layers above.
+                glass.draw_menu_base(&popup.panel, local, rect, &snap);
+                self.redraw_hover_glass(PopupKind::Menu);
             }
         }
     }
@@ -8468,55 +8582,124 @@ impl App {
         self.redraw_ui();
     }
 
-    /// build-new 107: presented menu hover glass block
-    /// (top y panel-local, fade). Slides between rows with
-    /// the shared ease-out; fades in/out at the edges.
-    fn menu_hover_present(&self) -> (Option<f32>, f32) {
-        if self.menu_page != 0 || self.menu_rect.is_none() {
-            return (None, 0.0);
+    /// build-new 108: presented hover glass rect + alpha for
+    /// one popup host. Slides between rows ease-out, fades at
+    /// the edges; the layer itself is moved by DComp offset
+    /// and repainted small per frame (never whole-panel).
+    fn hover_glass_present(&self, kind: PopupKind) -> Option<(ui::Rect, f32)> {
+        let a = self.hover_glass.filter(|a| a.kind == kind)?;
+        let p = (a.started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - p).powi(3);
+        let alpha = a.a_from + (a.a_to - a.a_from) * e;
+        if alpha <= 0.01 && p >= 1.0 {
+            return None;
         }
-        match self.menu_hover_anim {
-            Some((from, to, at, a_from, a_to)) => {
-                let p = (at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
-                let e = 1.0 - (1.0 - p).powi(3);
-                let alpha = a_from + (a_to - a_from) * e;
-                if alpha <= 0.01 && p >= 1.0 {
-                    (None, 0.0)
-                } else {
-                    (Some(from + (to - from) * e), alpha)
-                }
-            }
-            None => (None, 0.0),
-        }
+        let lerp = |x: f32, y: f32| x + (y - x) * e;
+        Some((ui::Rect::new(
+            lerp(a.from.x, a.to.x), lerp(a.from.y, a.to.y),
+            lerp(a.from.w, a.to.w), lerp(a.from.h, a.to.h)), alpha))
     }
 
-    fn menu_hover_animating(&self) -> bool {
-        matches!(self.menu_hover_anim, Some((_, _, at, _, _))
-            if at.elapsed().as_secs_f32() < 0.18)
+    fn hover_glass_animating(&self) -> bool {
+        matches!(self.hover_glass, Some(a)
+            if a.started.elapsed().as_secs_f32() < 0.18)
     }
 
-    /// Retarget the hover glass block to a menu row (None =
-    /// fade out in place). Disabled rows get no block.
-    fn set_menu_hover(&mut self, row: Option<usize>) {
+    /// Row rect (panel-local) the hover block targets.
+    fn hover_row_rect(&self, kind: PopupKind, row: usize) -> Option<ui::Rect> {
         let s = ui::sane_scale(self.scale);
-        let (cur_y, cur_a) = self.menu_hover_present();
-        let from_y = cur_y.unwrap_or(self.menu_hover_y);
-        match row {
-            Some(i) if !(i == 2 && (self.live_mode || self.current_file.is_none())) => {
-                let to_y = ui::MENU_PAD * s + i as f32 * ui::MENU_ITEM_H * s + 2.0 * s;
-                self.menu_hover_y = to_y;
-                self.menu_hover_anim = Some((from_y, to_y, Instant::now(), cur_a, 1.0));
+        match kind {
+            PopupKind::Menu if self.menu_page == 0 => {
+                if row == 2 && (self.live_mode || self.current_file.is_none()) {
+                    return None;
+                }
+                let w = self.popup_rect(kind).w;
+                Some(ui::Rect::new(8.0 * s,
+                    ui::MENU_PAD * s + row as f32 * ui::MENU_ITEM_H * s + 2.0 * s,
+                    w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s))
             }
-            _ => {
+            PopupKind::Menu => {
+                let panel = ui::Rect::new(0.0, 0.0,
+                    self.popup_rect(kind).w, self.popup_rect(kind).h);
+                let view = ui::settings_scrolled(panel, self.menu_fav_scroll);
+                Some(ui::settings_row_rect(view, row, s))
+            }
+            PopupKind::Settings => {
+                let panel = ui::Rect::new(0.0, 0.0,
+                    self.popup_rect(kind).w, self.popup_rect(kind).h);
+                Some(ui::settings_row_rect(self.settings_view(panel), row, s))
+            }
+            _ => None,
+        }
+    }
+
+    /// Retarget the shared hover glass block (None = fade out
+    /// in place). One block total: popups are mutually
+    /// exclusive, so menu/settings/sub-pages share it.
+    fn set_hover_glass(&mut self, kind: PopupKind, row: Option<usize>) {
+        let cur = self.hover_glass_present(kind);
+        let (from, cur_a) = match cur {
+            Some((r, a)) => (r, a),
+            None => (row.and_then(|i| self.hover_row_rect(kind, i))
+                .unwrap_or(ui::Rect::new(0.0, 0.0, 1.0, 1.0)), 0.0),
+        };
+        match row.and_then(|i| self.hover_row_rect(kind, i).map(|r| (i, r))) {
+            Some((i, to)) => {
+                self.hover_glass = Some(HoverGlass {
+                    kind, row: Some(i), from, to,
+                    started: Instant::now(), a_from: cur_a, a_to: 1.0,
+                });
+            }
+            None => {
                 if cur_a <= 0.01 {
-                    self.menu_hover_anim = None;
+                    self.hover_glass = None;
+                    self.redraw_hover_glass(kind);
                     return;
                 }
-                self.menu_hover_anim = Some((from_y, from_y, Instant::now(), cur_a, 0.0));
+                self.hover_glass = Some(HoverGlass {
+                    kind, row: None, from, to: from,
+                    started: Instant::now(), a_from: cur_a, a_to: 0.0,
+                });
             }
         }
+        self.redraw_hover_glass(kind);
         self.ensure_spring_tick();
         self.kick_spring_tick();
+    }
+
+    /// Repaint + reposition only the hover layer (106 recipe).
+    fn redraw_hover_glass(&self, kind: PopupKind) {
+        let (Some(glass), Some(popup)) = (&self.glass, self.popup_ref(kind))
+        else { return };
+        let snap = self.snapshot();
+        let mut slot = popup.hover.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        match self.hover_glass_present(kind) {
+            Some((row, alpha)) => {
+                let _ = panel.resize(ui::Rect::new(0.0, 0.0, row.w, row.h));
+                panel.set_offset(row.x, row.y);
+                panel.set_opacity(alpha);
+                let origin = self.popup_rect(kind);
+                let client = ui::Rect::new(
+                    origin.x + row.x, origin.y + row.y, row.w, row.h);
+                glass.draw_hover_glass(panel, row, client, &snap);
+                panel.set_visible(true);
+            }
+            None => panel.set_visible(false),
+        }
+        self.commit_dcomp("hover glass");
+    }
+
+    /// Scroll moved the rows: keep the block glued to its row.
+    fn follow_hover_glass(&mut self, kind: PopupKind) {
+        let Some(mut a) = self.hover_glass.filter(|a| a.kind == kind)
+        else { return };
+        if let Some(rect) = a.row.and_then(|i| self.hover_row_rect(kind, i)) {
+            a.from = rect;
+            a.to = rect;
+            self.hover_glass = Some(a);
+            self.redraw_hover_glass(kind);
+        }
     }
 
     fn hover_level(&self) -> f32 {
@@ -8779,10 +8962,16 @@ impl App {
         if kind == PopupKind::Settings {
             self.set_settings_layers_visible(false);
         }
+        if kind == PopupKind::Menu {
+            self.set_menu_layers_visible(false);
+        }
         if let Err(e) = self.render_page_frame(&anim) {
             self.log(&format!("page: first frame failed ({e}), slide+fade fallback"));
             if kind == PopupKind::Settings {
                 self.set_settings_layers_visible(true);
+            }
+            if kind == PopupKind::Menu {
+                self.set_menu_layers_visible(true);
             }
             return false;
         }
@@ -8896,7 +9085,7 @@ impl App {
         if from == to {
             return;
         }
-        self.menu_hover_anim = None;
+        self.hover_glass = None;
         self.hover = Hit::None;
         if !self.start_page_transition(PopupKind::Menu, from, to, dir) {
             self.menu_page = to;
@@ -8913,6 +9102,7 @@ impl App {
             return;
         }
         self.stop_settings_scroll();
+        self.hover_glass = None;
         if !self.start_settings_page_transition(from, to, dir) {
             self.settings_page = to;
             self.redraw_settings();
@@ -11120,7 +11310,7 @@ impl App {
             || matches!(self.released_at, Some(at) if at.elapsed().as_secs_f32() < 0.55)
             || self.favorite_anim.is_some()
             || self.float_zoom.is_some()
-            || self.menu_hover_animating()
+            || self.hover_glass_animating()
     }
 
     /// One compositor frame of the small spring animations.
@@ -11173,8 +11363,10 @@ impl App {
             self.finish_star_anim();
             control = true;
         }
-        if self.menu_hover_animating() && self.menu_rect.is_some() {
-            self.redraw_menu();
+        if self.hover_glass_animating() {
+            if let Some(a) = self.hover_glass {
+                self.redraw_hover_glass(a.kind);
+            }
         }
         if control {
             self.redraw_control();
@@ -12192,17 +12384,22 @@ unsafe extern "system" fn popup_wnd_proc(
                 app.hover = hit;
                 match kind {
                     PopupKind::Menu => {
-                        app.set_menu_hover(match hit {
-                            Hit::MenuItem(i) => Some(i),
+                        // build-new 108: hover layer only; row
+                        // text colours refresh in content.
+                        app.set_hover_glass(PopupKind::Menu, match hit {
+                            Hit::MenuItem(i) | Hit::SettingsRow(i) => Some(i),
                             _ => None,
                         });
-                        app.redraw_menu();
                     }
-                    // Scroll animation owns the rows; hover is
-                    // stored and painted by the settle redraw.
-                    PopupKind::Settings if app.settings_scroll_anim.is_none() =>
-                        app.redraw_settings(),
-                    PopupKind::Settings => {}
+                    PopupKind::Settings => {
+                        app.set_hover_glass(PopupKind::Settings, match hit {
+                            Hit::SettingsRow(i) => Some(i),
+                            _ => None,
+                        });
+                        if app.settings_scroll_anim.is_none() {
+                            app.redraw_settings_content_only();
+                        }
+                    }
                     PopupKind::Stats => {}
                     PopupKind::Tuning => {
                         app.tuning_hover = match hit {

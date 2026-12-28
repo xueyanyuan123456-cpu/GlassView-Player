@@ -300,7 +300,11 @@ float4 PSPage(VSOut i) : SV_Target {
     float travel = fade.z;
     float old_ox = -dir * travel * prog;
     float new_ox = dir * travel * (1.0 - prog);
-    float old_op = 1.0 - mtune0.w * pc * pc;
+    // build-new 108: old page must reach exactly 0 at land
+    // (was 1-mtune0.w ghost removed by the landed redraw =
+    // return flash). Fade the remainder over the last 15%.
+    float old_op = (1.0 - mtune0.w * pc * pc)
+        * (1.0 - smoothstep(0.85, 1.0, pc));
     float new_op = mtune1.x + (1.0 - mtune1.x) * pc;
     float old_blur = content_look.z * pc;
     float new_blur = content_look.z * (1.0 - pc);

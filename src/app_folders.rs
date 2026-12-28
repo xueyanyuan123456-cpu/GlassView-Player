@@ -102,6 +102,7 @@ impl App {
         if (target - self.menu_fav_scroll).abs() > 0.01 {
             self.menu_fav_scroll = target;
             self.hover = Hit::None;
+            self.set_hover_glass(PopupKind::Menu, None);
             self.redraw_menu();
         }
     }
@@ -323,6 +324,7 @@ impl App {
             // ease formula as the DComp animation, so knob
             // and track stay glued.
             self.redraw_settings_knobs();
+            self.follow_hover_glass(PopupKind::Settings);
             self.commit_dcomp("settings knob frame");
         }
     }

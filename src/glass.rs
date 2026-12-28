@@ -359,7 +359,7 @@ enum SettingsDrawMode {
     /// their own layer redrawn per scroll frame, so the
     /// content layer must not paint them (frozen refraction
     /// under a live knob would double-draw).
-    Content { base_scroll: f32, overscan: f32, live_knobs: bool },
+    Content { base_scroll: f32, overscan: f32, live_knobs: bool, clip_top: f32 },
 }
 
 /// Slider fill fraction for one settings row (build-new 106:
@@ -420,6 +420,10 @@ pub struct GlassRenderer {
     /// end() reads the pixels back (premultiplied BGRA, panel
     /// only, transparent corners) for the particle overlay.
     capture_armed: std::cell::Cell<bool>,
+    /// build-new 108: true while a capture/live draw is in
+    /// flight (arm consumed by begin), so baked hover etc.
+    /// still paint into the offscreen panel image.
+    capture_draw_active: std::cell::Cell<bool>,
     capture_size: std::cell::Cell<Option<(u32, u32)>>,
     capture_target: std::cell::RefCell<Option<SharedTexture>>,
     captured: std::cell::RefCell<Option<(u32, u32, Vec<u8>)>>,
@@ -478,6 +482,7 @@ impl GlassRenderer {
                 content_knobs: std::cell::RefCell::new(Vec::new()),
                 suppress_knob_stroke: std::cell::Cell::new(false),
                 capture_armed: std::cell::Cell::new(false),
+                capture_draw_active: std::cell::Cell::new(false),
                 capture_size: std::cell::Cell::new(None),
                 capture_target: std::cell::RefCell::new(None),
                 captured: std::cell::RefCell::new(None),
@@ -1210,6 +1215,15 @@ impl GlassRenderer {
             || self.content_armed.get().is_some()
     }
 
+    /// build-new 108: only morph/page content captures need
+    /// the split layers hidden (the shader replays content
+    /// in the base panel). Dust capture/live draws are
+    /// offscreen; hiding layers for them blanked the options
+    /// for a frame at assemble land and dissolve start.
+    pub fn content_capture_armed(&self) -> bool {
+        self.content_armed.get().is_some()
+    }
+
     /// Width of input-bar text in the exact title_ellipsis
     /// format draw_input_bar uses, for IME caret placement.
     pub fn measure_input_text(&self, text: &str, scale: f32, max_w: f32) -> f32 {
@@ -1495,6 +1509,7 @@ impl GlassRenderer {
                 self.capture_size.set(None);
                 return false;
             }
+            self.capture_draw_active.set(true);
             live.writing = Some(slot);
             live.next = slot ^ 1;
             unsafe {
@@ -1517,6 +1532,7 @@ impl GlassRenderer {
                         self.d2d.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
                     }
                     *self.capture_target.borrow_mut() = Some(target);
+                    self.capture_draw_active.set(true);
                     return true;
                 }
                 Err(e) => {
@@ -1566,6 +1582,7 @@ impl GlassRenderer {
     }
 
     fn end(&self, panel: &Panel) {
+        self.capture_draw_active.set(false);
         if self.content_only.replace(false) {
             unsafe {
                 if let Err(e) = self.d2d.EndDraw(None, None) {
@@ -2809,7 +2826,7 @@ impl GlassRenderer {
     ) {
         self.draw_settings_inner(
             panel, rect, client, snap,
-            SettingsDrawMode::Content { base_scroll, overscan, live_knobs });
+            SettingsDrawMode::Content { base_scroll, overscan, live_knobs, clip_top: 0.0 });
     }
 
     /// build-new 106: slider knobs alone on their own layer
@@ -2862,6 +2879,32 @@ impl GlassRenderer {
         self.end(panel);
     }
 
+    /// build-new 108: hover glass block alone on its own
+    /// layer (menu rows, settings rows, sub-pages share this
+    /// one component). The layer is row-sized and rides the
+    /// base panel under the content text; the caller moves it
+    /// by DComp offset and repaints only this small block per
+    /// frame, so refraction resamples at the real position
+    /// (106 knob-layer recipe) instead of redrawing the whole
+    /// menu/settings panel. `row` is panel-local, `client`
+    /// the row rect in window px, alpha via layer opacity.
+    pub fn draw_hover_glass(
+        &self, panel: &Panel, row: Rect, client: Rect, snap: &UiSnapshot,
+    ) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let local = Rect::new(0.0, 0.0, row.w, row.h);
+        let radius = if row.h > 40.0 * s { 14.0 * s } else { 10.0 * s };
+        self.glass_panel_at(client, local, radius, s, snap.glass_opacity, 0.0, 0.0);
+        let hl = crate::tuning::get();
+        self.fill_rounded(local, radius, white(hl.hl_fill));
+        self.stroke_rounded(local, radius, white(hl.hl_stroke), 1.2 * s);
+        self.end(panel);
+    }
+
     /// Scrollbar thumb alone on its own small panel, so it can
     /// ride the same DComp offset animation as the rows.
     pub fn draw_settings_scroll_thumb(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
@@ -2893,7 +2936,7 @@ impl GlassRenderer {
     ) {
         self.draw_tuning_inner(
             panel, rect, client, snap,
-            SettingsDrawMode::Content { base_scroll, overscan, live_knobs });
+            SettingsDrawMode::Content { base_scroll, overscan, live_knobs, clip_top: 0.0 });
     }
 
     /// build-new 106: F6 panel slider knobs on their own
@@ -3162,9 +3205,9 @@ impl GlassRenderer {
         // base_scroll in buffer pixels, independent of the
         // presented scroll; the DComp offset does the rest.
         let (eff_scroll, clip) = match mode {
-            SettingsDrawMode::Content { base_scroll, overscan, .. } => (
+            SettingsDrawMode::Content { base_scroll, overscan, clip_top, .. } => (
                 header_h + base_scroll - overscan,
-                Rect::new(0.0, 0.0, rect.w,
+                Rect::new(0.0, clip_top, rect.w,
                     (rect.h - header_h - 8.0 * s).max(1.0) + overscan * 2.0),
             ),
             _ => (
@@ -3182,7 +3225,11 @@ impl GlassRenderer {
             // Fully hidden rows draw nothing (no stray knobs).
             if y + row_h <= clip.y || y >= clip.bottom() { continue; }
             let row = ui::settings_row_rect(view, i, s);
-            if snap.hover == Hit::SettingsRow(i) {
+            // build-new 108: layered content gets the live
+            // hover-glass layer under the text; the flat fill
+            // only bakes into Full draws (capture/fallback).
+            if snap.hover == Hit::SettingsRow(i)
+                && !matches!(mode, SettingsDrawMode::Content { .. }) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
             }
             // build-new 39: no hint sub-line; larger semibold
@@ -3498,6 +3545,31 @@ impl GlassRenderer {
     /// page (page 3) hosted verbatim in the menu panel: same
     /// draw, rows, create button and check mark.
     pub fn draw_menu(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.draw_menu_inner(panel, rect, client, snap, SettingsDrawMode::Full);
+    }
+
+    /// build-new 108: menu glass base only (hover layer and
+    /// content text layer ride above it, like settings 99).
+    pub fn draw_menu_base(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.draw_menu_inner(panel, rect, client, snap, SettingsDrawMode::Base);
+    }
+
+    /// build-new 108: menu text/separators only, transparent,
+    /// on the content layer above the hover glass.
+    pub fn draw_menu_content(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        let s = ui::sane_scale(snap.scale);
+        let header = ui::settings_header_h(s);
+        self.draw_menu_inner(panel, rect, client, snap,
+            SettingsDrawMode::Content {
+                base_scroll: snap.menu_fav_scroll,
+                overscan: header,
+                live_knobs: false,
+                clip_top: header,
+            });
+    }
+
+    fn draw_menu_inner(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+                       mode: SettingsDrawMode) {
         if snap.menu_page == 1 {
             let mut s = snap.clone();
             s.settings_page = 3;
@@ -3508,7 +3580,7 @@ impl GlassRenderer {
             if !matches!(s.pressed, Hit::SettingsRow(_) | Hit::SettingsClose) {
                 s.pressed = Hit::None;
             }
-            self.draw_settings_inner(panel, rect, client, &s, SettingsDrawMode::Full);
+            self.draw_settings_inner(panel, rect, client, &s, mode);
             return;
         }
         self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
@@ -3518,7 +3590,13 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(snap.scale);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
+        if !matches!(mode, SettingsDrawMode::Content { .. }) {
+            self.glass_panel(client, local, 20.0 * s, s, snap.glass_opacity);
+        }
+        if matches!(mode, SettingsDrawMode::Base) {
+            self.end(panel);
+            return;
+        }
         let fg = ink(0.92);
         let items: [(String, String); ui::MENU_ITEMS] = [
             (if snap.paused || !snap.has_file { "播放".into() } else { "暂停".into() }, String::new()),
@@ -3536,7 +3614,8 @@ impl GlassRenderer {
         // shader/material as the menu panel, so every F6 glass
         // parameter moves it) plus the shared highlight white
         // fill/stroke, sliding between rows on the spring tick.
-        if let Some(hy) = snap.menu_hover_y {
+        if let Some(hy) = snap.menu_hover_y.filter(|_|
+            matches!(mode, SettingsDrawMode::Full)) {
             let row = Rect::new(8.0 * s, hy, rect.w - 16.0 * s, ui::MENU_ITEM_H * s - 4.0 * s);
             let row_client = Rect::new(client.x + row.x, client.y + row.y, row.w, row.h);
             self.glass_panel_at(row_client, row, 10.0 * s, s, snap.glass_opacity, row.x, row.y);
