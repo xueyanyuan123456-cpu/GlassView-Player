@@ -19,6 +19,9 @@ pub(super) struct MorphRun {
     /// a dummy then; handoff shows/hides the resting search
     /// capsule instead of a popup HWND).
     pub search: bool,
+    /// Folder name input inside the settings popup: the
+    /// overlay lives on the popup's visual tree.
+    pub naming: bool,
     /// Popup rect in client pixels.
     rect: ui::Rect,
     overlay: ui::Rect,
@@ -213,6 +216,7 @@ impl App {
         let run = MorphRun {
             kind,
             search: false,
+            naming: false,
             rect,
             overlay,
             geometry: Geometry { target, pivot, has_source, target_radius: radius, scale: s },
@@ -300,6 +304,7 @@ impl App {
         let run = MorphRun {
             kind: PopupKind::Settings,
             search: true,
+            naming: false,
             rect,
             overlay,
             geometry: Geometry {
@@ -329,6 +334,98 @@ impl App {
         self.commit_dcomp("search morph mount");
         self.spawn_morph_tick(&run);
         self.log(&format!("morph: search opening={opening}"));
+        self.morph = Some(run);
+        true
+    }
+
+    /// Same liquid neck as search, from the "+" button to the
+    /// name capsule, mounted on the settings popup.
+    pub(super) fn start_name_morph(&mut self, opening: bool) -> bool {
+        if !self.glass.as_ref().map(|g| g.has_backdrop()).unwrap_or(false) {
+            return false;
+        }
+        let rect = whole(self.name_bar_client());
+        if matches!(&self.morph, Some(m) if m.naming) {
+            let Some(glass) = &self.glass else { return false };
+            glass.begin_content(rect.w as u32, rect.h as u32);
+            self.draw_name_capsule(rect);
+            let content = self.glass.as_ref().and_then(|g| g.take_content());
+            if let (Some(m), Some(content)) = (self.morph.as_mut(), content) {
+                m.content = content;
+                m.motion.retarget(opening);
+                m.retire = None;
+                m.last = Instant::now();
+            }
+            if let Some(panel) = self.name_panel.borrow().as_ref() {
+                panel.set_visible(false);
+            }
+            return true;
+        }
+        self.cancel_dust();
+        let s = self.scale;
+        let pop = self.popup_rect(PopupKind::Settings);
+        let btn = whole(ui::folders_create_button(pop, s));
+        let target = ui::Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0);
+        let pivot = ui::Rect::new(btn.x + 1.0, btn.y + 1.0, btn.w - 2.0, btn.h - 2.0);
+        let Some(glass) = &self.glass else { return false };
+        glass.begin_content(rect.w as u32, rect.h as u32);
+        self.draw_name_capsule(rect);
+        let Some(content) = self.glass.as_ref().and_then(|g| g.take_content())
+        else { return false };
+        let Some(glass) = &self.glass else { return false };
+        glass.begin_content(btn.w as u32, btn.h as u32);
+        if let Some(panel) = self.name_panel.borrow().as_ref() {
+            glass.draw_plus_icon(panel, btn.w, btn.h, s);
+        }
+        let Some(icon) = self.glass.as_ref().and_then(|g| g.take_content())
+        else { return false };
+        let margin = 64.0 * s;
+        let x0 = (target.x.min(pivot.x) - margin).floor();
+        let y0 = (target.y.min(pivot.y) - margin).floor();
+        let x1 = (target.right().max(pivot.right()) + margin).ceil();
+        let y1 = (target.bottom().max(pivot.bottom()) + margin).ceil();
+        let overlay = ui::Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let Some((visual, swap_chain)) = self.mount_morph_overlay(overlay)
+        else { return false };
+        // Popup-tree visual: offsets are popup-local.
+        unsafe {
+            let _ = visual.SetOffsetX2(overlay.x - pop.x.round());
+            let _ = visual.SetOffsetY2(overlay.y - pop.y.round());
+        }
+        let run = MorphRun {
+            kind: PopupKind::Settings,
+            search: false,
+            naming: true,
+            rect,
+            overlay,
+            geometry: Geometry {
+                target, pivot, has_source: true,
+                target_radius: target.h / 2.0, scale: s,
+            },
+            motion: Motion::new(opening, self.settings.apple_anim_duration as f32),
+            visual,
+            swap_chain,
+            content,
+            knobs: Vec::new(),
+            icon,
+            icon_size: (btn.w, btn.h),
+            last: Instant::now(),
+            hide_popup: None,
+            retire: None,
+            running: Arc::new(AtomicBool::new(true)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        if self.render_morph_frame(&run).is_err() { return false; }
+        let Some(popup) = self.popup_ref(PopupKind::Settings) else { return false };
+        if unsafe { popup._root.AddVisual(&run.visual, false, None) }.is_err() {
+            return false;
+        }
+        if let Some(panel) = self.name_panel.borrow().as_ref() {
+            panel.set_visible(false);
+        }
+        self.commit_dcomp("name morph mount");
+        self.spawn_morph_tick(&run);
+        self.log(&format!("morph: folder name opening={opening}"));
         self.morph = Some(run);
         true
     }
@@ -480,8 +577,11 @@ impl App {
             run.retire = Some(OVERLAP_FRAMES);
             let rect = run.rect;
             let search = run.search;
+            let naming = run.naming;
             self.morph = Some(run);
-            if search {
+            if naming {
+                self.show_name_resting();
+            } else if search {
                 // Resting capsule under the overlay, same frame.
                 self.show_search_resting();
             } else {
@@ -500,10 +600,16 @@ impl App {
     /// DComp commit.
     fn drop_morph(&mut self, run: MorphRun) {
         run.running.store(false, Ordering::Release);
-        unsafe { let _ = self.root_visual.RemoveVisual(&run.visual); }
+        if run.naming {
+            if let Some(popup) = self.popup_ref(PopupKind::Settings) {
+                unsafe { let _ = popup._root.RemoveVisual(&run.visual); }
+            }
+        } else {
+            unsafe { let _ = self.root_visual.RemoveVisual(&run.visual); }
+        }
         // Like iOS, the button stays absorbed while settings is open.
         let absorbed = !run.search && run.kind == PopupKind::Settings && self.settings_open;
-        if let Some(panel) = self.panel_settings_btn.as_ref().filter(|_| !absorbed) {
+        if let Some(panel) = self.panel_settings_btn.as_ref().filter(|_| !absorbed && !run.naming) {
             panel.set_visible(true);
         }
         self.commit_dcomp("morph unmount");
@@ -518,12 +624,17 @@ impl App {
 
     pub(super) fn cancel_morph(&mut self) {
         if let Some(run) = self.morph.take() {
-            let closing = !run.motion.opening() && !run.search;
+            let closing = !run.motion.opening() && !run.search && !run.naming;
+            let naming = run.naming;
             let kind = run.kind;
             if closing {
                 self.hide_morph_popup(kind);
             }
             self.drop_morph(run);
+            // Interrupted while the input is still wanted.
+            if naming && self.name_open {
+                self.show_name_resting();
+            }
         }
     }
 }

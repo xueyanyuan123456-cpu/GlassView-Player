@@ -70,7 +70,7 @@ pub const CAPSULE_H: f32 = 40.0;
 pub const WINDOW_BAR_W: f32 = 132.0;
 pub const WINDOW_BAR_H: f32 = 40.0;
 pub const SETTINGS_W: f32 = 320.0;
-pub const SETTINGS_H: f32 = 764.0; // header 48 + 13 rows * 52 + footer 40
+pub const SETTINGS_H: f32 = 816.0; // header 48 + 14 rows * 52 + footer 40
 pub const PANEL_GAP: f32 = 12.0;
 
 /// Sanitize a DPI scale factor (1.0 = 96 DPI).
@@ -276,6 +276,28 @@ pub fn control_layout(bar: Rect, scale: f32) -> ControlLayout {
 pub const GLASS_ENTRY_ROW: usize = 11;
 /// Main-page row that opens the subtitle/audio/magnifier page.
 pub const MEDIA_ENTRY_ROW: usize = 12;
+/// Main-page row that opens the favorites-folder page.
+pub const FOLDERS_ENTRY_ROW: usize = 13;
+/// Folder page: back, create, then the folders (wheel scrolls).
+pub const FOLDERS_BACK_ROW: usize = 0;
+pub const FOLDERS_CREATE_ROW: usize = 1;
+pub const FOLDERS_FIRST_ROW: usize = 2;
+pub const FOLDERS_VISIBLE: usize = SETTINGS_ROWS - FOLDERS_FIRST_ROW;
+/// Round "+" button on the create row (same as the chevrons).
+pub fn folders_create_button(settings: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    let row = settings_row_rect(settings, FOLDERS_CREATE_ROW, s);
+    let pitch = settings_row_pitch(settings, s);
+    let d = (36.0 * s).min((pitch - 6.0 * s).max(22.0 * s));
+    Rect::new(settings.right() - 24.0 * s - d, row.y + (row.h - d) / 2.0, d, d)
+}
+/// Name input capsule, just below the create row.
+pub fn folders_name_bar(settings: Rect, scale: f32) -> Rect {
+    let s = sane_scale(scale);
+    let row = settings_row_rect(settings, FOLDERS_FIRST_ROW, s);
+    Rect::new(settings.x + 12.0 * s, row.y, (settings.w - 24.0 * s).max(80.0 * s), 54.0 * s)
+}
+
 /// Rows of the media sub-page (build-new 16).
 pub const MEDIA_BACK_ROW: usize = 0;
 pub const MEDIA_SUB_TOGGLE_ROW: usize = 1;
@@ -552,7 +574,7 @@ pub const SIDEBAR_HEADER_H: f32 = 64.0;
 pub const SIDEBAR_ITEM_H: f32 = 62.0;
 pub const SETTINGS_HEADER_H: f32 = 48.0;
 pub const SETTINGS_ROW_H: f32 = 52.0;
-pub const SETTINGS_ROWS: usize = 13; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass entry, media entry
+pub const SETTINGS_ROWS: usize = 14; // hold speed, seek, amf_frc, sort, thumb size, filename, file size, playback mode, wheel distance, start fullscreen, ui hide seconds, glass entry, media entry, favorites folders
 
 pub fn sidebar_header_h(scale: f32) -> f32 {
     SIDEBAR_HEADER_H * sane_scale(scale)

@@ -64,9 +64,19 @@ impl PortablePaths {
         }
     }
 
-    /// Favorites list: data/favorites.txt, one path per line.
-    pub fn favorites_file(&self) -> PathBuf {
-        self.root.join("data").join("favorites.txt")
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    /// One favorites folder: data/<name>.txt, one path per line.
+    /// An unsafe name (hand-edited settings) falls back.
+    pub fn favorites_file(&self, name: &str) -> PathBuf {
+        let name = if crate::favorites::valid_folder_name(name) {
+            name
+        } else {
+            crate::favorites::DEFAULT_FOLDER
+        };
+        self.data_dir().join(format!("{name}.txt"))
     }
 
     pub fn settings_file(&self) -> PathBuf {

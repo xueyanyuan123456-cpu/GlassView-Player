@@ -98,6 +98,50 @@ impl FavoritesStore {
     }
 }
 
+/// Multiple favorites folders: each one is `data/<name>.txt`.
+pub const DEFAULT_FOLDER: &str = "favorites";
+pub const FOLDER_NAME_MAX: usize = 24;
+
+/// A name that is safe as a Windows file stem.
+pub fn valid_folder_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.chars().count() > FOLDER_NAME_MAX
+        || name != name.trim()
+        || name.ends_with('.')
+        || name.starts_with('.')
+        || name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    !device
+}
+
+/// The default folder first, then the other `*.txt` stems.
+pub fn list_folders(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.extension()?.eq_ignore_ascii_case("txt") {
+                return None;
+            }
+            let name = p.file_stem()?.to_str()?.to_string();
+            (!name.eq_ignore_ascii_case(DEFAULT_FOLDER)).then_some(name)
+        })
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.insert(0, DEFAULT_FOLDER.to_string());
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +157,21 @@ mod tests {
         assert_eq!(s.count(), 1);
         assert!(!s.toggle(Path::new(r"D:\Videos\A.mp4")));
         assert_eq!(s.count(), 0);
+    }
+
+    #[test]
+    fn folder_names_and_listing() {
+        for bad in ["", " a", "a.", ".a", "a/b", "a:b", "CON", "com1.x"] {
+            assert!(!valid_folder_name(bad), "{bad}");
+        }
+        assert!(valid_folder_name("动画 合集"));
+        let dir = std::env::temp_dir().join(format!("gv-folders-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("b.txt"), "").unwrap();
+        std::fs::write(dir.join("A.txt"), "").unwrap();
+        std::fs::write(dir.join("x.txt.tmp1"), "").unwrap();
+        assert_eq!(list_folders(&dir), ["favorites", "A", "b"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

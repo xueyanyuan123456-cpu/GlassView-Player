@@ -252,6 +252,8 @@ pub struct Settings {
     pub magnifier_zoom: f64,
     /// Keep sidebar thumbnails on disk (data/cache/thumbs).
     pub thumb_disk_cache: bool,
+    /// Selected favorites folder (data/<name>.txt).
+    pub favorites_name: String,
     /// Seconds of video the player may buffer ahead in RAM.
     pub cache_secs: f64,
     /// Thumbnail disk cache budget in MB (100-500).
@@ -314,6 +316,7 @@ impl Default for Settings {
             magnifier_size: 360.0,
             magnifier_zoom: 2.0,
             thumb_disk_cache: true,
+            favorites_name: crate::favorites::DEFAULT_FOLDER.to_string(),
             cache_secs: 60.0,
             thumb_cache_mb: 500.0,
             letterbox_color: "#000000".to_string(),

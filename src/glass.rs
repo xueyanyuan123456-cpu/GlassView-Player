@@ -149,6 +149,10 @@ pub struct UiSnapshot<'a> {
     /// 0 = main settings, 1 = glass sub-page.
     pub settings_page: u8,
     pub thumb_disk_cache: bool,
+    pub favorites_name: &'a str,
+    pub fav_folders: &'a [String],
+    pub fav_scroll: usize,
+    pub folder_error: &'a str,
     pub cache_secs: f64,
     pub thumb_cache_mb: f64,
     pub live_rewind_gb: f64,
@@ -1869,7 +1873,7 @@ impl GlassRenderer {
         let _ = local;
         let fg = ink(0.92);
         self.text_shadowed(
-            if snap.favorites_mode { "收藏夹" } else if snap.folder_name.is_empty() { "当前文件夹" } else { &snap.folder_name },
+            if snap.favorites_mode { snap.favorites_name } else if snap.folder_name.is_empty() { "当前文件夹" } else { &snap.folder_name },
             Rect::new(18.0 * s, 8.0 * s, sidebar.w - 282.0 * s, 28.0 * s),
             &fmt.title_ellipsis,
             fg,
@@ -2176,6 +2180,12 @@ impl GlassRenderer {
     /// keeps only icon/text, exactly like menu/settings.
     pub fn draw_search_bar(&self, panel: &Panel, client: Rect,
                            text: &str, scale: f32, glass_opacity: f64) {
+        self.draw_input_bar(panel, client, text, scale, glass_opacity, "搜索", true);
+    }
+
+    /// Search capsule body, also used for the folder name input.
+    pub fn draw_input_bar(&self, panel: &Panel, client: Rect, text: &str, scale: f32,
+                          glass_opacity: f64, placeholder: &str, magnifier: bool) {
         if !self.begin(panel) { return; }
         let Some(fmt) = self.formats(scale) else { return };
         let s = ui::sane_scale(scale);
@@ -2184,12 +2194,15 @@ impl GlassRenderer {
         self.glass_panel(client, local, local.h / 2.0, s, glass_opacity);
         let fg = ink(0.92);
         let (cx, cy) = (30.0 * s, h / 2.0 - 1.0 * s);
-        self.stroke_rounded(Rect::new(cx - 8.0 * s, cy - 8.0 * s, 16.0 * s, 16.0 * s),
-            8.0 * s, fg, 2.6 * s);
-        self.line(cx + 5.5 * s, cy + 5.5 * s, cx + 11.5 * s, cy + 11.5 * s, fg, 3.2 * s);
-        let shown = if text.is_empty() { "搜索" } else { text };
+        if magnifier {
+            self.stroke_rounded(Rect::new(cx - 8.0 * s, cy - 8.0 * s, 16.0 * s, 16.0 * s),
+                8.0 * s, fg, 2.6 * s);
+            self.line(cx + 5.5 * s, cy + 5.5 * s, cx + 11.5 * s, cy + 11.5 * s, fg, 3.2 * s);
+        }
+        let tx = if magnifier { 56.0 * s } else { 24.0 * s };
+        let shown = if text.is_empty() { placeholder } else { text };
         let tc = if text.is_empty() { muted(0.85) } else { fg };
-        self.text(shown, Rect::new(56.0 * s, (h - 28.0 * s) / 2.0, (w - 110.0 * s).max(10.0), 28.0 * s),
+        self.text(shown, Rect::new(tx, (h - 28.0 * s) / 2.0, (w - 110.0 * s).max(10.0), 28.0 * s),
             &fmt.title_ellipsis, tc);
         // build-new 75: blinking input caret after the text
         // (before placeholder when empty), ~530ms phase;
@@ -2207,13 +2220,24 @@ impl GlassRenderer {
                         m.width
                     }).unwrap_or(0.0)
             };
-            let caret_x = (56.0 * s + tw + 2.0 * s).min(w - 44.0 * s);
+            let caret_x = (tx + tw + 2.0 * s).min(w - 44.0 * s);
             self.line(caret_x, h / 2.0 - 11.0 * s, caret_x, h / 2.0 + 11.0 * s, fg, 2.0 * s);
         }
         let (xx, xy) = (w - 24.0 * s, h / 2.0);
         let xc = muted(0.9);
         self.line(xx - 5.0 * s, xy - 5.0 * s, xx + 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);
         self.line(xx + 5.0 * s, xy - 5.0 * s, xx - 5.0 * s, xy + 5.0 * s, xc, 2.2 * s);
+        self.end(panel);
+    }
+
+    /// "+" glyph alone: morph source for the name input.
+    pub fn draw_plus_icon(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
+        if !self.begin(panel) { return; }
+        let s = ui::sane_scale(scale);
+        let fg = ink(0.92);
+        let (cx, cy, a) = (w / 2.0 - 1.0 * s, h / 2.0 - 1.0 * s, h * 0.24);
+        self.line(cx - a, cy, cx + a, cy, fg, 3.0 * s);
+        self.line(cx, cy - a, cx, cy + a, fg, 3.0 * s);
         self.end(panel);
     }
 
@@ -2625,6 +2649,7 @@ impl GlassRenderer {
             match snap.settings_page {
                 1 => "玻璃外观",
                 2 => "字幕·放大镜·缓存",
+                3 => "选择收藏夹",
                 _ => "设置",
             },
             Rect::new(20.0 * s, 6.0 * s, 220.0 * s, 36.0 * s),
@@ -2660,6 +2685,7 @@ impl GlassRenderer {
             }, "点击切换 · 中键输入"),
             ("玻璃外观", "›".to_string(), "深色底·磨砂·折射·色散"),
             ("字幕·放大镜·缓存", "›".to_string(), "轨道·放大镜·缓存"),
+            ("选择收藏夹", "›".to_string(), "多个收藏夹"),
         ];
         let pct = |v: f64| format!("{:.0}%", v * 100.0);
         let glass_rows: [(&str, String, &str); ui::GLASS_PAGE_ROWS] = [
@@ -2689,7 +2715,18 @@ impl GlassRenderer {
             ("缩略图上限", format!("{:.0}MB", snap.thumb_cache_mb), "100–500MB"),
             ("直播回看上限", format!("{:.0}GB", snap.live_rewind_gb), "2–20GB · 内存"),
         ];
+        let mut folder_rows: Vec<(&str, String, &str)> = Vec::new();
+        if snap.settings_page == 3 {
+            folder_rows.push(("返回", "‹".to_string(), ""));
+            let create = if snap.folder_error.is_empty() { "创建新收藏夹" } else { snap.folder_error };
+            folder_rows.push((create, "+".to_string(), ""));
+            for name in snap.fav_folders.iter().skip(snap.fav_scroll).take(ui::FOLDERS_VISIBLE) {
+                let selected = name.to_lowercase() == snap.favorites_name.to_lowercase();
+                folder_rows.push((name, if selected { "✓".to_string() } else { String::new() }, ""));
+            }
+        }
         let rows: &[(&str, String, &str)] = match snap.settings_page {
+            3 => &folder_rows,
             1 => &glass_rows,
             2 => &media_rows,
             _ => &main_rows,
@@ -2714,6 +2751,23 @@ impl GlassRenderer {
                 &fmt.settings_label,
                 fg,
             );
+            if snap.settings_page == 3 && i >= ui::FOLDERS_CREATE_ROW {
+                let panel_rect = Rect::new(0.0, 0.0, rect.w, rect.h);
+                if i == ui::FOLDERS_CREATE_ROW {
+                    let btn = ui::folders_create_button(panel_rect, s);
+                    let hov = snap.hover == Hit::SettingsRow(i);
+                    self.fill_rounded(btn, btn.h / 2.0, white(if hov { 0.20 } else { 0.12 }));
+                    self.stroke_rounded(btn, btn.h / 2.0, white(0.30), 1.0 * s);
+                    let (cx, cy, a) = (btn.x + btn.w / 2.0, btn.y + btn.h / 2.0, btn.h * 0.24);
+                    self.line(cx - a, cy, cx + a, cy, fg, 3.0 * s);
+                    self.line(cx, cy - a, cx, cy + a, fg, 3.0 * s);
+                } else if value == "✓" {
+                    let (cx, cy) = (rect.w - 42.0 * s, y + row_h / 2.0);
+                    self.line(cx - 7.0 * s, cy, cx - 2.0 * s, cy + 5.0 * s, accent(0.95), 3.0 * s);
+                    self.line(cx - 2.0 * s, cy + 5.0 * s, cx + 8.0 * s, cy - 6.0 * s, accent(0.95), 3.0 * s);
+                }
+                continue;
+            }
             let editing = snap.settings_edit.filter(|(pg,r,_,_)| *pg==snap.settings_page && *r==i);
             let value = if let Some((_,_,txt,_))=editing { format!("{txt}|") } else { value.clone() };
             let edit_selected = editing.map(|(_,_,_,sel)| sel).unwrap_or(false);

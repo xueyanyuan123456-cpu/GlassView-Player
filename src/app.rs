@@ -103,6 +103,8 @@ pub const BUILD_ID: &str = match option_env!("GV_BUILD_ID") {
 mod app_native;
 #[path = "app_morph.rs"]
 mod app_morph;
+#[path = "app_folders.rs"]
+mod app_folders;
 const WM_MPV_FRAME: u32 = WM_APP + 1;
 const WM_MPV_EVENT: u32 = WM_APP + 2;
 const WM_THUMB_READY: u32 = WM_APP + 3;
@@ -694,6 +696,14 @@ struct App {
     pending_top_click: Option<(Instant, i32, i32)>,
     favorites: FavoritesStore,
     favorites_mode: bool,
+    /// Folder page cache + wheel offset.
+    fav_folders: Vec<String>,
+    fav_scroll: usize,
+    /// New-folder name input (settings popup).
+    name_open: bool,
+    name_text: String,
+    name_error: &'static str,
+    name_panel: std::cell::RefCell<Option<Panel>>,
     /// build-new 74: sidebar search.
     search_open: bool,
     search_text: String,
@@ -1278,8 +1288,14 @@ impl App {
         }
         glass::append_log(&log_path, &format!(
             "favorites loaded count={} file={}",
-            FavoritesStore::load(&paths.favorites_file()).count(),
-            paths.favorites_file().display()));
+            FavoritesStore::load(&paths.favorites_file(&settings.favorites_name)).count(),
+            paths.favorites_file(&settings.favorites_name).display()));
+
+        // A selected folder that was deleted outside the app.
+        if !paths.favorites_file(&settings.favorites_name).is_file() {
+            settings.favorites_name = crate::favorites::DEFAULT_FOLDER.to_string();
+        }
+        let favorites = FavoritesStore::load(&paths.favorites_file(&settings.favorites_name));
 
         Ok(Self {
             paths: paths.clone(),
@@ -1437,8 +1453,14 @@ impl App {
             saved_style: 0,
             saved_maximized: false,
             pending_top_click: None,
-            favorites: FavoritesStore::load(&paths.favorites_file()),
+            favorites,
             favorites_mode: false,
+            fav_folders: Vec::new(),
+            fav_scroll: 0,
+            name_open: false,
+            name_text: String::new(),
+            name_error: "",
+            name_panel: Default::default(),
             search_open: false,
             search_text: String::new(),
             search_backup: None,
@@ -2134,6 +2156,7 @@ impl App {
     }
 
     fn redraw_settings(&self) {
+        self.redraw_name_resting();
         // build-new 45: while the page spring runs, PSPage owns
         // the panel pixels (240 Hz tick, latest backdrop); a
         // normal redraw (backdrop tick, hover) would stomp the
@@ -4326,6 +4349,7 @@ impl App {
             // morph/dust capture below redraws the logical page
             // (build-new 45; stale-page flash class, cf. 43).
             self.stop_page_anim(false);
+            self.end_name_input();
         }
         if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
             self.hover = Hit::None;
@@ -5062,6 +5086,10 @@ impl App {
             star_animating: self.favorite_anim.is_some(),
             favorite_bubble: self.favorite_bubble,
             favorites_mode: self.favorites_mode,
+            favorites_name: &self.settings.favorites_name,
+            fav_folders: &self.fav_folders,
+            fav_scroll: self.fav_scroll,
+            folder_error: self.name_error,
             folder_name: self.playlist.first()
                 .and_then(|i| i.path.parent().map(|p| p.to_path_buf()))
                 .or_else(|| self.current_file.as_ref()
@@ -7495,6 +7523,10 @@ impl App {
 
     /// A click on a settings row, on whichever page is showing.
     fn settings_click(&mut self, row: usize) {
+        if self.settings_page == 3 {
+            self.folders_click(row);
+            return;
+        }
         // Glass toggle knob slide (build-new 39): keep the
         // 16 ms anim timer alive while it eases.
         self.toggle_anim_until = Some(Instant::now() + std::time::Duration::from_millis(300));
@@ -7502,6 +7534,8 @@ impl App {
         if self.settings_page == 0 {
             if row == ui::GLASS_ENTRY_ROW {
                 self.goto_settings_page(1, 1.0);
+            } else if row == ui::FOLDERS_ENTRY_ROW {
+                self.open_folders_page();
             } else if row == ui::MEDIA_ENTRY_ROW {
                 self.goto_settings_page(2, 1.0);
             } else {
@@ -7687,6 +7721,7 @@ impl App {
         self.settings_open = false;
         self.stats_open = false;
         self.settings_edit = None;
+        self.end_name_input();
         for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
             self.popup_anims[kind.index()] = None;
             if let Some(popup) = self.popup_ref(kind) {
@@ -9107,7 +9142,7 @@ impl App {
         // What the star currently shows decides the intent; then
         // re-read so other instances' changes are not overwritten.
         let now = !self.favorites.contains(&file);
-        let store = self.paths.favorites_file();
+        let store = self.paths.favorites_file(&self.settings.favorites_name);
         match std::fs::read_to_string(&store) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 self.log(&format!("favorites unreadable, not saving: {e}"));
@@ -9120,7 +9155,7 @@ impl App {
         } else {
             self.favorites.remove(&file);
         }
-        if let Err(e) = self.favorites.save(&self.paths.favorites_file()) {
+        if let Err(e) = self.favorites.save(&self.paths.favorites_file(&self.settings.favorites_name)) {
             self.log(&format!("favorites save failed: {e}"));
         }
         self.log(&format!("favorite {} {} count={}", if now { "add" } else { "remove" },
@@ -10054,6 +10089,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return LRESULT(0);
     }
     if let Some(kind) = app.popup_open() {
+        if kind == PopupKind::Settings && app.name_open {
+            match msg {
+                WM_CHAR => {
+                    app.name_char(char::from_u32(wparam.0 as u32).unwrap_or('\0'));
+                    return LRESULT(0);
+                }
+                // Keys act through WM_CHAR (Enter/Esc/Backspace).
+                WM_KEYDOWN => return LRESULT(0),
+                _ => {}
+            }
+        }
         // Numeric-edit keys that land on the main window
         // (focus did not move to the popup) are forwarded to
         // the edit instead of being swallowed by the gate.
@@ -10557,6 +10603,31 @@ unsafe extern "system" fn popup_wnd_proc(
     }
     let rect = app.popup_rect(kind);
     let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+    if kind == PopupKind::Settings {
+        if msg == WM_MOUSEWHEEL && app.settings_page == 3 {
+            app.folders_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+            return LRESULT(0);
+        }
+        // While naming, the input owns keys and clicks.
+        if app.name_open {
+            match msg {
+                WM_CHAR => {
+                    app.name_char(char::from_u32(wparam.0 as u32).unwrap_or('\0'));
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN | WM_MBUTTONDOWN => return LRESULT(0),
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    let (x, y) = mouse_pos(lparam);
+                    if local.contains(x as f32, y as f32) {
+                        app.swallow_left_up = false;
+                        app.name_click(local, x as f32, y as f32);
+                        return LRESULT(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     match msg {
         // Clicking the popup must activate it and take keyboard
         // focus (was swallowed: focus stayed on the main
