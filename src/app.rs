@@ -6638,28 +6638,33 @@ impl App {
                 glass.draw_magnifier(panel, self.magnifier_rect, &snap);
             }
         }
+        // build-new 114: while a glass slide runs, the
+        // DwmFlush tick owns control/float resampling at the
+        // driven offset; this 12 ms path repainting them at
+        // its own phase is exactly the stepped refresh.
+        let control_sliding =
+            self.control_anim.map(|a| a.active()).unwrap_or(false);
+        let float_moving = self.float_zoom.is_some()
+            || matches!(self.drag_mode,
+                DragMode::FavoriteBtn | DragMode::SettingsBtn);
         // Only surfaces that are on screen: this runs per frame.
         if self.ui_visible {
-            if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
-            if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
-            if self.current_file.is_some() {
-                if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
+            if !control_sliding {
+                if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
             }
-            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
+            if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
+            if !float_moving {
+                if self.current_file.is_some() {
+                    if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
+                }
+                if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
+            }
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
-        // build-new 113: control bar sinking on hide has
-        // ui_visible=false already; keep resampling at the
-        // presented y until the animation lands, or the
-        // background travels with the bar.
-        if !self.ui_visible
-            && self.control_anim.map(|a| a.active()).unwrap_or(false) {
-            if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
-        }
-        if !self.ui_visible && self.favorite_on_screen() {
+        if !self.ui_visible && !float_moving && self.favorite_on_screen() {
             if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
         }
-        if !self.ui_visible && self.settings_btn_on_screen() {
+        if !self.ui_visible && !float_moving && self.settings_btn_on_screen() {
             if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
         }
         if !self.ui_visible && self.window_on_screen() {
@@ -6681,7 +6686,11 @@ impl App {
                 // path no longer presents merged on its own
                 // unsynchronised rhythm.
             } else {
-                if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.sidebar_presented_rect(), &snap); }
+                // build-new 114: slide tick owns the backdrop
+                // resample while the sidebar moves.
+                if !self.sidebar_anim.map(|a| a.active()).unwrap_or(false) {
+                    if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.sidebar_presented_rect(), &snap); }
+                }
                 if self.sidebar_on_screen() {
                     self.redraw_search_resting();
                     self.redraw_scroll_knob();
@@ -7286,10 +7295,14 @@ impl App {
             .unwrap_or(self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale);
         let to_y = self.layout.control_bar.y;
         if let Some(panel) = &self.panel_control {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
+            // build-new 114: offset self-driven per vsync
+            // with the glass resample (tick_glass_slide);
+            // opacity stays on the compositor.
+            panel.set_offset(self.layout.control_bar.x, from_y);
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: crate::tuning::get().anim_control_bar_ms as u32, linear: false });
+        self.ensure_spring_tick();
         self.arm_settle(crate::tuning::get().anim_control_bar_ms as u32 as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
@@ -7983,10 +7996,12 @@ impl App {
         let from_y = self.control_anim.map(|a| a.current()).unwrap_or(self.layout.control_bar.y);
         let to_y = self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale;
         if let Some(panel) = &self.panel_control {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::OffsetY, from_y, to_y, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
+            // build-new 114: offset self-driven (see show_ui).
+            panel.set_offset(self.layout.control_bar.x, from_y);
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
         }
         self.control_anim = Some(AnimState { started: Instant::now(), from: from_y, to: to_y, duration_ms: crate::tuning::get().anim_control_bar_ms as u32, linear: false });
+        self.ensure_spring_tick();
         self.arm_settle(crate::tuning::get().anim_control_bar_ms as u32 as u64 + 60);
         if let Some(panel) = &self.panel_capsule {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
@@ -8250,13 +8265,18 @@ impl App {
             .unwrap_or(if revealed { hidden_x } else { shown_x });
         let to = if revealed { shown_x } else { hidden_x };
         if let Some(root) = &self.sidebar_root {
-            glass::animate(&self.dcomp_device, root, AnimProp::OffsetX, from, to, crate::tuning::get().anim_sidebar_ms as u32, &self.paths.logs.join("app.log"));
+            // build-new 114: offset self-driven per vsync
+            // with the backdrop resample (tick_glass_slide);
+            // opacity stays on the compositor.
+            glass::set_visual_offset(root, from, self.layout.sidebar.y,
+                &self.paths.logs.join("app.log"));
             glass::animate(&self.dcomp_device, root, AnimProp::Opacity,
                 if revealed { 0.0 } else { 1.0 },
                 if revealed { 1.0 } else { 0.0 }, crate::tuning::get().anim_sidebar_ms as u32, &self.paths.logs.join("app.log"));
         }
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         self.sidebar_anim = Some(AnimState { started: Instant::now(), from, to, duration_ms: crate::tuning::get().anim_sidebar_ms as u32, linear: false });
+        self.ensure_spring_tick();
         self.arm_settle(crate::tuning::get().anim_sidebar_ms as u32 as u64 + 60);
         self.log(&format!("sidebar revealed={revealed} ({why}) enabled={}", self.settings.sidebar_visible));
     }
@@ -10352,6 +10372,8 @@ impl App {
             return;
         }
         self.fav_dragged = true;
+        // build-new 114: per-vsync resample while dragging.
+        self.ensure_spring_tick();
         let Some((gx, gy)) = self.fav_grab else { return };
         self.settings.favorite_btn_x_ratio =
             ((x as f32 - gx) / self.width.max(1) as f32).clamp(0.0, 1.0);
@@ -10394,6 +10416,8 @@ impl App {
             return;
         }
         self.fav_dragged = true;
+        // build-new 114: per-vsync resample while dragging.
+        self.ensure_spring_tick();
         let Some((gx, gy)) = self.fav_grab else { return };
         self.settings.settings_btn_x_ratio =
             ((x as f32 - gx) / self.width.max(1) as f32).clamp(0.0, 1.0);
@@ -11734,6 +11758,75 @@ impl App {
             || self.favorite_anim.is_some()
             || self.float_zoom.is_some()
             || self.hover_glass_animating()
+            || self.glass_slide_active()
+    }
+
+    /// build-new 114: sidebar slide / control rise / float
+    /// drag move glass over the video. Their offsets are
+    /// driven HERE, one DwmFlush frame at a time, and the
+    /// glass resamples at that same value in the same
+    /// commit (morph/page route). 113 let DComp animate the
+    /// offset at 240 Hz while the backdrop redraw rode the
+    /// 12 ms capture throttle: two rhythms, visible as the
+    /// background refreshing in steps behind the panel.
+    /// DComp cannot drive a custom shader uniform, so the
+    /// UI thread is the single source of truth for both.
+    fn glass_slide_active(&self) -> bool {
+        self.sidebar_anim.map(|a| a.active()).unwrap_or(false)
+            || self.control_anim.map(|a| a.active()).unwrap_or(false)
+            || matches!(self.drag_mode,
+                DragMode::FavoriteBtn | DragMode::SettingsBtn)
+    }
+
+    /// One vsync of the glass slide: set each moving
+    /// panel's offset and redraw its glass sampling at
+    /// exactly that offset, then one commit. Landing
+    /// values equal the layout rects, so settle is a no-op.
+    fn tick_glass_slide(&mut self) {
+        let mut moved = false;
+        if let Some(a) = self.sidebar_anim.filter(|a| a.active()) {
+            let x = a.current();
+            if !self.sidebar_merged_shown && self.sidebar_page_anim.is_none() {
+                if let Some(root) = &self.sidebar_root {
+                    glass::set_visual_offset(root, x, self.layout.sidebar.y,
+                        &self.paths.logs.join("app.log"));
+                }
+                if let (Some(glass), Some(panel)) =
+                    (&self.glass, &self.panel_sidebar_backdrop)
+                {
+                    let mut r = self.layout.sidebar;
+                    r.x = x;
+                    glass.draw_sidebar_backdrop(panel, r, &self.snapshot());
+                }
+                moved = true;
+            }
+        }
+        if let Some(a) = self.control_anim.filter(|a| a.active()) {
+            let y = a.current();
+            if let Some(panel) = &self.panel_control {
+                panel.set_offset(self.layout.control_bar.x, y);
+            }
+            if let (Some(glass), Some(panel)) =
+                (&self.glass, &self.panel_control)
+            {
+                let mut r = self.layout.control_bar;
+                r.y = y;
+                glass.draw_control_bar(panel, r, &self.snapshot());
+            }
+            moved = true;
+        }
+        if matches!(self.drag_mode,
+            DragMode::FavoriteBtn | DragMode::SettingsBtn)
+        {
+            // Offset already follows the pointer per move;
+            // resample here so the glass never lags a move
+            // that landed between backdrop captures.
+            self.redraw_float_buttons();
+            moved = true;
+        }
+        if moved {
+            self.commit_dcomp("glass slide frame");
+        }
     }
 
     /// One compositor frame of the small spring animations.
@@ -11791,6 +11884,9 @@ impl App {
                 self.redraw_hover_glass(a.kind);
             }
         }
+        if self.glass_slide_active() {
+            self.tick_glass_slide();
+        }
         if control {
             self.redraw_control();
             self.redraw_window_buttons();
@@ -11802,6 +11898,29 @@ impl App {
                 running.store(false, Ordering::Release);
             }
             // Final settle frame so no surface keeps a mid-spring value.
+            // build-new 114: pin slide offsets to their landed
+            // values and resample there (tick may stop a frame
+            // before the curve fully lands).
+            let just_landed = [self.sidebar_anim, self.control_anim]
+                .iter().flatten().any(|a| {
+                    a.started.elapsed().as_millis()
+                        < a.duration_ms as u128 + 100
+                });
+            if just_landed {
+                self.apply_panel_offsets();
+                if let (Some(glass), Some(panel)) =
+                    (&self.glass, &self.panel_sidebar_backdrop)
+                {
+                    if !self.sidebar_merged_shown
+                        && self.sidebar_page_anim.is_none()
+                    {
+                        glass.draw_sidebar_backdrop(
+                            panel, self.sidebar_presented_rect(),
+                            &self.snapshot());
+                    }
+                }
+                self.redraw_float_buttons();
+            }
             self.redraw_control();
             self.redraw_window_buttons();
             self.redraw_sidebar_content();
