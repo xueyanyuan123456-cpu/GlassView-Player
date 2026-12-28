@@ -3906,12 +3906,12 @@ impl App {
     /// clock. Margin overflow clips at the window edge,
     /// unlike the legacy screen-wide overlay. None = caller
     /// uses the legacy overlay window unchanged.
-    fn mount_dust_host(&mut self, rect: ui::Rect, duration: f32)
+    fn mount_dust_host(&mut self, rect: ui::Rect, duration: f32, drift_mul: f32)
         -> Option<(usize, u64)> {
         self.unmount_dust_host();
         let log = self.paths.logs.join("app.log");
         let dust = self.dust.get_or_insert_with(|| crate::dust::Dust::start(log));
-        let margin = (200.0 * self.scale) as i32;
+        let margin = (200.0 * self.scale * drift_mul.max(1.0)) as i32;
         let canvas = ((rect.w.round() as i32 + margin * 2).max(2) as u32,
                       (rect.h.round() as i32 + margin * 2).max(2) as u32);
         let (raw, epoch) = dust.create_chain(canvas.0, canvas.1)?;
@@ -3973,7 +3973,7 @@ impl App {
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let screen = (origin.x, origin.y,
                       rect.w.round() as i32, rect.h.round() as i32);
-        let host = self.mount_dust_host(rect, duration);
+        let host = self.mount_dust_host(rect, duration, drift_mul);
         let retry = if host.is_some() { Some(pixels.clone()) } else { None };
         let log = self.paths.logs.join("app.log");
         let ok = self.dust
@@ -3999,7 +3999,7 @@ impl App {
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let screen = (origin.x, origin.y,
                       rect.w.round() as i32, rect.h.round() as i32);
-        let host = self.mount_dust_host(rect, duration);
+        let host = self.mount_dust_host(rect, duration, 1.0);
         let log = self.paths.logs.join("app.log");
         let dust = self.dust
             .get_or_insert_with(|| crate::dust::Dust::start(log.clone()));
@@ -4043,7 +4043,7 @@ impl App {
         };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut origin); }
         let log = self.paths.logs.join("app.log");
-        let host = self.mount_dust_host(rect, duration);
+        let host = self.mount_dust_host(rect, duration, 1.0);
         let ok = self.dust
             .get_or_insert_with(|| crate::dust::Dust::start(log))
             .play_live(live.handles, live.published,
