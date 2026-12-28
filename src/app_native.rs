@@ -214,7 +214,8 @@ impl App {
         let (cx, cy) = (side / 2.0, side / 2.0);
         // build-new 104: pin keyframe tables in tuning.json
         // (offset channels store deltas from the resting offset).
-        let a = &crate::tuning::get().arrays;
+        let tuning = crate::tuning::get();
+        let a = &tuning.arrays;
         let (kx, ky, dx, dy): (Vec<(f32, f32)>, Vec<(f32, f32)>,
                                Vec<(f32, f32)>, Vec<(f32, f32)>) =
             if pinned {

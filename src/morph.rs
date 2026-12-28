@@ -19,7 +19,8 @@ type Pulse = [f32; 5];
 struct Pulses { kick: Pulse, lens: Pulse, blur: Pulse, field: Pulse }
 
 fn pulses(opening: bool) -> Pulses {
-    let a = &crate::tuning::get().arrays;
+    let tuning = crate::tuning::get();
+    let a = &tuning.arrays;
     if opening {
         Pulses { kick: a.morph_open_kick, lens: a.morph_open_lens,
                  blur: a.morph_open_blur, field: a.morph_open_field }

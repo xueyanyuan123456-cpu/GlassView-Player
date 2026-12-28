@@ -152,6 +152,9 @@ pub struct UiSnapshot<'a> {
     pub favorites_name: &'a str,
     pub fav_folders: &'a [String],
     pub settings_scroll: f32,
+    /// build-new 105: F6 tuning panel scroll + hover row.
+    pub tuning_scroll: f32,
+    pub tuning_hover: Option<usize>,
     /// Name input (or its morph) owns the "+" button.
     pub folder_naming: bool,
     pub folder_error: &'a str,
@@ -2775,6 +2778,138 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(scale);
         self.fill_rounded(Rect::new(0.0, 0.0, w, h), 1.5 * s, white(0.35));
+        self.end(panel);
+    }
+
+    /// build-new 105: F6 tuning panel. Same glass panel,
+    /// header, close button, row geometry, slider track/fill
+    /// and glass_knob as the settings page; rows come from
+    /// tuning::PANEL (20 sliders + reset row). Modes mirror
+    /// settings: Full for capture, Base for backdrop ticks,
+    /// Content for the overscan scroll layer.
+    pub fn draw_tuning(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.draw_tuning_inner(panel, rect, client, snap, SettingsDrawMode::Full);
+    }
+
+    pub fn draw_tuning_base(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.draw_tuning_inner(panel, rect, client, snap, SettingsDrawMode::Base);
+    }
+
+    pub fn draw_tuning_content(
+        &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+        base_scroll: f32, overscan: f32,
+    ) {
+        self.draw_tuning_inner(
+            panel, rect, client, snap,
+            SettingsDrawMode::Content { base_scroll, overscan });
+    }
+
+    fn draw_tuning_inner(
+        &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+        mode: SettingsDrawMode,
+    ) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        let Some(fmt) = self.formats(snap.scale) else { return };
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let header_h = ui::settings_header_h(s);
+        let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+        let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
+        let fg = ink(0.92);
+        if !matches!(mode, SettingsDrawMode::Content { .. }) {
+            self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
+            self.text(
+                "调试参数",
+                Rect::new(20.0 * s, 6.0 * s, 220.0 * s, 36.0 * s),
+                &fmt.title,
+                fg,
+            );
+            let close = ui::settings_close_rect(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+            if snap.hover == Hit::TuningClose || snap.pressed == Hit::TuningClose {
+                self.fill_rounded(close, close.h / 2.0, white(0.12));
+            }
+            let (cx, cy, g) = (close.x + close.w / 2.0, close.y + close.h / 2.0, 6.0 * s);
+            self.line(cx - g, cy - g, cx + g, cy + g, fg, 1.8 * s);
+            self.line(cx + g, cy - g, cx - g, cy + g, fg, 1.8 * s);
+        }
+        if matches!(mode, SettingsDrawMode::Base) {
+            self.end(panel);
+            return;
+        }
+        let panel_local = Rect::new(0.0, 0.0, rect.w, rect.h);
+        let (eff_scroll, clip) = match mode {
+            SettingsDrawMode::Content { base_scroll, overscan } => (
+                header_h + base_scroll - overscan,
+                Rect::new(0.0, 0.0, rect.w,
+                    (rect.h - header_h - 8.0 * s).max(1.0) + overscan * 2.0),
+            ),
+            _ => (
+                snap.tuning_scroll,
+                Rect::new(0.0, header_h, rect.w,
+                    (rect.h - header_h - 8.0 * s).max(1.0)),
+            ),
+        };
+        let view = ui::settings_scrolled(panel_local, eff_scroll);
+        unsafe {
+            self.d2d.PushAxisAlignedClip(&d2d_rect(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let rows = crate::tuning::PANEL.len() + 1; // + reset row
+        for i in 0..rows {
+            let y = header_h + i as f32 * row_h - eff_scroll;
+            if y + row_h <= clip.y || y >= clip.bottom() { continue; }
+            let row = ui::settings_row_rect(view, i, s);
+            if snap.tuning_hover == Some(i) {
+                self.fill_rounded(row, 14.0 * s, white(0.09));
+            }
+            if i == crate::tuning::PANEL.len() {
+                // Reset row: same value pill as settings rows.
+                self.text("恢复默认", Rect::new(24.0 * s, y, 192.0 * s, row_h),
+                    &fmt.settings_label, fg);
+                let pill_h = (32.0 * s).min((row_h - 8.0 * s).max(18.0 * s));
+                let pill = Rect::new(rect.w - 116.0 * s, y + (row_h - pill_h) / 2.0, 92.0 * s, pill_h);
+                let hov = snap.tuning_hover == Some(i);
+                self.fill_rounded(pill, 16.0 * s, white(if hov { 0.24 } else { 0.14 }));
+                self.stroke_rounded(pill, 16.0 * s, white(0.20), 1.0 * s);
+                self.text("重置20项", pill, &fmt.center, fg);
+                continue;
+            }
+            let pp = &crate::tuning::PANEL[i];
+            self.text(pp.label, Rect::new(24.0 * s, y, 100.0 * s, row_h),
+                &fmt.settings_label, fg);
+            let (min, max, _def) = crate::tuning::panel_range(pp.key)
+                .unwrap_or((0.0, 1.0, 0.0));
+            let value = crate::tuning::panel_value(pp.key);
+            let frac = if max > min {
+                ((value - min) / (max - min)).clamp(0.0, 1.0)
+            } else { 0.0 };
+            // Identical slider drawing to the settings page.
+            let track = ui::slider_track(view, i, s);
+            let cy = track.y + track.h / 2.0;
+            self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s,
+                white(0.22));
+            self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
+                accent(0.90));
+            if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s, snap.glass_opacity) {
+                self.fill_knob_fallback(track.x + track.w * frac, cy, 9.0 * s);
+            }
+            self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.55), 1.0 * s);
+            let text = format!("{:.*}", pp.decimals, value);
+            self.text(&text, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
+            // Divider between the glass group and animation group.
+            if i == 8 {
+                self.line(24.0 * s, y + row_h - 1.0 * s, rect.w - 24.0 * s,
+                    y + row_h - 1.0 * s, white(0.14), 1.0 * s);
+            }
+        }
+        unsafe { self.d2d.PopAxisAlignedClip(); }
+        let max = ui::settings_max_scroll(rect.h, rows, s);
+        if matches!(mode, SettingsDrawMode::Full) && max > 0.5 {
+            let thumb = (clip.h * clip.h / (clip.h + max)).max(24.0 * s).min(clip.h);
+            let ty = clip.y + (clip.h - thumb) * (snap.tuning_scroll / max).clamp(0.0, 1.0);
+            self.fill_rounded(Rect::new(rect.w - 8.0 * s, ty, 3.0 * s, thumb), 1.5 * s, white(0.35));
+        }
         self.end(panel);
     }
 

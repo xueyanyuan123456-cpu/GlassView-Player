@@ -571,6 +571,8 @@ pub enum Hit {
     SidebarScrollbar,
     SettingsRow(usize),
     SettingsClose,
+    TuningRow(usize),
+    TuningClose,
     MenuItem(usize),
     SidebarResize,
     WinMin,

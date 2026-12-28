@@ -88,7 +88,7 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_PROCESSKEY, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
+    VK_D, VK_F, VK_F5, VK_F6, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_PROCESSKEY, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -253,7 +253,7 @@ struct PressState {
 /// menu did; as popup HWNDs visual and logical state are
 /// the same thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PopupKind { Menu, Settings, Stats }
+enum PopupKind { Menu, Settings, Stats, Tuning }
 
 /// build-new 51: whose capture a pointer-drag cleanup may
 /// release. Build-new 50 released ANY of our windows'
@@ -272,6 +272,7 @@ impl PopupKind {
             PopupKind::Menu => 0,
             PopupKind::Settings => 1,
             PopupKind::Stats => 2,
+            PopupKind::Tuning => 3,
         }
     }
     fn name(self) -> &'static str {
@@ -279,13 +280,14 @@ impl PopupKind {
             PopupKind::Menu => "menu",
             PopupKind::Settings => "settings",
             PopupKind::Stats => "stats",
+            PopupKind::Tuning => "tuning",
         }
     }
 }
 
 /// build-new 27: surface feeding the live shared texture.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DustSurface { Menu, Settings, Float(usize), FloatPair }
+enum DustSurface { Menu, Settings, Tuning, Float(usize), FloatPair }
 
 struct DustLive {
     surface: DustSurface,
@@ -455,11 +457,23 @@ struct App {
     settings_rect: Option<ui::Rect>,
     /// F5 stats popup; `stats_open` likewise.
     stats_popup: Option<PopupWindow>,
+    /// build-new 105: F6 tuning panel popup + state. Same
+    /// layered-scroll recipe as settings (content overscan
+    /// layer + DComp OffsetY), independent scroll state.
+    tuning_popup: Option<PopupWindow>,
+    tuning_rect: Option<ui::Rect>,
+    tuning_open: bool,
+    tuning_scroll: f32,
+    tuning_scroll_anim: Option<AnimState>,
+    tuning_scroll_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    tuning_scroll_base: std::cell::Cell<f32>,
+    tuning_drag: Option<usize>,
+    tuning_hover: Option<usize>,
     /// Reentrancy guard: hiding a popup fires capture/focus
     /// messages that would otherwise re-enter its close path.
     closing_popup: Option<PopupKind>,
     /// build-new 18: per-kind enter/exit animation state.
-    popup_anims: [Option<PopupAnim>; 3],
+    popup_anims: [Option<PopupAnim>; 4],
     /// Physical/logical pixel ratio (dpi / 96), per-monitor aware V2.
     /// Effective UI scale (DPI x window-size factor, ui::ui_scale).
     scale: f32,
@@ -1393,8 +1407,17 @@ impl App {
             settings_popup: None,
             settings_rect: None,
             stats_popup: None,
+            tuning_popup: None,
+            tuning_rect: None,
+            tuning_open: false,
+            tuning_scroll: 0.0,
+            tuning_scroll_anim: None,
+            tuning_scroll_tick: None,
+            tuning_scroll_base: std::cell::Cell::new(0.0),
+            tuning_drag: None,
+            tuning_hover: None,
             closing_popup: None,
-            popup_anims: [None, None, None],
+            popup_anims: [None, None, None, None],
             scale,
             dpi_scale,
             sidebar_revealed: false,
@@ -2185,6 +2208,7 @@ impl App {
             // start only to be cancelled by show_popup below.
             self.close_menu_without_dust();
             self.set_settings_open_without_dust(false, "stats open");
+            self.set_tuning_open_without_dust(false, "stats open");
             if !self.ensure_popup(PopupKind::Stats) {
                 self.log(&format!("stats {before} -> {before} ({reason}: popup unavailable)"));
                 return;
@@ -2347,6 +2371,406 @@ impl App {
             }
         }
         self.commit_dcomp("settings layers visible");
+    }
+
+    // ---- build-new 105: F6 tuning panel ----
+    // Top-anchored glass panel, 20 live sliders + reset.
+    // Reuses the settings popup host end to end: morph neck
+    // (app_morph), glass slider + glass_knob (glass.rs),
+    // layered overscan scroll with DComp OffsetY (build-new
+    // 99 recipe below), dust/normal fallbacks, capture/focus
+    // cleanup. Only the scroll/drag state is its own.
+
+    /// Panel geometry: top edge, horizontally centered.
+    fn tuning_panel_rect(&self) -> ui::Rect {
+        let s = ui::sane_scale(self.scale);
+        let w = (520.0 * s).min((self.width as f32 - 32.0 * s).max(300.0 * s));
+        let h = (680.0 * s).min((self.height as f32 * 0.86).max(320.0 * s));
+        ui::Rect::new(((self.width as f32 - w) / 2.0).max(0.0), 0.0, w, h)
+    }
+
+    fn tuning_rows(&self) -> usize {
+        crate::tuning::PANEL.len() + 1
+    }
+
+    fn tuning_max_scroll(&self) -> f32 {
+        let h = self.popup_rect(PopupKind::Tuning).h;
+        ui::settings_max_scroll(h, self.tuning_rows(), self.scale)
+    }
+
+    fn tuning_scroll_now(&self) -> f32 {
+        let y = self.tuning_scroll_anim
+            .map(|a| a.current())
+            .unwrap_or(self.tuning_scroll);
+        y.clamp(0.0, self.tuning_max_scroll())
+    }
+
+    fn tuning_view(&self, panel: ui::Rect) -> ui::Rect {
+        ui::settings_scrolled(panel, self.tuning_scroll_now())
+    }
+
+    fn tuning_thumb_geom(&self, scroll: f32) -> Option<(f32, f32)> {
+        let rect = self.popup_rect(PopupKind::Tuning);
+        let s = ui::sane_scale(self.scale);
+        let clip = settings_content_rect(
+            ui::Rect::new(0.0, 0.0, rect.w, rect.h), self.scale);
+        let max = self.tuning_max_scroll();
+        if max <= 0.5 {
+            return None;
+        }
+        let thumb = (clip.h * clip.h / (clip.h + max))
+            .max(24.0 * s).min(clip.h);
+        let ty = clip.y + (clip.h - thumb) * (scroll / max).clamp(0.0, 1.0);
+        Some((ty, thumb))
+    }
+
+    fn redraw_tuning(&self) {
+        self.redraw_tuning_layers(true, true);
+    }
+
+    fn redraw_tuning_base_only(&self) {
+        self.redraw_tuning_layers(true, false);
+    }
+
+    fn redraw_tuning_content_only(&self) {
+        self.redraw_tuning_layers(false, true);
+    }
+
+    /// Mirror of redraw_settings_layers (build-new 99).
+    fn redraw_tuning_layers(&self, draw_base: bool, draw_content: bool) {
+        let (Some(glass), Some(popup)) = (&self.glass, &self.tuning_popup) else {
+            return;
+        };
+        if !self.tuning_open {
+            return;
+        }
+        let r = self.popup_rect(PopupKind::Tuning);
+        let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
+        if glass.any_capture_armed() {
+            self.set_tuning_layers_visible(false);
+            glass.draw_tuning(&popup.panel, local, r, &self.snapshot());
+            return;
+        }
+        if popup.content.borrow().is_none() {
+            glass.draw_tuning(&popup.panel, local, r, &self.snapshot());
+            return;
+        }
+        let snap = self.snapshot();
+        if draw_base {
+            glass.draw_tuning_base(&popup.panel, local, r, &snap);
+        }
+        if draw_content {
+            let over = sidebar_overscan(self.scale);
+            let base = if self.tuning_scroll_anim.is_none() {
+                let target = self.tuning_scroll
+                    .clamp(0.0, self.tuning_max_scroll());
+                self.tuning_scroll_base.set(target);
+                target
+            } else {
+                self.tuning_scroll_base.get()
+            };
+            let viewport = settings_content_rect(local, self.scale);
+            let content_h = viewport.h + over * 2.0;
+            let header = ui::settings_header_h(ui::sane_scale(self.scale));
+            let content_client = ui::Rect::new(r.x, r.y - (over - header), r.w, r.h);
+            if let Some(panel) = popup.content.borrow_mut().as_mut() {
+                let _ = panel.resize_clipped(viewport, content_h,
+                    (28.0 * self.scale, 20.0 * self.scale));
+                glass.draw_tuning_content(
+                    panel, local, content_client, &snap, base, over);
+                if self.tuning_scroll_anim.is_none() {
+                    panel.set_offset(0.0,
+                        -(over + (self.tuning_scroll_now() - base)));
+                }
+                panel.set_visible(true);
+            }
+            self.sync_tuning_scroll_thumb(false);
+        }
+        self.commit_dcomp("tuning layers");
+    }
+
+    fn sync_tuning_scroll_thumb(&self, pin: bool) {
+        let (Some(glass), Some(popup)) = (&self.glass, &self.tuning_popup) else {
+            return;
+        };
+        let mut slot = popup.scroll_thumb.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        let Some((ty, thumb_h)) =
+            self.tuning_thumb_geom(self.tuning_scroll_now()) else {
+            panel.set_visible(false);
+            return;
+        };
+        let r = self.popup_rect(PopupKind::Tuning);
+        let rect = ui::Rect::new(r.w - 8.0 * self.scale, ty,
+            3.0 * self.scale, thumb_h);
+        let _ = panel.resize(rect);
+        if pin || self.tuning_scroll_anim.is_none() {
+            panel.set_offset(rect.x, rect.y);
+        }
+        panel.set_visible(true);
+        glass.draw_settings_scroll_thumb(panel, rect.w, rect.h, self.scale);
+    }
+
+    fn set_tuning_layers_visible(&self, visible: bool) {
+        if let Some(popup) = &self.tuning_popup {
+            if let Some(panel) = popup.content.borrow().as_ref() {
+                panel.set_visible(visible);
+            }
+            if let Some(panel) = popup.scroll_thumb.borrow().as_ref() {
+                panel.set_visible(visible
+                    && self.tuning_thumb_geom(self.tuning_scroll_now()).is_some());
+            }
+        }
+        self.commit_dcomp("tuning layers visible");
+    }
+
+    fn toggle_tuning(&mut self) {
+        self.set_tuning_open(!self.tuning_open, "F6");
+    }
+
+    fn set_tuning_open(&mut self, open: bool, reason: &str) {
+        self.set_tuning_open_inner(open, reason, true);
+    }
+
+    fn set_tuning_open_without_dust(&mut self, open: bool, reason: &str) {
+        self.set_tuning_open_inner(open, reason, false);
+    }
+
+    /// Mirror of set_settings_open_inner: mutual exclusion,
+    /// pre-draw twice, morph neck first, dust second, normal
+    /// rise/fade last.
+    fn set_tuning_open_inner(&mut self, open: bool, reason: &str, allow_dust: bool) {
+        let before = self.tuning_open;
+        if open && !before {
+            self.close_menu_without_dust();
+            self.set_settings_open_without_dust(false, "tuning open");
+            self.set_stats_open(false, "tuning open");
+            if !self.ensure_popup(PopupKind::Tuning) {
+                self.log(&format!("tuning {before} -> {before} ({reason}: popup unavailable)"));
+                return;
+            }
+            self.tuning_open = true;
+            self.stop_tuning_scroll();
+            self.tuning_scroll = 0.0;
+            self.tuning_drag = None;
+            self.tuning_hover = None;
+            self.hover = Hit::None;
+            self.wake_ui_for_popup();
+            self.resample_backdrop_if_paused();
+            let rect = self.tuning_panel_rect();
+            self.tuning_rect = Some(rect);
+            if let Some(popup) = self.tuning_popup.as_mut() {
+                let _ = popup.panel.resize(ui::Rect::new(0.0, 0.0, rect.w, rect.h));
+            }
+            self.redraw_tuning();
+            self.redraw_tuning();
+            self.commit_dcomp("tuning pre-draw");
+            unsafe { let _ = DwmFlush(); }
+            let morph = self.try_morph_open(PopupKind::Tuning, rect);
+            match morph.then_some(3.0)
+                .or_else(|| self.try_dust_assemble(PopupKind::Tuning, rect)) {
+                Some(duration) =>
+                    self.show_popup_assembling(PopupKind::Tuning, rect, duration),
+                None => {
+                    self.show_popup(PopupKind::Tuning, rect);
+                    self.redraw_tuning();
+                }
+            }
+        } else if !open && before {
+            self.close_popup_inner(PopupKind::Tuning, allow_dust);
+        }
+        if before != self.tuning_open {
+            self.log(&format!("tuning {before} -> {} ({reason})", self.tuning_open));
+        }
+    }
+
+    /// Row under the pointer, scroll applied; None = header /
+    /// padding. Close button handled by caller geometry.
+    fn tuning_row_at(&self, panel: ui::Rect, x: f32, y: f32) -> Option<usize> {
+        ui::settings_in_view(panel, y, self.scale)
+            .then(|| ui::settings_row_at(self.tuning_view(panel), x, y, self.scale))
+            .flatten()
+            .filter(|r| *r < self.tuning_rows())
+    }
+
+    /// Drag one slider: live value (glass uniforms read the
+    /// tuning snapshot every draw; animation values are read
+    /// at next trigger), panel + whole UI redrawn so glass
+    /// changes show everywhere at once.
+    fn set_tuning_slider(&mut self, row: usize, panel: ui::Rect, px: f32) {
+        let Some(pp) = crate::tuning::PANEL.get(row) else { return };
+        let Some((min, max, _)) = crate::tuning::panel_range(pp.key) else { return };
+        let view = self.tuning_view(panel);
+        let track = ui::slider_track(view, row, self.scale);
+        let f = ui::track_fraction(track, px) as f32;
+        crate::tuning::set_live(pp.key, min + (max - min) * f);
+        self.redraw_tuning();
+        self.redraw_ui();
+    }
+
+    /// Release: atomic write-back to tuning.json.
+    fn finish_tuning_drag(&mut self) {
+        let Some(row) = self.tuning_drag.take() else { return };
+        let ok = crate::tuning::persist();
+        if let Some(pp) = crate::tuning::PANEL.get(row) {
+            self.log(&format!(
+                "tuning slider end row={row} {}={} persist={ok}",
+                pp.key, crate::tuning::panel_value(pp.key)));
+        }
+    }
+
+    fn tuning_reset(&mut self) {
+        crate::tuning::reset_panel();
+        let ok = crate::tuning::persist();
+        self.log(&format!("tuning reset 20 params persist={ok}"));
+        self.redraw_tuning();
+        self.redraw_ui();
+    }
+
+    /// Wheel: identical distance/duration/ease and layered
+    /// DComp OffsetY recipe as settings_wheel (build-new 99).
+    fn tuning_wheel(&mut self, delta: i32) {
+        if self.tuning_drag.is_some() {
+            return;
+        }
+        let max = self.tuning_max_scroll();
+        let step = (delta as f32 / 120.0) * crate::tuning::get().anim_wheel_step_px * self.scale
+            * self.settings.wheel_scroll_multiplier as f32;
+        let target = (self.tuning_scroll.min(max) - step).clamp(0.0, max);
+        let from = self.tuning_scroll_now();
+        if (target - from).abs() < 0.01 {
+            return;
+        }
+        let had_hover = self.tuning_hover.is_some();
+        self.tuning_hover = None;
+        let duration_ms =
+            (crate::tuning::get().anim_scroll_base_ms + (target - from).abs() * crate::tuning::get().anim_scroll_per_px).min(crate::tuning::get().anim_scroll_max_ms) as u32;
+        let over = sidebar_overscan(self.scale);
+        let layered = self.tuning_popup.as_ref()
+            .map(|p| p.content.borrow().is_some()).unwrap_or(false);
+        if layered {
+            let base = self.tuning_scroll_base.get();
+            if (target - base).abs() > over - 40.0 * self.scale
+                || (from - base).abs() > over - 40.0 * self.scale {
+                let new_base = target - (target - from).signum() * over * 0.35;
+                self.tuning_scroll_base.set(new_base);
+                self.redraw_tuning_content_only();
+            } else if had_hover {
+                self.redraw_tuning_content_only();
+            }
+            let base = self.tuning_scroll_base.get();
+            if let Some(popup) = &self.tuning_popup {
+                if let Some(panel) = popup.content.borrow().as_ref() {
+                    panel.set_offset(0.0, -(over + (from - base)));
+                }
+                if let (Some(panel), Some((ty, _))) = (
+                    popup.scroll_thumb.borrow().as_ref(),
+                    self.tuning_thumb_geom(from),
+                ) {
+                    let r = self.popup_rect(PopupKind::Tuning);
+                    panel.set_offset(r.w - 8.0 * self.scale, ty);
+                }
+            }
+            self.commit_dcomp("tuning scroll pin");
+            let log = self.paths.logs.join("app.log");
+            if let Some(popup) = &self.tuning_popup {
+                if let Some(panel) = popup.content.borrow().as_ref() {
+                    glass::animate_deferred(
+                        &self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                        -(over + (from - base)),
+                        -(over + (target - base)),
+                        duration_ms, &log);
+                }
+                if let (Some(panel), Some((ty_from, _)), Some((ty_to, _))) = (
+                    popup.scroll_thumb.borrow().as_ref(),
+                    self.tuning_thumb_geom(from),
+                    self.tuning_thumb_geom(target),
+                ) {
+                    glass::animate_deferred(
+                        &self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                        ty_from, ty_to, duration_ms, &log);
+                }
+            }
+            self.commit_dcomp("tuning scroll");
+        }
+        self.tuning_scroll = target;
+        self.tuning_scroll_anim = Some(AnimState {
+            started: Instant::now(),
+            from,
+            to: target,
+            duration_ms,
+            linear: false,
+        });
+        self.start_tuning_scroll_tick();
+    }
+
+    fn start_tuning_scroll_tick(&mut self) {
+        if self.tuning_scroll_tick.is_some() {
+            return;
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicBool::new(false));
+        let (run, pen, hwnd) = (running.clone(), pending.clone(), self.hwnd.0 as usize);
+        std::thread::spawn(move || {
+            while run.load(Ordering::Acquire) {
+                if unsafe { DwmFlush() }.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                if !pen.swap(true, Ordering::AcqRel)
+                    && unsafe {
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETTINGS_SCROLL_TICK,
+                                     WPARAM(0), LPARAM(0))
+                    }.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.tuning_scroll_tick = Some((running, pending));
+    }
+
+    fn on_tuning_scroll_tick(&mut self) {
+        let Some((_, pending)) = &self.tuning_scroll_tick else { return };
+        pending.store(false, Ordering::Release);
+        if !self.tuning_open {
+            self.stop_tuning_scroll_tick();
+            return;
+        }
+        let done = self.tuning_scroll_anim
+            .map(|a| a.started.elapsed().as_millis() >= a.duration_ms as u128)
+            .unwrap_or(true);
+        let layered = self.tuning_popup.as_ref()
+            .map(|p| p.content.borrow().is_some()).unwrap_or(false);
+        if done {
+            self.stop_tuning_scroll();
+            self.redraw_tuning();
+        } else if !layered {
+            self.redraw_tuning();
+        }
+    }
+
+    fn stop_tuning_scroll_tick(&mut self) {
+        self.tuning_scroll_anim = None;
+        if let Some((running, _)) = self.tuning_scroll_tick.take() {
+            running.store(false, Ordering::Release);
+        }
+    }
+
+    fn stop_tuning_scroll(&mut self) {
+        let was_animating = self.tuning_scroll_anim.is_some();
+        self.stop_tuning_scroll_tick();
+        if was_animating && self.tuning_open {
+            let over = sidebar_overscan(self.scale);
+            let base = self.tuning_scroll_base.get();
+            if let Some(popup) = &self.tuning_popup {
+                if let Some(panel) = popup.content.borrow().as_ref() {
+                    panel.set_offset(0.0,
+                        -(over + (self.tuning_scroll_now() - base)));
+                }
+            }
+            self.sync_tuning_scroll_thumb(true);
+            self.commit_dcomp("tuning scroll land");
+        }
     }
 
     /// Point the IME composition + candidate windows at a
@@ -4012,6 +4436,8 @@ impl App {
             Some(PopupKind::Settings)
         } else if self.stats_open {
             Some(PopupKind::Stats)
+        } else if self.tuning_open {
+            Some(PopupKind::Tuning)
         } else {
             None
         }
@@ -4022,6 +4448,7 @@ impl App {
             PopupKind::Menu => &mut self.menu_popup,
             PopupKind::Settings => &mut self.settings_popup,
             PopupKind::Stats => &mut self.stats_popup,
+            PopupKind::Tuning => &mut self.tuning_popup,
         }
     }
 
@@ -4030,6 +4457,7 @@ impl App {
             PopupKind::Menu => self.menu_popup.as_ref(),
             PopupKind::Settings => self.settings_popup.as_ref(),
             PopupKind::Stats => self.stats_popup.as_ref(),
+            PopupKind::Tuning => self.tuning_popup.as_ref(),
         }
     }
 
@@ -4042,6 +4470,8 @@ impl App {
             }),
             PopupKind::Settings => self.settings_rect.unwrap_or(self.layout.settings),
             PopupKind::Stats => self.layout.stats,
+            PopupKind::Tuning => self.tuning_rect
+                .unwrap_or_else(|| self.tuning_panel_rect()),
         }
     }
 
@@ -4117,14 +4547,14 @@ impl App {
         // enter/exit/page-fallback motion carries them), with
         // the scrollbar thumb above it. Creation failure just
         // leaves the old single-panel draw in place.
-        let (content, scroll_thumb) = if kind == PopupKind::Settings {
+        let (content, scroll_thumb) = if matches!(kind, PopupKind::Settings | PopupKind::Tuning) {
             let viewport = settings_content_rect(home, self.scale);
             let over = sidebar_overscan(self.scale);
             let content = glass::create_panel_clipped(
                 &self.dcomp_device, &self.factory, &self.device,
                 &panel.visual, viewport, viewport.h + over * 2.0,
                 (28.0 * self.scale, 20.0 * self.scale),
-                "settings-content", self.paths.logs.join("app.log"),
+                if kind == PopupKind::Settings { "settings-content" } else { "tuning-content" }, self.paths.logs.join("app.log"),
             ).map_err(|e| self.log(&format!("settings content layer failed: {e}"))).ok();
             if let Some(panel) = &content {
                 panel.set_offset(0.0, -over);
@@ -4136,7 +4566,7 @@ impl App {
             let scroll_thumb = glass::create_panel(
                 &self.dcomp_device, &self.factory, &self.device,
                 &panel.visual, thumb_rect,
-                "settings-scroll-thumb", self.paths.logs.join("app.log"),
+                if kind == PopupKind::Settings { "settings-scroll-thumb" } else { "tuning-scroll-thumb" }, self.paths.logs.join("app.log"),
             ).map_err(|e| self.log(&format!("settings scroll thumb failed: {e}"))).ok();
             if let Some(panel) = &scroll_thumb {
                 panel.set_visible(false);
@@ -4187,6 +4617,7 @@ impl App {
             PopupKind::Menu => Some(18.0 * self.scale),
             PopupKind::Settings => Some(28.0 * self.scale),
             PopupKind::Stats => None,
+            PopupKind::Tuning => Some(28.0 * self.scale),
         }
     }
 
@@ -4485,6 +4916,12 @@ impl App {
                 self.redraw_settings();
                 self.settings_open = saved;
             }
+            DustSurface::Tuning => {
+                let saved = self.tuning_open;
+                self.tuning_open = true;
+                self.redraw_tuning();
+                self.tuning_open = saved;
+            }
             DustSurface::FloatPair => {
                 let snap = self.snapshot();
                 if let Some(glass) = &self.glass {
@@ -4752,6 +5189,7 @@ impl App {
             let surface = match kind {
                 PopupKind::Menu => DustSurface::Menu,
                 PopupKind::Settings => DustSurface::Settings,
+                PopupKind::Tuning => DustSurface::Tuning,
                 PopupKind::Stats => return None,
             };
             let duration = self.dust_duration_s();
@@ -4765,6 +5203,7 @@ impl App {
             match kind {
                 PopupKind::Menu => self.redraw_menu(),
                 PopupKind::Settings => self.redraw_settings(),
+                PopupKind::Tuning => self.redraw_tuning(),
                 PopupKind::Stats => return None,
             }
             glass.take_capture()
@@ -4795,6 +5234,7 @@ impl App {
             match kind {
                 PopupKind::Menu => self.redraw_menu(),
                 PopupKind::Settings => self.redraw_settings(),
+                PopupKind::Tuning => self.redraw_tuning(),
                 PopupKind::Stats => return None,
             }
             self.commit_dcomp("popup assemble screenshot fallback");
@@ -4837,6 +5277,7 @@ impl App {
                 (rect.bottom - rect.top) as f32);
             let surface = match kind {
                 PopupKind::Menu => DustSurface::Menu,
+                PopupKind::Tuning => DustSurface::Tuning,
                 _ => DustSurface::Settings,
             };
             if self.try_live_dust(surface, client_rect, radius, duration, false) {
@@ -4879,6 +5320,7 @@ impl App {
             PopupKind::Menu => self.menu_rect.take().is_some(),
             PopupKind::Settings => std::mem::replace(&mut self.settings_open, false),
             PopupKind::Stats => std::mem::replace(&mut self.stats_open, false),
+            PopupKind::Tuning => std::mem::replace(&mut self.tuning_open, false),
         };
         if !was_open || self.closing_popup == Some(kind) {
             // build-new 50: even a stale close must not leave
@@ -4904,7 +5346,13 @@ impl App {
             self.stop_page_anim(false);
             self.end_name_input();
         }
-        if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose) {
+        if kind == PopupKind::Tuning {
+            // Closing mid-drag must not lose the value.
+            self.finish_tuning_drag();
+            self.stop_tuning_scroll();
+            self.tuning_hover = None;
+        }
+        if matches!(self.hover, Hit::MenuItem(_) | Hit::SettingsRow(_) | Hit::SettingsClose | Hit::TuningRow(_) | Hit::TuningClose) {
             self.hover = Hit::None;
         }
         // Closing mid-assemble: cancel the overlay and hide at
@@ -4933,7 +5381,7 @@ impl App {
         }
         let dusted = allow_dust
             && !assembling
-            && matches!(kind, PopupKind::Menu | PopupKind::Settings)
+            && matches!(kind, PopupKind::Menu | PopupKind::Settings | PopupKind::Tuning)
             && self.popup_anim_mode() == PopupAnimMode::Dust
             && self.play_dust(kind);
         let animated = !morphing && !dusted && !assembling
@@ -5000,6 +5448,7 @@ impl App {
         // restore: same hygiene as before.
         self.set_settings_open_without_dust(false, "menu open");
         self.set_stats_open(false, "menu open");
+        self.set_tuning_open_without_dust(false, "menu open");
         self.press = None;
         self.pressed_hit = Hit::None;
         self.drag_mode = DragMode::None;
@@ -5210,7 +5659,7 @@ impl App {
             }
             TIMER_SPEED_RAMP => self.speed_ramp_tick(),
             TIMER_POPUP_EXIT => {
-                for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+                for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats, PopupKind::Tuning] {
                     match self.popup_anims[kind.index()] {
                         Some(a) if a.exiting && Instant::now() >= a.deadline() =>
                             self.finish_popup_exit(kind),
@@ -5327,8 +5776,10 @@ impl App {
             self.stop_autoscroll();
             if vk == VK_ESCAPE.0 { return; }
         }
-        // Modal popup: every key is dead except Esc (exit popup).
-        if self.popup_open().is_some() && vk != VK_ESCAPE.0 {
+        // Modal popup: every key is dead except Esc (exit
+        // popup) and F6 closing the tuning panel.
+        if self.popup_open().is_some() && vk != VK_ESCAPE.0
+            && !(vk == VK_F6.0 && self.tuning_open) {
             return;
         }
         // build-new 74: while searching, keys belong to the
@@ -5375,6 +5826,7 @@ impl App {
                         PopupKind::Settings => self.set_settings_open(false, "esc"),
                         PopupKind::Stats => self.set_stats_open(false, "esc"),
                         PopupKind::Menu => self.close_menu(),
+                        PopupKind::Tuning => self.set_tuning_open(false, "esc"),
                     }
                 } else if self.fullscreen {
                     self.toggle_fullscreen();
@@ -5385,6 +5837,7 @@ impl App {
                 self.toggle_favorite_current();
             }
             v if v == VK_F5.0 || v == VK_L.0 => self.toggle_sidebar(),
+            v if v == VK_F6.0 => self.toggle_tuning(),
             v if v == VK_S.0 => self.toggle_settings(),
             v if v == VK_O.0 => {
                 let _ = ctrl;
@@ -5648,6 +6101,8 @@ impl App {
             favorites_name: &self.settings.favorites_name,
             fav_folders: &self.fav_folders,
             settings_scroll: self.settings_scroll_now(),
+            tuning_scroll: self.tuning_scroll_now(),
+            tuning_hover: self.tuning_hover,
             folder_naming: self.name_open || matches!(&self.morph, Some(m) if m.naming),
             folder_error: self.name_error,
             folder_name: self.playlist.first()
@@ -5726,6 +6181,7 @@ impl App {
         if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         self.redraw_settings();
+        self.redraw_tuning();
         self.redraw_stats();
         if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
@@ -5803,6 +6259,9 @@ impl App {
         // Settled, only the glass base tracks the backdrop.
         if self.settings_scroll_anim.is_none() {
             self.redraw_settings_base_only();
+        }
+        if self.tuning_scroll_anim.is_none() {
+            self.redraw_tuning_base_only();
         }
         self.redraw_stats();
         if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
@@ -7409,6 +7868,7 @@ impl App {
             // not dust first.
             self.close_menu_without_dust();
             self.set_stats_open(false, "settings open");
+            self.set_tuning_open_without_dust(false, "settings open");
             if !self.ensure_popup(PopupKind::Settings) {
                 self.log(&format!("settings {before} -> {before} ({reason}: popup unavailable)"));
                 return;
@@ -8281,7 +8741,7 @@ impl App {
                     self.popup_open() != Some(kind)
                         && self.popup_ref(kind).map(|p| p.hwnd) == Some(cap),
                 CaptureOwner::All => cap == self.hwnd
-                    || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+                    || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats, PopupKind::Tuning]
                         .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap)),
             };
             if ours {
@@ -8308,9 +8768,12 @@ impl App {
         self.menu_rect = None;
         self.settings_open = false;
         self.stats_open = false;
+        self.finish_tuning_drag();
+        self.tuning_open = false;
+        self.stop_tuning_scroll();
         self.settings_edit = None;
         self.end_name_input();
-        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats, PopupKind::Tuning] {
             self.popup_anims[kind.index()] = None;
             if let Some(popup) = self.popup_ref(kind) {
                 popup.panel.set_opacity(0.0);
@@ -8321,7 +8784,7 @@ impl App {
         unsafe {
             let cap = GetCapture();
             if cap == self.hwnd
-                || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+                || [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats, PopupKind::Tuning]
                     .iter().any(|k| self.popup_ref(*k).map(|p| p.hwnd) == Some(cap))
             {
                 let _ = ReleaseCapture();
@@ -8356,7 +8819,7 @@ impl App {
             self.hard_dismiss_popups("watchdog foreground lost");
             return;
         }
-        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats] {
+        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats, PopupKind::Tuning] {
             let Some(hwnd) = self.popup_ref(kind).map(|p| p.hwnd) else { continue };
             if self.popup_open() == Some(kind)
                 || !unsafe { IsWindowVisible(hwnd) }.as_bool()
@@ -8385,7 +8848,7 @@ impl App {
         }
         // Dust assemble overran (timer lost): reveal the panel
         // rather than leaving an invisible modal popup.
-        for kind in [PopupKind::Menu, PopupKind::Settings] {
+        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Tuning] {
             if matches!(self.popup_anims[kind.index()],
                 Some(a) if a.assembling
                     && Instant::now() >= a.deadline()
@@ -10405,7 +10868,7 @@ impl App {
         }
         // Popup dust handoff on the same 16 ms cadence as
         // the float buttons (build-new 29).
-        for kind in [PopupKind::Menu, PopupKind::Settings] {
+        for kind in [PopupKind::Menu, PopupKind::Settings, PopupKind::Tuning] {
             if matches!(self.popup_anims[kind.index()],
                 Some(a) if a.assembling && Instant::now() >= a.deadline())
             {
@@ -10726,6 +11189,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.settings_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
             return LRESULT(0);
         }
+        if kind == PopupKind::Tuning && msg == WM_MOUSEWHEEL {
+            app.tuning_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+            return LRESULT(0);
+        }
         // Numeric-edit keys that land on the main window
         // (focus did not move to the popup) are forwarded to
         // the edit instead of being swallowed by the gate.
@@ -10768,6 +11235,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0
                 || (wparam.0 as u16 == VK_TAB.0
                     && kind == PopupKind::Stats
+                    && (lparam.0 >> 30) & 1 == 0)
+                || (wparam.0 as u16 == VK_F6.0
+                    && kind == PopupKind::Tuning
                     && (lparam.0 >> 30) & 1 == 0) => {
                 app.close_popup(kind);
                 return LRESULT(0);
@@ -10881,6 +11351,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_SETTINGS_SCROLL_TICK => {
             app.on_settings_scroll_tick();
+            app.on_tuning_scroll_tick();
             LRESULT(0)
         }
         WM_PAGE_TICK => {
@@ -11148,7 +11619,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             // VK_RIGHT repeat is ignored: hold detection is timer-based.
-            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_F5.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
+            let toggle_key = matches!(vk, v if v == VK_SPACE.0 || v == VK_K.0 || v == VK_F.0 || v == VK_F5.0 || v == VK_M.0 || v == VK_O.0 || v == VK_TAB.0 || v == VK_L.0 || v == VK_S.0 || v == VK_F6.0 || v == VK_RIGHT.0 || v == VK_ESCAPE.0);
             if vk == VK_RIGHT.0 && repeat && app.right_key.is_none() {
                 // Suspicious: auto-repeat arriving with no hold
                 // active (queued repeats after key-up). Filtered
@@ -11196,7 +11667,7 @@ unsafe extern "system" fn popup_wnd_proc(
     }
     let app = &mut *app_ptr;
     // Which popup is this, and is it the open one?
-    let kind = [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats]
+    let kind = [PopupKind::Menu, PopupKind::Settings, PopupKind::Stats, PopupKind::Tuning]
         .into_iter()
         .find(|k| app.popup_ref(*k).map(|p| p.hwnd) == Some(hwnd));
     let Some(kind) = kind else {
@@ -11221,13 +11692,15 @@ unsafe extern "system" fn popup_wnd_proc(
                 let vk = wparam.0 as u16;
                 vk == VK_ESCAPE.0
                     || (kind == PopupKind::Settings && vk == VK_S.0)
+                    || (kind == PopupKind::Tuning && vk == VK_F6.0)
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = mouse_pos(lparam);
                 let r = app.popup_rect(kind);
                 let close = ui::settings_close_rect(ui::Rect::new(0.0, 0.0, r.w, r.h), app.scale);
                 !(x >= 0 && y >= 0 && (x as f32) < r.w && (y as f32) < r.h)
-                    || (kind == PopupKind::Settings && close.contains(x as f32, y as f32))
+                    || (matches!(kind, PopupKind::Settings | PopupKind::Tuning)
+                        && close.contains(x as f32, y as f32))
             }
             WM_CAPTURECHANGED | WM_KILLFOCUS | WM_ACTIVATEAPP => true,
             _ => false,
@@ -11244,6 +11717,10 @@ unsafe extern "system" fn popup_wnd_proc(
     }
     let rect = app.popup_rect(kind);
     let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+    if kind == PopupKind::Tuning && msg == WM_MOUSEWHEEL {
+        app.tuning_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
+        return LRESULT(0);
+    }
     if kind == PopupKind::Settings {
         if msg == WM_MOUSEWHEEL && !app.name_open {
             app.settings_wheel(((wparam.0 >> 16) & 0xffff) as i16 as i32);
@@ -11295,6 +11772,14 @@ unsafe extern "system" fn popup_wnd_proc(
                 app.finish_slider_drag();
                 return LRESULT(0);
             }
+            if app.tuning_drag.is_some() && wparam.0 & 0x0001 == 0 {
+                app.finish_tuning_drag();
+                return LRESULT(0);
+            }
+            if let (PopupKind::Tuning, Some(row)) = (kind, app.tuning_drag) {
+                app.set_tuning_slider(row, local, x as f32);
+                return LRESULT(0);
+            }
             if let (PopupKind::Settings, Some(row)) = (kind, app.slider_drag) {
                 // 1:1 slider tracking, instant effect on all glass.
                 app.set_slider(row, local, x as f32);
@@ -11315,6 +11800,17 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                 }
                 PopupKind::Stats => Hit::None,
+                PopupKind::Tuning => {
+                    let close = ui::settings_close_rect(local, app.scale);
+                    if close.contains(x as f32, y as f32) {
+                        Hit::TuningClose
+                    } else {
+                        match app.tuning_row_at(local, x as f32, y as f32) {
+                            Some(r) => Hit::TuningRow(r),
+                            None => Hit::None,
+                        }
+                    }
+                }
             };
             if hit != app.hover {
                 app.hover = hit;
@@ -11326,6 +11822,15 @@ unsafe extern "system" fn popup_wnd_proc(
                         app.redraw_settings(),
                     PopupKind::Settings => {}
                     PopupKind::Stats => {}
+                    PopupKind::Tuning => {
+                        app.tuning_hover = match hit {
+                            Hit::TuningRow(r) => Some(r),
+                            _ => None,
+                        };
+                        if app.tuning_scroll_anim.is_none() {
+                            app.redraw_tuning();
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -11340,6 +11845,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     PopupKind::Settings => app.set_settings_open(false, "click outside"),
                     PopupKind::Stats => app.set_stats_open(false, "click outside"),
                     PopupKind::Menu => app.close_menu(),
+                    PopupKind::Tuning => app.set_tuning_open(false, "click outside"),
                 }
                 return LRESULT(0);
             }
@@ -11401,6 +11907,21 @@ unsafe extern "system" fn popup_wnd_proc(
                         _ => {}
                     }
                 }
+                PopupKind::Tuning => {
+                    let close = ui::settings_close_rect(local, app.scale);
+                    if close.contains(x as f32, y as f32) {
+                        app.log("tuning click close via=popup");
+                        app.set_tuning_open(false, "close button");
+                    } else if let Some(row) = app.tuning_row_at(local, x as f32, y as f32) {
+                        if row == crate::tuning::PANEL.len() {
+                            app.tuning_reset();
+                        } else {
+                            app.tuning_drag = Some(row);
+                            app.set_tuning_slider(row, local, x as f32);
+                        }
+                    }
+                    // Header/padding: swallow, stay open.
+                }
                 // Stats is read-only: inside clicks swallow.
                 PopupKind::Stats => {}
             }
@@ -11423,6 +11944,7 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_LBUTTONUP => {
             app.finish_slider_drag();
+            app.finish_tuning_drag();
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -11436,7 +11958,10 @@ unsafe extern "system" fn popup_wnd_proc(
                     PopupKind::Settings => app.set_settings_open(false, "esc"),
                     PopupKind::Stats => app.set_stats_open(false, "esc"),
                     PopupKind::Menu => app.close_menu(),
+                    PopupKind::Tuning => app.set_tuning_open(false, "esc"),
                 }
+            } else if !repeat && kind == PopupKind::Tuning && vk == VK_F6.0 {
+                app.set_tuning_open(false, "toggle key");
             } else if !repeat && kind == PopupKind::Settings && vk == VK_S.0 {
                 app.set_settings_open(false, "toggle key");
             } else if !repeat && kind == PopupKind::Stats && vk == VK_TAB.0 {

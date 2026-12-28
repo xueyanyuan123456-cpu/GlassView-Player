@@ -11,7 +11,6 @@
 //! either way a line goes to the app log and startup proceeds.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 macro_rules! tuning_fields {
     ($($field:ident : $key:literal, $note:literal, $def:expr, $min:expr, $max:expr);+ $(;)?) => {
@@ -197,11 +196,100 @@ tuning_fields! {
     beh_sidebar_grace_ms: "行为_侧边栏开启宽限ms", "手动开启侧边栏后不自动收起的宽限(毫秒)。范围0~30000,默认2000", 2000.0, 0.0, 30000.0
 }
 
-static TUNING: OnceLock<Tuning> = OnceLock::new();
+/// build-new 105: live snapshot behind a lock so the F6 panel
+/// can adjust values at runtime. get() returns a copy (Tuning
+/// is Copy); every reader sees one whole consistent snapshot,
+/// never a torn half-old/half-new mix.
+static TUNING: std::sync::RwLock<Option<Tuning>> = std::sync::RwLock::new(None);
+/// Where persist() writes back, and the unknown keys seen at
+/// init (preserved verbatim on every write-back).
+static TUNING_PATH: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+static TUNING_UNKNOWN: std::sync::Mutex<Option<serde_json::Map<String, serde_json::Value>>> =
+    std::sync::Mutex::new(None);
 
-/// The loaded tuning (defaults until `init` runs, e.g. tests).
-pub fn get() -> &'static Tuning {
-    TUNING.get_or_init(Tuning::default)
+/// The live tuning snapshot (defaults until `init` runs).
+pub fn get() -> Tuning {
+    TUNING.read().unwrap().unwrap_or_default()
+}
+
+/// build-new 105: set one parameter live, clamped to the same
+/// range tuning.json accepts. Returns the clamped value.
+pub fn set_live(key: &str, value: f32) -> Option<f32> {
+    let param = PARAMS.iter().find(|p| p.key == key)?;
+    let v = value.clamp(param.min, param.max);
+    let mut guard = TUNING.write().unwrap();
+    let mut t = guard.unwrap_or_default();
+    (param.set)(&mut t, v);
+    *guard = Some(t);
+    Some(v)
+}
+
+/// build-new 105: one F6 panel slider. Range/default come from
+/// PARAMS so panel and tuning.json can never disagree.
+pub struct PanelParam {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub decimals: usize,
+}
+
+/// The 20 most useful parameters, priority order.
+pub const PANEL: &[PanelParam] = &[
+    PanelParam { key: "玻璃_色散偏移系数", label: "色散偏移", decimals: 2 },
+    PanelParam { key: "玻璃_鲜艳度", label: "鲜艳度", decimals: 2 },
+    PanelParam { key: "玻璃_透镜带宽px", label: "透镜带宽", decimals: 0 },
+    PanelParam { key: "玻璃_折射弯曲强度", label: "折射弯曲", decimals: 2 },
+    PanelParam { key: "玻璃_高光强度", label: "高光强度", decimals: 2 },
+    PanelParam { key: "玻璃_染色强度", label: "染色强度", decimals: 2 },
+    PanelParam { key: "玻璃_亮背景压暗强度", label: "压暗强度", decimals: 2 },
+    PanelParam { key: "玻璃_边缘压暗", label: "边缘压暗", decimals: 2 },
+    PanelParam { key: "玻璃_放大镜色散系数", label: "放大镜色散", decimals: 2 },
+    PanelParam { key: "动画_侧边栏时长ms", label: "侧边栏时长", decimals: 0 },
+    PanelParam { key: "动画_滚动时长上限ms", label: "滚动时长上限", decimals: 0 },
+    PanelParam { key: "动画_液态弹簧response秒", label: "弹簧response", decimals: 2 },
+    PanelParam { key: "动画_液态弹簧开damping", label: "开damping", decimals: 2 },
+    PanelParam { key: "动画_液态弹簧关damping", label: "关damping", decimals: 2 },
+    PanelParam { key: "动画_取消收藏气泡时长秒", label: "气泡时长", decimals: 2 },
+    PanelParam { key: "动画_排序滑动时长秒", label: "排序时长", decimals: 2 },
+    PanelParam { key: "动画_按钮松手damping", label: "按钮回弹", decimals: 2 },
+    PanelParam { key: "动画_星标damping", label: "星标弹簧", decimals: 2 },
+    PanelParam { key: "动画_灭霸粒子上限", label: "灭霸粒子量", decimals: 0 },
+    PanelParam { key: "动画_光标闪烁ms", label: "光标闪烁", decimals: 0 },
+];
+
+/// (min, max, default) for a panel key.
+pub fn panel_range(key: &str) -> Option<(f32, f32, f32)> {
+    PARAMS.iter().find(|p| p.key == key).map(|p| (p.min, p.max, p.def))
+}
+
+pub fn panel_value(key: &str) -> f32 {
+    match PARAMS.iter().find(|p| p.key == key) {
+        Some(p) => (p.get)(&get()),
+        None => 0.0,
+    }
+}
+
+/// Panel "恢复默认": the 20 panel parameters back to the
+/// shipped defaults, live. Caller persists.
+pub fn reset_panel() {
+    let mut guard = TUNING.write().unwrap();
+    let mut t = guard.unwrap_or_default();
+    for pp in PANEL {
+        if let Some(p) = PARAMS.iter().find(|p| p.key == pp.key) {
+            (p.set)(&mut t, p.def);
+        }
+    }
+    *guard = Some(t);
+}
+
+/// Write the whole live snapshot back to tuning.json (atomic,
+/// unknown keys and every other parameter preserved). Same
+/// render path as init's merge upgrade.
+pub fn persist() -> bool {
+    let Some(path) = TUNING_PATH.lock().unwrap().clone() else { return false };
+    let unknown = TUNING_UNKNOWN.lock().unwrap().clone().unwrap_or_default();
+    write_atomic(&path, &render_file(&get(), &unknown));
+    true
 }
 
 macro_rules! tuning_arrays {
@@ -349,7 +437,7 @@ pub fn render_file(
     unknown: &serde_json::Map<String, serde_json::Value>,
 ) -> String {
     let mut out = String::from(
-        "{\n  \"_说明\": \"GlassView-Player 调试参数后门(build-new 104)。改数字后重启播放器生效;不改与原版完全一致。写错的值自动回退默认并记日志,删掉本文件下次启动重新生成。数组参数按说明里的顺序逐位对应。\",\n  \"_版本\": 104,\n",
+        "{\n  \"_说明\": \"GlassView-Player 调试参数后门(build-new 105)。F6面板可实时调20项并自动写回本文件;其余改数字后重启播放器生效;不改与原版完全一致。写错的值自动回退默认并记日志,删掉本文件下次启动重新生成。数组参数按说明里的顺序逐位对应。\",\n  \"_版本\": 105,\n",
     );
     // Collect (group, note, key, rendered value) in table order.
     let mut rows: Vec<(&str, &str, &str, String)> = Vec::new();
@@ -494,7 +582,7 @@ fn write_atomic(path: &Path, text: &str) {
 /// Returns warnings for the caller to log; never fails startup.
 pub fn init(path: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
-    let tuning = match std::fs::read_to_string(path) {
+    let (tuning, unknown) = match std::fs::read_to_string(path) {
         Ok(text) => {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             match serde_json::from_str::<serde_json::Value>(text) {
@@ -504,30 +592,32 @@ pub fn init(path: &Path) -> Vec<String> {
                     let version = value.get("_版本").and_then(|v| v.as_f64());
                     let complete = PARAMS.iter().all(|p| value.get(p.key).is_some())
                         && ARRAY_PARAMS.iter().all(|p| value.get(p.key).is_some());
-                    if version != Some(104.0) || !complete {
+                    if version != Some(105.0) || !complete {
                         let bak = path.with_extension("json.bak");
                         let _ = std::fs::copy(path, &bak);
                         write_atomic(path, &render_file(&t, &unknown));
                         warnings.push(
-                            "tuning.json: 已合并升级到104版式(保留已改值,旧文件备份为tuning.json.bak)".into(),
+                            "tuning.json: 已合并升级到105版式(保留已改值,旧文件备份为tuning.json.bak)".into(),
                         );
                     }
-                    t
+                    (t, unknown)
                 }
                 Err(e) => {
                     warnings.push(format!(
                         "tuning.json: 解析失败({e}),全部使用默认,原文件未改动"
                     ));
-                    Tuning::default()
+                    (Tuning::default(), serde_json::Map::new())
                 }
             }
         }
         Err(_) => {
             write_atomic(path, &default_file_text());
-            Tuning::default()
+            (Tuning::default(), serde_json::Map::new())
         }
     };
-    let _ = TUNING.set(tuning);
+    *TUNING.write().unwrap() = Some(tuning);
+    *TUNING_PATH.lock().unwrap() = Some(path.to_path_buf());
+    *TUNING_UNKNOWN.lock().unwrap() = Some(unknown);
     warnings
 }
 
@@ -604,7 +694,7 @@ mod tests {
         assert_eq!(value["玻璃_色散偏移系数"], serde_json::json!(0));
         assert_eq!(value["动画_侧边栏时长ms"], serde_json::json!(1000));
         assert_eq!(value["我的备注"], serde_json::json!("别删"));
-        assert_eq!(value["_版本"], serde_json::json!(104));
+        assert_eq!(value["_版本"], serde_json::json!(105));
         // New 104 params present with defaults.
         assert!(value.get("morph_开_kick脉冲").is_some());
         assert!(value.get("行为_长按判定ms").is_some());
@@ -612,6 +702,22 @@ mod tests {
         assert_eq!(again.glass_dispersion_spread, 0.0);
         assert_eq!(again.anim_sidebar_ms, 1000.0);
         assert_eq!(warnings.len(), 1, "{warnings:?}"); // unknown key note
+    }
+
+    #[test]
+    fn panel_params_exist_and_clamp() {
+        assert_eq!(PANEL.len(), 20);
+        for pp in PANEL {
+            let (min, max, def) = panel_range(pp.key).expect(pp.key);
+            assert!(min <= def && def <= max, "{}", pp.key);
+        }
+        // Live set clamps to the tuning.json range; reset restores.
+        assert_eq!(set_live("玻璃_色散偏移系数", 99.0), Some(2.0));
+        assert_eq!(panel_value("玻璃_色散偏移系数"), 2.0);
+        assert_eq!(set_live("不存在", 1.0), None);
+        reset_panel();
+        assert_eq!(panel_value("玻璃_色散偏移系数"), 0.45);
+        assert_eq!(panel_value("动画_侧边栏时长ms"), 320.0);
     }
 
     #[test]

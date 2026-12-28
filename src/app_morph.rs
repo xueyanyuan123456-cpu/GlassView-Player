@@ -143,6 +143,7 @@ impl App {
     fn draw_morph_real(&mut self, kind: PopupKind, rect: ui::Rect) {
         let surface = match kind {
             PopupKind::Menu => DustSurface::Menu,
+            PopupKind::Tuning => DustSurface::Tuning,
             _ => DustSurface::Settings,
         };
         self.draw_dust_surface(surface, rect);
@@ -174,6 +175,16 @@ impl App {
                 let (x, y) = self.menu_anchor;
                 (ui::Rect::new(x - 22.0 * s, y - 22.0 * s, 44.0 * s, 44.0 * s),
                  false, 26.0 * s)
+            }
+            PopupKind::Tuning => {
+                // build-new 105: no source button; the neck
+                // grows from a wide pill hugging the top edge
+                // (panel top is the window top), so the shape
+                // reads as unfolding from the top border.
+                let pw = (180.0 * s).min(rect.w);
+                (ui::Rect::new(rect.x + (rect.w - pw) / 2.0, rect.y + 1.0,
+                               pw, 28.0 * s),
+                 false, 28.0 * s)
             }
             _ => {
                 let b = whole(self.layout.settings_btn);
