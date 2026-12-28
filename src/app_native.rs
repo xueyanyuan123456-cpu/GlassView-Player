@@ -100,7 +100,7 @@ impl App {
             // circle back to the button surface.
             self.favorite_bubble = true;
             let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-            glass.draw_glass_bubble(ring, side, center, radius * 0.2,
+            glass.draw_glass_bubble(ring, side, center, radius * 0.05,
                                     self.scale, self.settings.glass_opacity,
                                     self.hover == Hit::FavoriteButton
                                         || self.pressed_hit == Hit::FavoriteButton);
@@ -166,7 +166,7 @@ impl App {
         let r = if elapsed < 0.55 {
             let t = (elapsed / 0.55).clamp(0.0, 1.0);
             let ease = 1.0 - (1.0 - t).powi(3);
-            radius * 0.2 + (ring_r * 1.18 - radius * 0.2) * ease
+            radius * 0.05 + (ring_r * 1.18 - radius * 0.05) * ease
         } else {
             let e = crate::morph::spring_progress(
                 elapsed - 0.55, 0.38, 0.55);
