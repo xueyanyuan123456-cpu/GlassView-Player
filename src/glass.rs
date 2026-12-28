@@ -2905,6 +2905,18 @@ impl GlassRenderer {
         self.end(panel);
     }
 
+    /// build-new 109: chevron/plus circle whites offset-bound
+    /// to the shared highlight params (fill = hl_fill+0.10,
+    /// hover +0.18, stroke = hl_stroke-0.25, clamped 0..1).
+    /// Defaults reproduce 12%/20%/30% exactly; dragging the
+    /// F6 highlight sliders moves every circle live.
+    fn chevron_whites(&self, hov: bool) -> (f32, f32) {
+        let hl = crate::tuning::get();
+        let fill = (hl.hl_fill + if hov { 0.18 } else { 0.10 }).clamp(0.0, 1.0);
+        let stroke = (hl.hl_stroke - 0.25).clamp(0.0, 1.0);
+        (fill, stroke)
+    }
+
     /// Scrollbar thumb alone on its own small panel, so it can
     /// ride the same DComp offset animation as the rows.
     pub fn draw_settings_scroll_thumb(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
@@ -3034,7 +3046,11 @@ impl GlassRenderer {
             let y = header_h + i as f32 * row_h - eff_scroll;
             if y + row_h <= clip.y || y >= clip.bottom() { continue; }
             let row = ui::settings_row_rect(view, i, s);
-            if snap.tuning_hover == Some(i) {
+            // build-new 109: layered content gets the shared
+            // hover-glass layer under the text; flat fill only
+            // bakes into Full draws (capture/fallback).
+            if snap.tuning_hover == Some(i)
+                && !matches!(mode, SettingsDrawMode::Content { .. }) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
             }
             if i == crate::tuning::PANEL.len() {
@@ -3251,8 +3267,9 @@ impl GlassRenderer {
                     if snap.folder_naming { continue; }
                     let btn = ui::folders_create_button(view, s);
                     let hov = snap.hover == Hit::SettingsRow(i);
-                    self.fill_rounded(btn, btn.h / 2.0, white(if hov { 0.20 } else { 0.12 }));
-                    self.stroke_rounded(btn, btn.h / 2.0, white(0.30), 1.0 * s);
+                    let (cf, cs) = self.chevron_whites(hov);
+                    self.fill_rounded(btn, btn.h / 2.0, white(cf));
+                    self.stroke_rounded(btn, btn.h / 2.0, white(cs), 1.0 * s);
                     let (cx, cy, a) = (btn.x + btn.w / 2.0, btn.y + btn.h / 2.0, btn.h * 0.24);
                     self.line(cx - a, cy, cx + a, cy, fg, 3.0 * s);
                     self.line(cx, cy - a, cx, cy + a, fg, 3.0 * s);
@@ -3354,8 +3371,9 @@ impl GlassRenderer {
                 let d = (36.0 * s).min((row_h - 6.0 * s).max(22.0 * s));
                 let btn = Rect::new(rect.w - 24.0 * s - d, y + (row_h - d) / 2.0, d, d);
                 let hov = snap.hover == Hit::SettingsRow(i);
-                self.fill_rounded(btn, d / 2.0, white(if hov { 0.20 } else { 0.12 }));
-                self.stroke_rounded(btn, d / 2.0, white(0.30), 1.0 * s);
+                let (cf, cs) = self.chevron_whites(hov);
+                self.fill_rounded(btn, d / 2.0, white(cf));
+                self.stroke_rounded(btn, d / 2.0, white(cs), 1.0 * s);
                 let (cx, cy, a) = (btn.x + d / 2.0, btn.y + d / 2.0, d * 0.20);
                 let dir = if value == "›" { 1.0 } else { -1.0 };
                 self.line(cx - a * dir, cy - a * 1.5, cx + a * dir, cy, fg, 3.2 * s);
@@ -3637,7 +3655,20 @@ impl GlassRenderer {
                 &fmt.menu_label,
                 text_c,
             );
-            if !hint.is_empty() {
+            if hint == "›" {
+                // build-new 109: same round chevron button as
+                // settings sub-page entries, whites offset-
+                // bound to the highlight params.
+                let d = (36.0 * s).min((row.h - 6.0 * s).max(22.0 * s));
+                let btn = Rect::new(row.right() - 14.0 * s - d,
+                    row.y + (row.h - d) / 2.0, d, d);
+                let (cf, cs) = self.chevron_whites(hovered);
+                self.fill_rounded(btn, d / 2.0, white(cf));
+                self.stroke_rounded(btn, d / 2.0, white(cs), 1.0 * s);
+                let (cx, cy, a) = (btn.x + d / 2.0, btn.y + d / 2.0, d * 0.20);
+                self.line(cx - a, cy - a * 1.5, cx + a, cy, fg, 3.2 * s);
+                self.line(cx + a, cy, cx - a, cy + a * 1.5, fg, 3.2 * s);
+            } else if !hint.is_empty() {
                 let hint_rect = Rect::new(row.right() - 84.0 * s, row.y, 70.0 * s, row.h);
                 self.text(hint, hint_rect, &fmt.menu_hint, hint_c);
             }

@@ -2611,6 +2611,7 @@ impl App {
                 panel.set_visible(true);
             }
             self.redraw_tuning_knobs();
+            self.redraw_hover_glass(PopupKind::Tuning);
             self.sync_tuning_scroll_thumb(false);
         }
         self.commit_dcomp("tuning layers");
@@ -2650,6 +2651,11 @@ impl App {
                 panel.set_visible(visible
                     && self.tuning_thumb_geom(self.tuning_scroll_now()).is_some());
             }
+            if !visible {
+                if let Some(panel) = popup.hover.borrow().as_ref() {
+                    panel.set_visible(false);
+                }
+            }
         }
         self.commit_dcomp("tuning layers visible");
     }
@@ -2684,6 +2690,7 @@ impl App {
             self.tuning_scroll = 0.0;
             self.tuning_drag = None;
             self.tuning_hover = None;
+            self.hover_glass = None;
             self.tuning_last_click = None;
             self.hover = Hit::None;
             self.wake_ui_for_popup();
@@ -2736,6 +2743,12 @@ impl App {
         let f = ui::track_fraction(track, px) as f32;
         crate::tuning::set_live(pp.key, min + (max - min) * f);
         self.redraw_tuning();
+        // build-new 109: chevron/plus whites are offset-bound
+        // to the highlight params; keep any open host in sync
+        // while dragging (popups are mutually exclusive, so
+        // this is normally a no-op safeguard).
+        if self.settings_open { self.redraw_settings(); }
+        if self.menu_rect.is_some() { self.redraw_menu(); }
         self.redraw_ui();
     }
 
@@ -2805,8 +2818,7 @@ impl App {
         if (target - from).abs() < 0.01 {
             return;
         }
-        let had_hover = self.tuning_hover.is_some();
-        self.tuning_hover = None;
+        let had_hover = false; // 109: hover glass follows its row
         let duration_ms =
             (crate::tuning::get().anim_scroll_base_ms + (target - from).abs() * crate::tuning::get().anim_scroll_per_px).min(crate::tuning::get().anim_scroll_max_ms) as u32;
         let over = sidebar_overscan(self.scale);
@@ -2914,6 +2926,7 @@ impl App {
             // build-new 106: live knob refraction per frame,
             // mirror of the settings scroll tick.
             self.redraw_tuning_knobs();
+            self.follow_hover_glass(PopupKind::Tuning);
             self.commit_dcomp("tuning knob frame");
         }
     }
@@ -4718,7 +4731,7 @@ impl App {
         // leaves the old single-panel draw in place.
         // build-new 108: hover glass layer first (z: base <
         // hover < content text < knobs < thumb).
-        let hover = if matches!(kind, PopupKind::Menu | PopupKind::Settings) {
+        let hover = if matches!(kind, PopupKind::Menu | PopupKind::Settings | PopupKind::Tuning) {
             let h = glass::create_panel(
                 &self.dcomp_device, &self.factory, &self.device,
                 &panel.visual, ui::Rect::new(8.0 * self.scale, 8.0 * self.scale,
@@ -6606,6 +6619,7 @@ impl App {
         if self.tuning_scroll_anim.is_none()
             && !self.popup_assembling(PopupKind::Tuning) {
             self.redraw_tuning_base_only();
+            self.redraw_hover_glass(PopupKind::Tuning);
         }
         self.redraw_stats();
         if !self.popup_assembling(PopupKind::Menu) && self.page_anim.is_none() {
@@ -8629,6 +8643,11 @@ impl App {
                     self.popup_rect(kind).w, self.popup_rect(kind).h);
                 Some(ui::settings_row_rect(self.settings_view(panel), row, s))
             }
+            PopupKind::Tuning => {
+                let panel = ui::Rect::new(0.0, 0.0,
+                    self.popup_rect(kind).w, self.popup_rect(kind).h);
+                Some(ui::settings_row_rect(self.tuning_view(panel), row, s))
+            }
             _ => None,
         }
     }
@@ -9078,6 +9097,25 @@ impl App {
         }
     }
 
+    /// build-new 109: page flips must not inherit a naming
+    /// morph overlay / resting capsule / hover block. The
+    /// create-button morph finishing right before a back
+    /// click left the back chevron duplicated in place until
+    /// the morph watchdog retired it; clear every residue
+    /// before capture so the back row is painted once, by
+    /// the content layer / page frame only.
+    fn clear_page_transition_residue(&mut self, kind: PopupKind) {
+        if self.name_open || matches!(&self.morph, Some(m) if m.naming) {
+            self.end_name_input();
+        }
+        if let Some(popup) = self.popup_ref(kind) {
+            if let Some(panel) = popup.hover.borrow().as_ref() {
+                panel.set_visible(false);
+            }
+        }
+        self.commit_dcomp("page residue clear");
+    }
+
     /// Menu page navigation (items <-> favorites), same
     /// PSPage spring as settings; fallback slide+fade.
     fn goto_menu_page(&mut self, to: u8, dir: f32) {
@@ -9087,6 +9125,7 @@ impl App {
         }
         self.hover_glass = None;
         self.hover = Hit::None;
+        self.clear_page_transition_residue(PopupKind::Menu);
         if !self.start_page_transition(PopupKind::Menu, from, to, dir) {
             self.menu_page = to;
             self.redraw_menu();
@@ -9103,6 +9142,8 @@ impl App {
         }
         self.stop_settings_scroll();
         self.hover_glass = None;
+        self.hover = Hit::None;
+        self.clear_page_transition_residue(PopupKind::Settings);
         if !self.start_settings_page_transition(from, to, dir) {
             self.settings_page = to;
             self.redraw_settings();
@@ -12402,12 +12443,20 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     PopupKind::Stats => {}
                     PopupKind::Tuning => {
+                        // build-new 109: shared hover-glass layer
+                        // like menu/settings; content only
+                        // repaints when the reset pill hover
+                        // state flips.
+                        let prev = app.tuning_hover;
                         app.tuning_hover = match hit {
                             Hit::TuningRow(r) => Some(r),
                             _ => None,
                         };
-                        if app.tuning_scroll_anim.is_none() {
-                            app.redraw_tuning();
+                        app.set_hover_glass(PopupKind::Tuning, app.tuning_hover);
+                        let reset = crate::tuning::PANEL.len();
+                        if (prev == Some(reset)) != (app.tuning_hover == Some(reset))
+                            && app.tuning_scroll_anim.is_none() {
+                            app.redraw_tuning_content_only();
                         }
                     }
                 }
