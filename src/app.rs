@@ -233,6 +233,9 @@ impl AnimState {
             glass::ease_out_value(self.from, self.to, self.started.elapsed().as_secs_f32(), self.duration_ms as f32 / 1000.0)
         }
     }
+    fn active(&self) -> bool {
+        self.started.elapsed().as_millis() < self.duration_ms as u128
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -5228,10 +5231,10 @@ impl App {
                 let snap = self.snapshot();
                 if let Some(glass) = &self.glass {
                     if let Some(panel) = &self.panel_favorite {
-                        glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap);
+                        glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap);
                     }
                     if let Some(panel) = &self.panel_settings_btn {
-                        glass.draw_settings_button(panel, self.layout.settings_btn, &snap);
+                        glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap);
                     }
                 }
             }
@@ -6528,6 +6531,37 @@ impl App {
         }
     }
 
+    /// build-new 113: presented (on-screen) rects for glass
+    /// backdrop sampling. The slide/rise animations translate
+    /// the whole pre-drawn panel via DComp offset; sampling
+    /// at the landed layout rect made the background image
+    /// travel WITH the panel (the tree glued to the sidebar)
+    /// instead of staying put like real glass. AnimState
+    /// shares the DComp ease-out cubic, so current() is the
+    /// presented origin; settled it equals the layout rect.
+    fn sidebar_presented_rect(&self) -> ui::Rect {
+        let mut r = self.layout.sidebar;
+        if let Some(a) = &self.sidebar_anim {
+            r.x = a.current();
+        }
+        r
+    }
+
+    fn control_presented_rect(&self) -> ui::Rect {
+        let mut r = self.layout.control_bar;
+        if let Some(a) = &self.control_anim {
+            r.y = a.current();
+        }
+        r
+    }
+
+    /// Float buttons present at rounded offsets
+    /// (apply_panel_offsets / drag); sample there, not at
+    /// the unrounded layout origin.
+    fn float_presented_rect(r: ui::Rect) -> ui::Rect {
+        ui::Rect::new(r.x.round(), r.y.round(), r.w, r.h)
+    }
+
     fn redraw_ui(&self) {
         let Some(glass) = &self.glass else {
             if !self.logged_no_glass.replace(true) {
@@ -6544,7 +6578,7 @@ impl App {
                 glass.draw_magnifier(panel, self.magnifier_rect, &snap);
             }
         }
-        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
         // build-new 60: during resize drag the merged panel
         // is the sidebar; otherwise the trio.
         if self.sidebar_merged_shown && !self.sidebar_settling
@@ -6553,7 +6587,7 @@ impl App {
         } else if let Some(anim) = &self.sidebar_page_anim {
             let _ = self.render_sidebar_page_frame(anim);
         } else {
-            if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
+            if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.sidebar_presented_rect(), &snap); }
             self.place_thumb_covers();
             if let Some(panel) = &self.panel_sidebar_content {
                 glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
@@ -6565,8 +6599,8 @@ impl App {
         }
         if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
         self.redraw_search_resting();
-        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
-        if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
+        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
+        if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
         if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         self.redraw_settings();
         self.redraw_tuning();
@@ -6582,14 +6616,14 @@ impl App {
     fn redraw_float_buttons(&self) {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
-        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
-        if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
+        if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
+        if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
     }
 
     fn redraw_control(&self) {
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
-        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+        if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
     }
 
     /// Redraw only surfaces carrying the blurred backdrop
@@ -6606,24 +6640,36 @@ impl App {
         }
         // Only surfaces that are on screen: this runs per frame.
         if self.ui_visible {
-            if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.layout.control_bar, &snap); }
+            if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
             if let Some(panel) = &self.panel_capsule { glass.draw_capsule(panel, self.layout.capsule, &snap); }
             if self.current_file.is_some() {
-                if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+                if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
             }
-            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
+            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
+        // build-new 113: control bar sinking on hide has
+        // ui_visible=false already; keep resampling at the
+        // presented y until the animation lands, or the
+        // background travels with the bar.
+        if !self.ui_visible
+            && self.control_anim.map(|a| a.active()).unwrap_or(false) {
+            if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
+        }
         if !self.ui_visible && self.favorite_on_screen() {
-            if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap); }
+            if let Some(panel) = &self.panel_favorite { glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap); }
         }
         if !self.ui_visible && self.settings_btn_on_screen() {
-            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, self.layout.settings_btn, &snap); }
+            if let Some(panel) = &self.panel_settings_btn { glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap); }
         }
         if !self.ui_visible && self.window_on_screen() {
             if let Some(panel) = &self.panel_window { glass.draw_window_controls(panel, self.layout.window_bar, &snap); }
         }
-        if self.sidebar_on_screen() {
+        // build-new 113: retracting sidebar has
+        // sidebar_revealed=false already; keep resampling
+        // the backdrop at the presented x until it lands.
+        if self.sidebar_on_screen()
+            || self.sidebar_anim.map(|a| a.active()).unwrap_or(false) {
             if let Some(anim) = &self.sidebar_page_anim {
                 // build-new 63: PSPage re-samples backdrop per
                 // frame, glass stays live during the slide.
@@ -6635,9 +6681,11 @@ impl App {
                 // path no longer presents merged on its own
                 // unsynchronised rhythm.
             } else {
-                if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.layout.sidebar, &snap); }
-                self.redraw_search_resting();
-                self.redraw_scroll_knob();
+                if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.sidebar_presented_rect(), &snap); }
+                if self.sidebar_on_screen() {
+                    self.redraw_search_resting();
+                    self.redraw_scroll_knob();
+                }
             }
         }
         // build-new 99: while the settings scroll animation
@@ -10325,6 +10373,13 @@ impl App {
             panel.set_offset(self.layout.favorite_btn.x.round(), self.layout.favorite_btn.y.round());
             panel.set_opacity(1.0);
         }
+        // build-new 113: resample at the new spot NOW, not
+        // on the next 12 ms tick, or the background lags
+        // behind the button while dragging.
+        if let (Some(glass), Some(panel)) = (&self.glass, &self.panel_favorite) {
+            glass.draw_favorite_button(panel,
+                Self::float_presented_rect(self.layout.favorite_btn), &self.snapshot());
+        }
         self.commit_dcomp("favorite button drag");
         // build-new 25: glass must resample at the new spot
         // (12 ms throttled; forced while paused).
@@ -10357,6 +10412,12 @@ impl App {
         if let Some(panel) = &self.panel_settings_btn {
             panel.set_offset(self.layout.settings_btn.x.round(), self.layout.settings_btn.y.round());
             panel.set_opacity(1.0);
+        }
+        // build-new 113: resample at the new spot NOW (see
+        // drag_favorite_btn).
+        if let (Some(glass), Some(panel)) = (&self.glass, &self.panel_settings_btn) {
+            glass.draw_settings_button(panel,
+                Self::float_presented_rect(self.layout.settings_btn), &self.snapshot());
         }
         self.commit_dcomp("settings button drag");
         // build-new 25: glass must resample at the new spot
@@ -10637,10 +10698,10 @@ impl App {
             let snap = self.snapshot();
             if which == 0 {
                 if let Some(panel) = &self.panel_favorite {
-                    glass.draw_favorite_button(panel, self.layout.favorite_btn, &snap);
+                    glass.draw_favorite_button(panel, Self::float_presented_rect(self.layout.favorite_btn), &snap);
                 }
             } else if let Some(panel) = &self.panel_settings_btn {
-                glass.draw_settings_button(panel, self.layout.settings_btn, &snap);
+                glass.draw_settings_button(panel, Self::float_presented_rect(self.layout.settings_btn), &snap);
             }
         }
         self.commit_dcomp("float zoom");
