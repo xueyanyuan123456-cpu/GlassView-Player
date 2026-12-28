@@ -343,7 +343,32 @@ struct LiveSlots {
 enum SettingsDrawMode {
     Full,
     Base,
-    Content { base_scroll: f32, overscan: f32 },
+    /// `live_knobs` (build-new 106): slider knobs live on
+    /// their own layer redrawn per scroll frame, so the
+    /// content layer must not paint them (frozen refraction
+    /// under a live knob would double-draw).
+    Content { base_scroll: f32, overscan: f32, live_knobs: bool },
+}
+
+/// Slider fill fraction for one settings row (build-new 106:
+/// shared by the row draw and the live knob layer so the
+/// knob can never disagree with its track).
+fn settings_slider_frac(snap: &UiSnapshot, i: usize) -> f32 {
+    match (snap.settings_page, i) {
+        (2, ui::MEDIA_MAG_SIZE_ROW) => (snap.magnifier_size - 160.0) / 1440.0,
+        (2, ui::MEDIA_MAG_ZOOM_ROW) => (snap.magnifier_zoom - 1.5) / 2.5,
+        (2, ui::MEDIA_CACHE_SECS_ROW) => (snap.cache_secs - 10.0) / 590.0,
+        (2, ui::MEDIA_THUMB_CAP_ROW) => (snap.thumb_cache_mb - 100.0) / 400.0,
+        (2, ui::MEDIA_LIVE_REWIND_ROW) => (snap.live_rewind_gb - 2.0) / 18.0,
+        (_, ui::REFRACTION_SLIDER_ROW) => snap.glass_refraction / 2.0,
+        (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
+        (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
+        (_, ui::RENDER_SCALE_SLIDER_ROW) => (snap.glass_render_scale - 0.5) / 0.5,
+        (_, ui::GLASS_NORMAL_DURATION_ROW) => (snap.normal_anim_duration - 0.10) / 0.50,
+        (_, ui::GLASS_DUST_DURATION_ROW) => (snap.dust_duration - 0.3) / 1.7,
+        (_, ui::GLASS_APPLE_DURATION_ROW) => (snap.apple_anim_duration - 0.10) / 0.90,
+        _ => snap.glass_opacity / 0.95,
+    }.clamp(0.0, 1.0) as f32
 }
 
 pub struct GlassRenderer {
@@ -2763,11 +2788,61 @@ impl GlassRenderer {
     /// their drawn (base) position.
     pub fn draw_settings_content(
         &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
-        base_scroll: f32, overscan: f32,
+        base_scroll: f32, overscan: f32, live_knobs: bool,
     ) {
         self.draw_settings_inner(
             panel, rect, client, snap,
-            SettingsDrawMode::Content { base_scroll, overscan });
+            SettingsDrawMode::Content { base_scroll, overscan, live_knobs });
+    }
+
+    /// build-new 106: slider knobs alone on their own layer
+    /// (clipped to the row viewport by the caller), redrawn
+    /// every scroll frame at the presented scroll so the
+    /// glass refraction resamples the backdrop at the knob's
+    /// real position instead of riding frozen in the content
+    /// layer. Same glass_knob shader + rim as the rows.
+    /// `rect`/`client` are the whole panel (local / window);
+    /// the layer buffer starts at the viewport top, so knob
+    /// centres shift up by the header height.
+    pub fn draw_settings_knobs(
+        &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+    ) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let header_h = ui::settings_header_h(s);
+        let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+        let view = ui::settings_scrolled(
+            Rect::new(0.0, 0.0, rect.w, rect.h), snap.settings_scroll);
+        let buf_client = Rect::new(client.x, client.y + header_h, rect.w, rect.h);
+        let rows = match snap.settings_page {
+            1 => ui::GLASS_PAGE_ROWS,
+            2 => ui::MEDIA_PAGE_ROWS,
+            _ => 0,
+        };
+        for i in 0..rows {
+            let is_slider = (snap.settings_page == 1 && ui::is_slider_row(i))
+                || (snap.settings_page == 2 && ui::is_media_slider_row(i));
+            if !is_slider {
+                continue;
+            }
+            let y = header_h + i as f32 * row_h - snap.settings_scroll;
+            if y + row_h <= header_h || y >= rect.h - 8.0 * s {
+                continue;
+            }
+            let track = ui::slider_track(view, i, s);
+            let cx = track.x + track.w * settings_slider_frac(snap, i);
+            let cy = track.y + track.h / 2.0 - header_h;
+            if !self.glass_knob(buf_client, cx, cy, 9.0 * s, s, snap.glass_opacity) {
+                self.fill_knob_fallback(cx, cy, 9.0 * s);
+            }
+            self.stroke_rounded(
+                Rect::new(cx - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s),
+                9.0 * s, white(0.55), 1.0 * s);
+        }
+        self.end(panel);
     }
 
     /// Scrollbar thumb alone on its own small panel, so it can
@@ -2797,11 +2872,50 @@ impl GlassRenderer {
 
     pub fn draw_tuning_content(
         &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
-        base_scroll: f32, overscan: f32,
+        base_scroll: f32, overscan: f32, live_knobs: bool,
     ) {
         self.draw_tuning_inner(
             panel, rect, client, snap,
-            SettingsDrawMode::Content { base_scroll, overscan });
+            SettingsDrawMode::Content { base_scroll, overscan, live_knobs });
+    }
+
+    /// build-new 106: F6 panel slider knobs on their own
+    /// layer, same recipe as draw_settings_knobs.
+    pub fn draw_tuning_knobs(
+        &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+    ) {
+        self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(snap.scale);
+        let header_h = ui::settings_header_h(s);
+        let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
+        let view = ui::settings_scrolled(
+            Rect::new(0.0, 0.0, rect.w, rect.h), snap.tuning_scroll);
+        let buf_client = Rect::new(client.x, client.y + header_h, rect.w, rect.h);
+        for (i, pp) in crate::tuning::PANEL.iter().enumerate() {
+            let y = header_h + i as f32 * row_h - snap.tuning_scroll;
+            if y + row_h <= header_h || y >= rect.h - 8.0 * s {
+                continue;
+            }
+            let (min, max, _def) = crate::tuning::panel_range(pp.key)
+                .unwrap_or((0.0, 1.0, 0.0));
+            let value = crate::tuning::panel_value(pp.key);
+            let frac = if max > min {
+                ((value - min) / (max - min)).clamp(0.0, 1.0)
+            } else { 0.0 };
+            let track = ui::slider_track(view, i, s);
+            let cx = track.x + track.w * frac;
+            let cy = track.y + track.h / 2.0 - header_h;
+            if !self.glass_knob(buf_client, cx, cy, 9.0 * s, s, snap.glass_opacity) {
+                self.fill_knob_fallback(cx, cy, 9.0 * s);
+            }
+            self.stroke_rounded(
+                Rect::new(cx - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s),
+                9.0 * s, white(0.55), 1.0 * s);
+        }
+        self.end(panel);
     }
 
     fn draw_tuning_inner(
@@ -2840,7 +2954,7 @@ impl GlassRenderer {
         }
         let panel_local = Rect::new(0.0, 0.0, rect.w, rect.h);
         let (eff_scroll, clip) = match mode {
-            SettingsDrawMode::Content { base_scroll, overscan } => (
+            SettingsDrawMode::Content { base_scroll, overscan, .. } => (
                 header_h + base_scroll - overscan,
                 Rect::new(0.0, 0.0, rect.w,
                     (rect.h - header_h - 8.0 * s).max(1.0) + overscan * 2.0),
@@ -2891,10 +3005,15 @@ impl GlassRenderer {
                 white(0.22));
             self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
                 accent(0.90));
-            if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s, snap.glass_opacity) {
-                self.fill_knob_fallback(track.x + track.w * frac, cy, 9.0 * s);
+            // build-new 106: with a live knob layer the knob
+            // is painted there per scroll frame, not frozen
+            // into this content layer.
+            if !matches!(mode, SettingsDrawMode::Content { live_knobs: true, .. }) {
+                if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s, snap.glass_opacity) {
+                    self.fill_knob_fallback(track.x + track.w * frac, cy, 9.0 * s);
+                }
+                self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.55), 1.0 * s);
             }
-            self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.55), 1.0 * s);
             let text = format!("{:.*}", pp.decimals, value);
             self.text(&text, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
             // Divider between the glass group and animation group.
@@ -3025,7 +3144,7 @@ impl GlassRenderer {
         // base_scroll in buffer pixels, independent of the
         // presented scroll; the DComp offset does the rest.
         let (eff_scroll, clip) = match mode {
-            SettingsDrawMode::Content { base_scroll, overscan } => (
+            SettingsDrawMode::Content { base_scroll, overscan, .. } => (
                 header_h + base_scroll - overscan,
                 Rect::new(0.0, 0.0, rect.w,
                     (rect.h - header_h - 8.0 * s).max(1.0) + overscan * 2.0),
@@ -3108,29 +3227,20 @@ impl GlassRenderer {
                 // geometry shared with drag via ui::glass_slider_track.
                 let track = ui::slider_track(view, i, s);
                 let cy = track.y + track.h / 2.0;
-                let frac = match (snap.settings_page, i) {
-                    (2, ui::MEDIA_MAG_SIZE_ROW) => (snap.magnifier_size - 160.0) / 1440.0,
-                    (2, ui::MEDIA_MAG_ZOOM_ROW) => (snap.magnifier_zoom - 1.5) / 2.5,
-                    (2, ui::MEDIA_CACHE_SECS_ROW) => (snap.cache_secs - 10.0) / 590.0,
-                    (2, ui::MEDIA_THUMB_CAP_ROW) => (snap.thumb_cache_mb - 100.0) / 400.0,
-                    (2, ui::MEDIA_LIVE_REWIND_ROW) => (snap.live_rewind_gb - 2.0) / 18.0,
-                    (_, ui::REFRACTION_SLIDER_ROW) => snap.glass_refraction / 2.0,
-                    (_, ui::DISPERSION_SLIDER_ROW) => snap.glass_dispersion,
-                    (_, ui::FROST_SLIDER_ROW) => snap.glass_frost,
-                    (_, ui::RENDER_SCALE_SLIDER_ROW) => (snap.glass_render_scale - 0.5) / 0.5,
-                    (_, ui::GLASS_NORMAL_DURATION_ROW) => (snap.normal_anim_duration - 0.10) / 0.50,
-                    (_, ui::GLASS_DUST_DURATION_ROW) => (snap.dust_duration - 0.3) / 1.7,
-                    (_, ui::GLASS_APPLE_DURATION_ROW) => (snap.apple_anim_duration - 0.10) / 0.90,
-                    _ => snap.glass_opacity / 0.95,
-                }.clamp(0.0, 1.0) as f32;
+                let frac = settings_slider_frac(snap, i);
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w, 5.0 * s), 2.5 * s,
                     white(0.22));
                 self.fill_rounded(Rect::new(track.x, cy - 2.5 * s, track.w * frac, 5.0 * s), 2.5 * s,
                     accent(0.90));
-                if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s, snap.glass_opacity) {
-                    self.fill_knob_fallback(track.x + track.w * frac, cy, 9.0 * s);
+                // build-new 106: with a live knob layer the knob
+                // is painted there per scroll frame, not frozen
+                // into this content layer.
+                if !matches!(mode, SettingsDrawMode::Content { live_knobs: true, .. }) {
+                    if !self.glass_knob(client, track.x + track.w * frac, cy, 9.0 * s, s, snap.glass_opacity) {
+                        self.fill_knob_fallback(track.x + track.w * frac, cy, 9.0 * s);
+                    }
+                    self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.55), 1.0 * s);
                 }
-                self.stroke_rounded(Rect::new(track.x + track.w * frac - 9.0 * s, cy - 9.0 * s, 18.0 * s, 18.0 * s), 9.0 * s, white(0.55), 1.0 * s);
                 self.text(&value, Rect::new(track.x - 52.0 * s, track.y, 48.0 * s, track.h), &fmt.center, fg);
                 continue;
             }

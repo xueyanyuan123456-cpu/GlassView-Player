@@ -340,6 +340,10 @@ struct PopupWindow {
     /// offset/opacity animations carry them along. RefCell:
     /// resized from &self redraws, like the sidebar knob.
     content: std::cell::RefCell<Option<Panel>>,
+    /// build-new 106: live slider-knob layer above the rows
+    /// (below the thumb), redrawn per scroll frame so knob
+    /// refraction resamples instead of riding frozen.
+    knobs: std::cell::RefCell<Option<Panel>>,
     scroll_thumb: std::cell::RefCell<Option<Panel>>,
 }
 
@@ -469,6 +473,12 @@ struct App {
     tuning_scroll_base: std::cell::Cell<f32>,
     tuning_drag: Option<usize>,
     tuning_hover: Option<usize>,
+    /// build-new 106: last slider-row press (row, when, x, y)
+    /// for manual double-click detection (the popup class has
+    /// no CS_DBLCLKS): a second press on the same row inside
+    /// the OS double-click time/distance resets that one
+    /// parameter instead of starting a drag.
+    tuning_last_click: Option<(usize, Instant, i32, i32)>,
     /// Reentrancy guard: hiding a popup fires capture/focus
     /// messages that would otherwise re-enter its close path.
     closing_popup: Option<PopupKind>,
@@ -1416,6 +1426,7 @@ impl App {
             tuning_scroll_base: std::cell::Cell::new(0.0),
             tuning_drag: None,
             tuning_hover: None,
+            tuning_last_click: None,
             closing_popup: None,
             popup_anims: [None, None, None, None],
             scale,
@@ -2254,6 +2265,32 @@ impl App {
         self.redraw_settings_layers(false, true);
     }
 
+    /// build-new 106: repaint the live knob layer at the
+    /// presented scroll (snapshot carries scroll_now). Runs
+    /// on every scroll tick frame and with every layered
+    /// redraw; never while a capture is armed (the capture
+    /// collapses to the full draw, knobs included) or while
+    /// the page spring owns the panel.
+    pub(super) fn redraw_settings_knobs(&self) {
+        let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) else {
+            return;
+        };
+        if !self.settings_open || self.page_anim.is_some()
+            || glass.any_capture_armed() {
+            return;
+        }
+        let r = self.popup_rect(PopupKind::Settings);
+        let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
+        let viewport = settings_content_rect(local, self.scale);
+        if let Some(panel) = popup.knobs.borrow_mut().as_mut() {
+            let _ = panel.resize_clipped(viewport, viewport.h,
+                (28.0 * self.scale, 20.0 * self.scale));
+            panel.set_offset(0.0, 0.0);
+            glass.draw_settings_knobs(panel, local, r, &self.snapshot());
+            panel.set_visible(true);
+        }
+    }
+
     fn redraw_settings_layers(&self, draw_base: bool, draw_content: bool) {
         // build-new 45: while the page spring runs, PSPage owns
         // the base panel pixels (240 Hz tick, latest backdrop);
@@ -2320,13 +2357,15 @@ impl App {
                 let _ = panel.resize_clipped(viewport, content_h,
                     (28.0 * self.scale, 20.0 * self.scale));
                 glass.draw_settings_content(
-                    panel, local, content_client, &snap, base, over);
+                    panel, local, content_client, &snap, base, over,
+                    popup.knobs.borrow().is_some());
                 if self.settings_scroll_anim.is_none() {
                     panel.set_offset(0.0,
                         -(over + (self.settings_scroll_now() - base)));
                 }
                 panel.set_visible(true);
             }
+            self.redraw_settings_knobs();
             self.sync_settings_scroll_thumb(false);
         }
         self.commit_dcomp("settings layers");
@@ -2363,6 +2402,9 @@ impl App {
     fn set_settings_layers_visible(&self, visible: bool) {
         if let Some(popup) = &self.settings_popup {
             if let Some(panel) = popup.content.borrow().as_ref() {
+                panel.set_visible(visible);
+            }
+            if let Some(panel) = popup.knobs.borrow().as_ref() {
                 panel.set_visible(visible);
             }
             if let Some(panel) = popup.scroll_thumb.borrow().as_ref() {
@@ -2436,6 +2478,26 @@ impl App {
         self.redraw_tuning_layers(false, true);
     }
 
+    /// build-new 106: tuning mirror of redraw_settings_knobs.
+    fn redraw_tuning_knobs(&self) {
+        let (Some(glass), Some(popup)) = (&self.glass, &self.tuning_popup) else {
+            return;
+        };
+        if !self.tuning_open || glass.any_capture_armed() {
+            return;
+        }
+        let r = self.popup_rect(PopupKind::Tuning);
+        let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
+        let viewport = settings_content_rect(local, self.scale);
+        if let Some(panel) = popup.knobs.borrow_mut().as_mut() {
+            let _ = panel.resize_clipped(viewport, viewport.h,
+                (28.0 * self.scale, 20.0 * self.scale));
+            panel.set_offset(0.0, 0.0);
+            glass.draw_tuning_knobs(panel, local, r, &self.snapshot());
+            panel.set_visible(true);
+        }
+    }
+
     /// Mirror of redraw_settings_layers (build-new 99).
     fn redraw_tuning_layers(&self, draw_base: bool, draw_content: bool) {
         let (Some(glass), Some(popup)) = (&self.glass, &self.tuning_popup) else {
@@ -2477,13 +2539,15 @@ impl App {
                 let _ = panel.resize_clipped(viewport, content_h,
                     (28.0 * self.scale, 20.0 * self.scale));
                 glass.draw_tuning_content(
-                    panel, local, content_client, &snap, base, over);
+                    panel, local, content_client, &snap, base, over,
+                    popup.knobs.borrow().is_some());
                 if self.tuning_scroll_anim.is_none() {
                     panel.set_offset(0.0,
                         -(over + (self.tuning_scroll_now() - base)));
                 }
                 panel.set_visible(true);
             }
+            self.redraw_tuning_knobs();
             self.sync_tuning_scroll_thumb(false);
         }
         self.commit_dcomp("tuning layers");
@@ -2514,6 +2578,9 @@ impl App {
     fn set_tuning_layers_visible(&self, visible: bool) {
         if let Some(popup) = &self.tuning_popup {
             if let Some(panel) = popup.content.borrow().as_ref() {
+                panel.set_visible(visible);
+            }
+            if let Some(panel) = popup.knobs.borrow().as_ref() {
                 panel.set_visible(visible);
             }
             if let Some(panel) = popup.scroll_thumb.borrow().as_ref() {
@@ -2554,6 +2621,7 @@ impl App {
             self.tuning_scroll = 0.0;
             self.tuning_drag = None;
             self.tuning_hover = None;
+            self.tuning_last_click = None;
             self.hover = Hit::None;
             self.wake_ui_for_popup();
             self.resample_backdrop_if_paused();
@@ -2617,6 +2685,39 @@ impl App {
                 "tuning slider end row={row} {}={} persist={ok}",
                 pp.key, crate::tuning::panel_value(pp.key)));
         }
+    }
+
+    /// build-new 106: is this press the second half of a
+    /// double-click on the same slider row? OS double-click
+    /// time and distance (DPI-aware), same row only.
+    fn tuning_double_click(&self, row: usize, x: i32, y: i32) -> bool {
+        let Some((last_row, when, cx, cy)) = self.tuning_last_click else {
+            return false;
+        };
+        if last_row != row {
+            return false;
+        }
+        let dbl_ms = unsafe { GetDoubleClickTime() } as u128;
+        if when.elapsed().as_millis() > dbl_ms {
+            return false;
+        }
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        let tol_x = (unsafe { GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi) } / 2).max(4);
+        let tol_y = (unsafe { GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi) } / 2).max(4);
+        (x - cx).abs() <= tol_x && (y - cy).abs() <= tol_y
+    }
+
+    /// build-new 106: double-click one slider row: that
+    /// parameter alone back to default, live + persisted,
+    /// every other value untouched. No marker dot (xue).
+    fn tuning_reset_one(&mut self, row: usize) {
+        let Some(pp) = crate::tuning::PANEL.get(row) else { return };
+        let value = crate::tuning::reset_one(pp.key);
+        let ok = crate::tuning::persist();
+        self.log(&format!(
+            "tuning reset one row={row} {}={value:?} persist={ok}", pp.key));
+        self.redraw_tuning();
+        self.redraw_ui();
     }
 
     fn tuning_reset(&mut self) {
@@ -2746,6 +2847,11 @@ impl App {
             self.redraw_tuning();
         } else if !layered {
             self.redraw_tuning();
+        } else {
+            // build-new 106: live knob refraction per frame,
+            // mirror of the settings scroll tick.
+            self.redraw_tuning_knobs();
+            self.commit_dcomp("tuning knob frame");
         }
     }
 
@@ -4547,7 +4653,7 @@ impl App {
         // enter/exit/page-fallback motion carries them), with
         // the scrollbar thumb above it. Creation failure just
         // leaves the old single-panel draw in place.
-        let (content, scroll_thumb) = if matches!(kind, PopupKind::Settings | PopupKind::Tuning) {
+        let (content, knobs, scroll_thumb) = if matches!(kind, PopupKind::Settings | PopupKind::Tuning) {
             let viewport = settings_content_rect(home, self.scale);
             let over = sidebar_overscan(self.scale);
             let content = glass::create_panel_clipped(
@@ -4560,6 +4666,20 @@ impl App {
                 panel.set_offset(0.0, -over);
                 panel.set_visible(true);
             }
+            // build-new 106: knob layer clipped to the same
+            // viewport, buffer exactly viewport-sized (knobs
+            // are repainted at the presented scroll, no
+            // overscan). Hidden until the first layered redraw.
+            let knobs = glass::create_panel_clipped(
+                &self.dcomp_device, &self.factory, &self.device,
+                &panel.visual, viewport, viewport.h,
+                (28.0 * self.scale, 20.0 * self.scale),
+                if kind == PopupKind::Settings { "settings-knobs" } else { "tuning-knobs" }, self.paths.logs.join("app.log"),
+            ).map_err(|e| self.log(&format!("knob layer failed: {e}"))).ok();
+            if let Some(panel) = &knobs {
+                panel.set_offset(0.0, 0.0);
+                panel.set_visible(false);
+            }
             let thumb_rect = ui::Rect::new(
                 home.w - 8.0 * self.scale, viewport.y,
                 3.0 * self.scale, 24.0 * self.scale);
@@ -4571,15 +4691,16 @@ impl App {
             if let Some(panel) = &scroll_thumb {
                 panel.set_visible(false);
             }
-            (content, scroll_thumb)
+            (content, knobs, scroll_thumb)
         } else {
-            (None, None)
+            (None, None, None)
         };
         self.commit_dcomp("popup create");
         self.log(&format!("{name} popup created visual3_ok={}", panel.visual3_ok()));
         *self.popup_slot(kind) = Some(PopupWindow {
             hwnd, _target: target, _root: root, panel,
             content: std::cell::RefCell::new(content),
+            knobs: std::cell::RefCell::new(knobs),
             scroll_thumb: std::cell::RefCell::new(scroll_thumb),
         });
         true
@@ -11777,6 +11898,12 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
             if let (PopupKind::Tuning, Some(row)) = (kind, app.tuning_drag) {
+                // A real drag is not half of a double-click.
+                if let Some((_, _, cx, cy)) = app.tuning_last_click {
+                    if (x - cx).abs() > 8 || (y - cy).abs() > 8 {
+                        app.tuning_last_click = None;
+                    }
+                }
                 app.set_tuning_slider(row, local, x as f32);
                 return LRESULT(0);
             }
@@ -11914,8 +12041,19 @@ unsafe extern "system" fn popup_wnd_proc(
                         app.set_tuning_open(false, "close button");
                     } else if let Some(row) = app.tuning_row_at(local, x as f32, y as f32) {
                         if row == crate::tuning::PANEL.len() {
+                            app.tuning_last_click = None;
                             app.tuning_reset();
+                        } else if app.tuning_double_click(row, x, y) {
+                            // Second press: reset this one only,
+                            // no drag starts, so the value the
+                            // first press set is replaced by the
+                            // default and persisted once.
+                            app.tuning_last_click = None;
+                            app.tuning_drag = None;
+                            app.tuning_reset_one(row);
                         } else {
+                            app.tuning_last_click =
+                                Some((row, Instant::now(), x, y));
                             app.tuning_drag = Some(row);
                             app.set_tuning_slider(row, local, x as f32);
                         }

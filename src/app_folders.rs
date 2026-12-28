@@ -243,9 +243,15 @@ impl App {
         } else if !layered {
             // No content layer (creation failed): old path.
             self.redraw_settings();
+        } else {
+            // build-new 106: rows ride the compositor offset;
+            // slider knobs repaint per frame at the presented
+            // scroll so their refraction stays live. Same
+            // ease formula as the DComp animation, so knob
+            // and track stay glued.
+            self.redraw_settings_knobs();
+            self.commit_dcomp("settings knob frame");
         }
-        // Layered and still moving: the compositor owns the
-        // rows; this tick only watches for the settle.
     }
 
     fn stop_settings_scroll_tick(&mut self) {

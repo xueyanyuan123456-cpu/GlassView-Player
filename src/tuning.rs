@@ -269,6 +269,19 @@ pub fn panel_value(key: &str) -> f32 {
     }
 }
 
+/// build-new 106: one panel parameter back to its shipped
+/// default, live (double-click a slider row). Other
+/// parameters untouched. Caller persists. Returns the
+/// default now in effect.
+pub fn reset_one(key: &str) -> Option<f32> {
+    let param = PARAMS.iter().find(|p| p.key == key)?;
+    let mut guard = TUNING.write().unwrap();
+    let mut t = guard.unwrap_or_default();
+    (param.set)(&mut t, param.def);
+    *guard = Some(t);
+    Some(param.def)
+}
+
 /// Panel "恢复默认": the 20 panel parameters back to the
 /// shipped defaults, live. Caller persists.
 pub fn reset_panel() {
@@ -715,6 +728,12 @@ mod tests {
         assert_eq!(set_live("玻璃_色散偏移系数", 99.0), Some(2.0));
         assert_eq!(panel_value("玻璃_色散偏移系数"), 2.0);
         assert_eq!(set_live("不存在", 1.0), None);
+        // build-new 106: single reset restores only that one.
+        assert_eq!(set_live("动画_侧边栏时长ms", 1000.0), Some(1000.0));
+        assert_eq!(reset_one("玻璃_色散偏移系数"), Some(0.45));
+        assert_eq!(panel_value("玻璃_色散偏移系数"), 0.45);
+        assert_eq!(panel_value("动画_侧边栏时长ms"), 1000.0);
+        assert_eq!(reset_one("不存在"), None);
         reset_panel();
         assert_eq!(panel_value("玻璃_色散偏移系数"), 0.45);
         assert_eq!(panel_value("动画_侧边栏时长ms"), 320.0);
