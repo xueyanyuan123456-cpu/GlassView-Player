@@ -86,23 +86,24 @@ impl App {
             self.scale_layer(ring, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
             self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)]);
         } else {
-            // build-new 87: glass bubble, no burst. Same UI
-            // liquid-glass material as the buttons, redrawn
-            // live on the DwmFlush tick (tick_glass_bubble)
-            // with a growing radius while the yellow star
-            // wobbles inside; bubble and yellow star fade
-            // away slowly, white star springs in late.
-            // Button frame never moves.
+            // build-new 88: glass bubble replaces the outer
+            // ring (snapshot flag hides the button circle).
+            // Same UI liquid-glass material, redrawn live on
+            // the DwmFlush tick: constant-speed growth past
+            // the ring size, then spring shrink back to
+            // exactly the ring, where finish hands the
+            // circle back to the button surface.
             self.favorite_bubble = true;
             let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             glass.draw_glass_bubble(ring, side, center, radius * 0.9,
                                     self.scale, self.settings.glass_opacity);
             ring.set_visible(true);
             self.scale_layer(ring, &[(0.0, 1.0), (1.0, 1.0)]);
-            // Translucent so the star shows through the glass;
-            // slow fade-out, no pop.
-            self.fade_layer(ring, &[(0.0, 0.0), (0.10, 0.62),
-                (0.55, 0.62), (1.0, 0.0)]);
+            // Mostly solid like the ring it replaces, still
+            // translucent enough for the star to show through.
+            // No fade-out: it settles as the ring itself.
+            self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.80),
+                (1.15, 0.80)]);
             // Yellow star: wobble with the bubble, then
             // shrink and fade away gently.
             self.scale_layer(on, &[(0.0, 1.0), (0.18, 1.06), (0.36, 0.97),
@@ -127,12 +128,12 @@ impl App {
         self.ensure_spring_tick();
     }
 
-    /// build-new 87: one DwmFlush frame of the glass bubble.
-    /// Radius grows (ease-out, slight wobble synced with the
-    /// star) and the glass shader recomputes refraction at
-    /// the new size over the current backdrop -- real-time
-    /// UI glass, not a scaled picture. Fade is the layer
-    /// opacity animation set at start.
+    /// build-new 88: one DwmFlush frame of the glass bubble.
+    /// Constant-speed growth past the outer ring, then a
+    /// spring shrink back to ring size; the glass shader
+    /// recomputes refraction at the new size over the
+    /// current backdrop every frame -- real-time UI glass,
+    /// not a scaled picture.
     pub(super) fn tick_glass_bubble(&mut self) {
         let Some(at) = self.favorite_anim else { return };
         let Some(glass) = &self.glass else { return };
@@ -140,10 +141,22 @@ impl App {
         let rect = self.layout.favorite_btn;
         let side = (rect.w * 2.0).round().max(2.0);
         let radius = rect.w * (11.5 / 46.0);
-        let t = (at.elapsed().as_secs_f32() / 1.15).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
-        let wobble = 1.0 + 0.05 * (t * 22.0).sin() * (1.0 - t);
-        let r = radius * (0.9 + 1.15 * ease) * wobble;
+        // Outer ring radius (button glass circle).
+        let ring_r = ((rect.w - 2.0) / 2.0).max(1.0);
+        let elapsed = at.elapsed().as_secs_f32();
+        // Phase 1 (0..0.55s): constant-speed (linear) growth
+        // from inside the star to past the ring size.
+        // Phase 2: spring shrink back to exactly ring_r,
+        // overshooting slightly under before settling --
+        // synced with the star wobble keys above.
+        let r = if elapsed < 0.55 {
+            let t = elapsed / 0.55;
+            radius * 0.9 + (ring_r * 1.18 - radius * 0.9) * t
+        } else {
+            let e = crate::morph::spring_progress(
+                elapsed - 0.55, 0.38, 0.55);
+            ring_r * 1.18 + (ring_r - ring_r * 1.18) * e
+        };
         let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         let ring = &self.native.star[2];
         glass.draw_glass_bubble(ring, side, center, r,

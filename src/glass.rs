@@ -122,6 +122,9 @@ pub struct UiSnapshot<'a> {
     pub current_favorited: bool,
     /// The star is on its own animation layers right now.
     pub star_animating: bool,
+    /// build-new 88: unfavorite bubble replaces the outer
+    /// ring; skip the button glass circle while it lives.
+    pub favorite_bubble: bool,
     /// build-new 37 Apple pop scale per float button [star, gear].
     pub float_scale: [f32; 2],
     /// Sidebar shows the favorites list instead of the folder.
@@ -2492,8 +2495,14 @@ impl GlassRenderer {
         let k = snap.float_scale[0].clamp(0.05, 1.2);
         let (cw, ch) = ((rect.w - 2.0) * k, (rect.h - 2.0) * k);
         let local = Rect::new(ox + (rect.w - cw) / 2.0, oy + (rect.h - ch) / 2.0, cw, ch);
-        self.glass_panel_at(rect, local, local.h / 2.0, s, snap.glass_opacity, ox, oy);
-        if snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton {
+        // build-new 88: during unfavorite the outer ring is
+        // gone; the live glass bubble (star layer) grows past
+        // it and springs back to exactly this circle.
+        if !snap.favorite_bubble {
+            self.glass_panel_at(rect, local, local.h / 2.0, s, snap.glass_opacity, ox, oy);
+        }
+        if !snap.favorite_bubble
+            && (snap.hover == Hit::FavoriteButton || snap.pressed == Hit::FavoriteButton) {
             self.fill_rounded(local, local.h / 2.0, white(0.10));
         }
         if !snap.star_animating {

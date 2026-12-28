@@ -608,6 +608,13 @@ struct App {
     /// in the same instant read the OLD chain and overwrote
     /// the toggle back (menu looked broken, state inverted).
     amf_pending: std::cell::RefCell<std::collections::HashMap<u64, bool>>,
+    /// build-new 88: AMF auto-disable reason for the current
+    /// file (>1080p pixels or container fps >= 50), only
+    /// checked while the user switch is on. User switch
+    /// (settings) and actual mount are separate layers:
+    /// mounted = user on && auto-disable reason is None.
+    amf_auto_disabled: Option<String>,
+    amf_mounted: bool,
     /// build-new 80: optimistic track selection (kind -> id)
     /// so rapid cycle clicks advance instead of re-reading the
     /// not-yet-applied selected flag.
@@ -1358,6 +1365,8 @@ impl App {
             prop_cache: std::cell::RefCell::new(PropCache::default()),
             cmd_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
             amf_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
+            amf_auto_disabled: None,
+            amf_mounted: false,
             track_pending: std::cell::RefCell::new(std::collections::HashMap::new()),
             sidebar_anim: None,
             settle_at: None,
@@ -1563,6 +1572,7 @@ impl App {
         set_option(&api, handle, "sub-auto", "fuzzy");
         set_option(&api, handle, "sub-visibility",
             if self.settings.subtitle_enabled { "yes" } else { "no" });
+        self.amf_mounted = self.settings.amf_frc_enabled;
         if self.settings.amf_frc_enabled {
             set_option(
                 &api,
@@ -2012,6 +2022,13 @@ impl App {
             // value mpv actually paces display-resample with.
             ("显示刷新".into(), fps("estimated-display-fps")),
             ("分辨率".into(), resolution),
+            ("AMF插帧".into(), if !self.settings.amf_frc_enabled {
+                "关".to_string()
+            } else if let Some(reason) = &self.amf_auto_disabled {
+                format!("已自动禁用（{reason}）")
+            } else {
+                "开".to_string()
+            }),
             ("视频编码".into(), codec),
             ("视频码率".into(), bitrate("video-bitrate")),
             ("音频码率".into(), bitrate("audio-bitrate")),
@@ -2608,6 +2625,10 @@ impl App {
                     }
                 }
                 MPV_EVENT_PLAYBACK_RESTART => {
+                    // build-new 88: fallback if video params
+                    // arrived late (streams); no-op when the
+                    // user AMF switch is off or state unchanged.
+                    self.check_amf_auto_disable();
                     self.render_frame_forced();
                     if self.thumb_hold.is_some() {
                         let soon = Instant::now() + std::time::Duration::from_millis(400);
@@ -2615,6 +2636,7 @@ impl App {
                     }
                 }
                 MPV_EVENT_FILE_LOADED => {
+                    self.check_amf_auto_disable();
                     self.update_title();
                     self.render_frame();
                 }
@@ -5005,6 +5027,7 @@ impl App {
                 self.float_pop[1].as_ref().map(|p| p.motion.pop_scale()).unwrap_or(1.0),
             ],
             star_animating: self.favorite_anim.is_some(),
+            favorite_bubble: self.favorite_bubble,
             favorites_mode: self.favorites_mode,
             search_button_hidden: self.search_open || matches!(&self.morph, Some(m) if m.search),
             amf_frc_enabled: self.settings.amf_frc_enabled,
@@ -6986,45 +7009,91 @@ impl App {
     /// vf readback log prove removal; fallback clears the
     /// whole chain if the label is somehow absent.
     fn apply_amf_frc(&mut self, enabled: bool) {
+        // build-new 88: this is the USER switch only. Actual
+        // mount = user on && current file not auto-disabled;
+        // sync_amf_mount reconciles the vf chain.
+        self.settings.amf_frc_enabled = enabled;
+        self.save_settings();
+        if enabled {
+            self.check_amf_auto_disable();
+        } else {
+            self.amf_auto_disabled = None;
+            self.sync_amf_mount();
+        }
+    }
+
+    /// build-new 88: >1080p (pixel count) or container
+    /// fps >= 50 auto-disables AMF for this file. Reads
+    /// properties mpv already parsed for playback (same
+    /// ones the Tab stats use); zero cost when user off.
+    fn check_amf_auto_disable(&mut self) {
+        if !self.settings.amf_frc_enabled {
+            return;
+        }
+        let w = self.get_property_int("video-params/dw")
+            .or_else(|| self.get_property_int("width"));
+        let h = self.get_property_int("video-params/dh")
+            .or_else(|| self.get_property_int("height"));
+        let fps = self.get_property_double("container-fps");
+        let mut reasons = Vec::new();
+        if let (Some(w), Some(h)) = (w, h) {
+            if w > 0 && h > 0 && w * h > 1920 * 1080 {
+                reasons.push(format!("分辨率 {w}×{h} > 1080p"));
+            }
+        }
+        if let Some(fps) = fps {
+            if fps >= 50.0 {
+                reasons.push(format!("帧率 {fps:.2} ≥ 50"));
+            }
+        }
+        let reason = if reasons.is_empty() { None }
+            else { Some(reasons.join("，")) };
+        if reason != self.amf_auto_disabled {
+            self.log(&format!("amf auto-disable -> {reason:?}"));
+            self.amf_auto_disabled = reason;
+        }
+        self.sync_amf_mount();
+    }
+
+    /// Reconcile the vf chain with the effective AMF state.
+    /// Only sends a command when the mount state changes.
+    fn sync_amf_mount(&mut self) {
+        let want = self.settings.amf_frc_enabled
+            && self.amf_auto_disabled.is_none();
+        if want == self.amf_mounted {
+            return;
+        }
         let profile = self.settings.amf_frc_profile.clone();
-        let cmd = if enabled {
+        let cmd = if want {
             format!("vf set @amf:amf_frc=profile={profile}")
         } else {
             "vf del @amf".to_string()
         };
-        // build-new 80: optimistic update. The command is
-        // async (queued, not executed); reading vf back in
-        // the same instant returned the OLD chain and
-        // overwrote the toggle, so the menu/Alt+S looked
-        // broken and the state inverted. Show the target
-        // now; calibrate_amf verifies on COMMAND_REPLY.
-        self.settings.amf_frc_enabled = enabled;
-        self.save_settings();
+        // Optimistic (build-new 80): show target now,
+        // calibrate_amf verifies on COMMAND_REPLY.
+        self.amf_mounted = want;
         match self.command_id(&cmd) {
             Some(id) => {
-                self.amf_pending.borrow_mut().insert(id, enabled);
+                self.amf_pending.borrow_mut().insert(id, want);
                 self.log(&format!(
-                    "amf_frc target={enabled} cmd={cmd:?} queued (optimistic)"));
+                    "amf_frc mount={want} cmd={cmd:?} queued (optimistic)"));
             }
             None => {
-                // Queue rejected outright: roll back now.
-                self.settings.amf_frc_enabled = !enabled;
-                self.save_settings();
+                self.amf_mounted = !want;
                 self.log(&format!(
-                    "amf_frc target={enabled} cmd={cmd:?} queue rejected, rolled back"));
+                    "amf_frc mount={want} cmd={cmd:?} queue rejected, rolled back"));
             }
         }
     }
 
     /// Runs on COMMAND_REPLY for an AMF vf command: mpv has
     /// executed it, so a vf readback now tells the truth.
+    /// Calibrates the MOUNT layer only; the user switch and
+    /// auto-disable reason are never rewritten here.
     fn calibrate_amf(&mut self, target: bool, error: i32) {
         let vf = self.get_property_string("vf").unwrap_or_default();
         let active = vf.contains("amf_frc");
         if !target && active {
-            // del executed but filter still present: only now
-            // is the vf clr fallback justified (79 fired it
-            // on a stale readback and cleared other filters).
             self.log(&format!(
                 "amf_frc del left filter in vf={vf:?}, clearing chain"));
             if let Some(id) = self.command_id("vf clr \"\"") {
@@ -7034,9 +7103,8 @@ impl App {
         }
         if active != target {
             self.log(&format!(
-                "amf_frc calibrate target={target} error={error} vf={vf:?} active={active}, rolling back"));
-            self.settings.amf_frc_enabled = active;
-            self.save_settings();
+                "amf_frc calibrate target={target} error={error} vf={vf:?} active={active}, mount corrected"));
+            self.amf_mounted = active;
             self.redraw_ui();
         } else {
             self.log(&format!(
