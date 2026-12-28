@@ -7976,12 +7976,10 @@ impl App {
         if hit == Hit::Video || hit == Hit::None {
             return false;
         }
-        // build-new 90: while a favorite/pin animation plays,
-        // the star ignores the mouse entirely (no click, no
-        // drag; wheel and middle-click are locked likewise).
-        if hit == Hit::FavoriteButton && self.favorite_anim.is_some() {
-            return true;
-        }
+        // build-new 91: click stays live during a favorite/
+        // pin animation (re-click feel); only drag, wheel
+        // and middle-click are locked (guards in
+        // drag_favorite_btn / on_wheel / ToggleMagnifier).
         if matches!(hit, Hit::FavoriteButton | Hit::SettingsButton) {
             self.stop_float_zoom();
         }
