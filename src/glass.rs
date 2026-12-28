@@ -2091,7 +2091,8 @@ impl GlassRenderer {
     /// backdrop sampling; panel-local centre is side/2.
     pub fn draw_glass_bubble(&self, panel: &Panel, side: f32,
                              center_client: (f32, f32), r: f32,
-                             scale: f32, opacity: f64) {
+                             scale: f32, opacity: f64,
+                             hover_fill: bool) {
         if r <= 1.0 || !self.begin(panel) {
             return;
         }
@@ -2106,6 +2107,12 @@ impl GlassRenderer {
             self.fill_circle(c, c, r, color(0.75, 0.90, 1.0, 0.10));
             self.stroke_rounded(Rect::new(c - r, c - r, r * 2.0, r * 2.0), r,
                 color(0.85, 0.95, 1.0, 0.85), (r * 0.06).max(1.0));
+        }
+        // build-new 92: the 10% hover fill rides inside the
+        // bubble (same white as the button surface) so it
+        // does not pop in at the handoff frame.
+        if hover_fill {
+            self.fill_circle(c, c, r, white(0.10));
         }
         self.end(panel);
     }

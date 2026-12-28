@@ -8298,8 +8298,12 @@ impl App {
     /// Favorite button drag: 1:1 pointer tracking past the
     /// click threshold; position persists on release.
     fn drag_favorite_btn(&mut self, x: i32, y: i32) {
-        // build-new 90: animation owns the button; no dragging.
-        if self.favorite_anim.is_some() { return; }
+        // build-new 92: dragging during the star animation
+        // is allowed again -- the star layers are children
+        // of the button visual and follow the parent offset,
+        // and the bubble samples the live rect each tick.
+        // (Wheel zoom stays locked: it changes the size the
+        // animation snapshotted.)
         let tol = 4.0 * self.scale;
         if !self.fav_dragged
             && ((x - self.fav_press.0) as f32).hypot((y - self.fav_press.1) as f32) <= tol

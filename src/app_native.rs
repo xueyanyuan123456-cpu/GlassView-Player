@@ -56,8 +56,9 @@ impl App {
     /// yellow star vanishes and the white star springs in.
     pub(super) fn start_star_anim(&mut self, favorited: bool) {
         // build-new 90: zoom settles first; the animation
-        // snapshots this exact size and the mouse is locked
-        // for its duration, so layers never misalign.
+        // snapshots this exact size. Wheel zoom stays
+        // locked for its duration (build-new 92: dragging
+        // is allowed, layers follow the parent visual).
         self.stop_float_zoom();
         // One dust host only: a re-click supersedes particles
         // still flying from the previous toggle.
@@ -100,15 +101,20 @@ impl App {
             self.favorite_bubble = true;
             let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
             glass.draw_glass_bubble(ring, side, center, radius * 0.2,
-                                    self.scale, self.settings.glass_opacity);
+                                    self.scale, self.settings.glass_opacity,
+                                    self.hover == Hit::FavoriteButton
+                                        || self.pressed_hit == Hit::FavoriteButton);
             ring.set_visible(true);
             self.scale_layer(ring, &[(0.0, 1.0), (1.0, 1.0)]);
             // Mostly solid like the ring it replaces. The
             // stars sit ABOVE this layer (build-new 89), so
             // their brightness is unaffected.
-            // No fade-out: it settles as the ring itself.
+            // build-new 92: opacity rises 0.80 -> 1.0 over
+            // the last 0.2s so the handoff to the 100%
+            // button ring has no brightness step (the 20%
+            // video bleed used to vanish in one frame).
             self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.80),
-                (1.15, 0.80)]);
+                (0.95, 0.80), (1.15, 1.0)]);
             // Yellow star: wobble with the bubble, then
             // shrink and fade away gently.
             self.scale_layer(on, &[(0.0, 1.0), (0.18, 1.06), (0.36, 0.97),
@@ -169,7 +175,9 @@ impl App {
         let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         let ring = &self.native.star[2];
         glass.draw_glass_bubble(ring, side, center, r,
-                                self.scale, self.settings.glass_opacity);
+                                self.scale, self.settings.glass_opacity,
+                                self.hover == Hit::FavoriteButton
+                                    || self.pressed_hit == Hit::FavoriteButton);
     }
 
     pub(super) fn star_anim_done(&self) -> bool {
@@ -240,10 +248,13 @@ impl App {
                 panel.set_opacity(0.0);
             }
         }
-        self.redraw_float_buttons();
+        // build-new 92: hide the layers BEFORE presenting
+        // the button surface, then commit in the same tick,
+        // so no frame shows bubble + ring double-stacked.
         for panel in &self.native.star {
             panel.set_visible(false);
         }
+        self.redraw_float_buttons();
         self.commit_dcomp("star anim end");
     }
 
