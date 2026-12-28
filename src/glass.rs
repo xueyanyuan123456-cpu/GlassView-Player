@@ -2075,6 +2075,37 @@ impl GlassRenderer {
         self.end(panel);
     }
 
+    /// build-new 86: bubble for the unfavorite pop. Drawn
+    /// once into the ring layer: translucent bubble shell
+    /// with a highlight, plus droplets around it that fly
+    /// outward when the layer scales up at the pop.
+    pub fn draw_bubble_layer(&self, panel: &Panel, side: f32, radius: f32) {
+        if !self.begin(panel) {
+            return;
+        }
+        let c = side / 2.0;
+        let r = radius * 1.55;
+        self.fill_circle(c, c, r, color(0.75, 0.90, 1.0, 0.10));
+        self.stroke_rounded(Rect::new(c - r, c - r, r * 2.0, r * 2.0), r,
+            color(0.85, 0.95, 1.0, 0.85), radius * 0.09);
+        // Specular highlight, upper left.
+        self.fill_circle(c - r * 0.42, c - r * 0.48, radius * 0.22,
+            color(1.0, 1.0, 1.0, 0.75));
+        self.fill_circle(c - r * 0.18, c - r * 0.68, radius * 0.10,
+            color(1.0, 1.0, 1.0, 0.55));
+        // Droplets ringing the bubble; invisible until the
+        // pop scale carries them out (layer fades in late
+        // copies are not needed: they sit on the shell).
+        for i in 0..10 {
+            let a = i as f32 * std::f32::consts::TAU / 10.0 + 0.31;
+            let d = r * 1.02;
+            self.fill_circle(c + a.cos() * d, c + a.sin() * d,
+                radius * (0.10 + 0.05 * ((i % 3) as f32)),
+                color(0.80, 0.93, 1.0, 0.80));
+        }
+        self.end(panel);
+    }
+
     /// build-new 68: the playing-row frame, drawn once into its
     /// own surface; movement is a compositor offset animation.
     pub fn draw_highlight(&self, panel: &Panel, w: f32, h: f32, scale: f32) {

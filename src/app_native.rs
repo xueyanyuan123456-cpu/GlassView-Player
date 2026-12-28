@@ -50,11 +50,10 @@ impl App {
     // ---- favorite star -------------------------------------
 
     /// Favorite: the yellow star pops with a ring burst.
-    /// Unfavorite (build-new 81): the white star sits static
-    /// underneath from the first frame; the yellow star over
-    /// it dissolves via the existing dust (Thanos) effect,
-    /// 1.2 s, revealing the white where the yellow crumbles.
-    /// Dust failure falls back to the old sink-and-rise.
+    /// Unfavorite (build-new 86): bubble pop. The yellow
+    /// star wobbles inside a growing bubble inside the
+    /// (unmoving) button frame; the bubble bursts, the
+    /// yellow star vanishes and the white star springs in.
     pub(super) fn start_star_anim(&mut self, favorited: bool) {
         // One dust host only: a re-click supersedes particles
         // still flying from the previous toggle.
@@ -87,50 +86,38 @@ impl App {
             self.scale_layer(ring, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
             self.fade_layer(ring, &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)]);
         } else {
-            ring.set_visible(false);
-            // White underneath, static and full opacity; kept
-            // hidden only until the dust first frame covers
-            // it, so it never flashes over the yellow star.
-            self.scale_layer(off, &[(0.0, 1.0), (0.01, 1.0)]);
-            off.set_opacity(1.0);
-            off.set_visible(false);
-            self.scale_layer(on, &[(0.0, 1.0), (0.01, 1.0)]);
-            on.set_opacity(1.0);
-            on.set_visible(true);
-            // Capture only the yellow star (transparent
-            // around it); glass and white stay out of the
-            // particles.
-            glass.begin_capture_sized(side as u32, side as u32);
-            glass.draw_star_layer(on, side, radius, 0);
-            let captured = glass.take_capture();
-            let dust_rect = ui::Rect::new(rect.x + ox, rect.y + oy, side, side);
-            let dissolved = match captured {
-                Some((_w, _h, pixels)) => self.dust_play_pixels_drift(
-                    pixels, dust_rect, side / 2.0, 1.2, false, 1.0, 2.0, 0.65),
-                None => false,
-            };
-            if dissolved {
-                // Dust first frame is on screen covering the
-                // white star; swap entity for white beneath.
-                self.native.star[1].set_visible(true);
-                self.native.star[0].set_visible(false);
-            } else {
-                // Fallback: old sink-and-rise.
-                let on = &self.native.star[0];
-                let off = &self.native.star[1];
-                off.set_visible(true);
-                self.scale_layer(on, &[(0.0, 1.0), (0.08, 1.12), (0.26, 0.45)]);
-                self.fade_layer(on, &[(0.0, 1.0), (0.08, 1.0), (0.26, 0.0)]);
-                if let Err(e) = self.dcomp_device.animate_offset_y(
-                    &on.visual, &[(0.0, oy), (0.08, oy - 3.0), (0.26, oy + rect.h * 0.22)]) {
-                    self.log(&format!("native drop failed: {e}"));
-                }
-                self.scale_layer(off, &spring_keys(0.5, 1.0, 0.16, 0.36, 0.72, 0.50));
-                self.fade_layer(off, &[(0.0, 0.0), (0.16, 0.0), (0.28, 1.0)]);
+            // build-new 86: bubble pop replaces the dust
+            // dissolve. The button frame (button surface)
+            // never moves; inside it the yellow star wobbles
+            // in a growing bubble, the bubble bursts at
+            // ~0.55 s (shell + droplets scale out and fade),
+            // the yellow star vanishes with it and the white
+            // star springs in with a bounce.
+            glass.draw_bubble_layer(ring, side, radius);
+            ring.set_visible(true);
+            // Yellow star: gentle wobble while the bubble
+            // grows, gone at the pop.
+            self.scale_layer(on, &[(0.0, 1.0), (0.18, 1.06), (0.36, 0.97),
+                (0.52, 1.10), (0.56, 1.10), (0.60, 0.0)]);
+            self.fade_layer(on, &[(0.0, 1.0), (0.55, 1.0), (0.60, 0.0)]);
+            if let Err(e) = self.dcomp_device.animate_offset_x(
+                &on.visual, &[(0.0, ox), (0.14, ox - 2.0), (0.28, ox + 2.0),
+                    (0.42, ox - 1.5), (0.55, ox)]) {
+                self.log(&format!("bubble wobble failed: {e}"));
             }
+            // Bubble: grows with a wobble, bursts outward.
+            self.scale_layer(ring, &[(0.0, 0.55), (0.16, 0.92), (0.30, 1.02),
+                (0.44, 0.98), (0.55, 1.08), (0.72, 1.45)]);
+            self.fade_layer(ring, &[(0.0, 0.0), (0.08, 1.0), (0.55, 1.0),
+                (0.72, 0.0)]);
+            // White star: hidden until the pop, then springs
+            // in with overshoot (bounce).
+            off.set_visible(true);
+            self.scale_layer(off, &spring_keys(0.35, 1.0, 0.56, 0.38, 0.52, 0.42));
+            self.fade_layer(off, &[(0.0, 0.0), (0.56, 0.0), (0.62, 1.0)]);
         }
         self.favorite_anim = Some(Instant::now());
-        self.favorite_anim_dur = STAR_SECONDS;
+        self.favorite_anim_dur = if favorited { STAR_SECONDS } else { 1.0 };
         self.redraw_float_buttons();
         self.redraw_control();
         self.commit_dcomp("star anim");
