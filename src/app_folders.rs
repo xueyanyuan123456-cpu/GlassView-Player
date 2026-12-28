@@ -39,7 +39,7 @@ impl App {
         self.redraw_settings();
     }
 
-    fn settings_rows(&self) -> usize {
+    pub(super) fn settings_rows(&self) -> usize {
         match self.settings_page {
             1 => ui::GLASS_PAGE_ROWS,
             2 => ui::MEDIA_PAGE_ROWS,
@@ -48,7 +48,7 @@ impl App {
         }
     }
 
-    fn settings_max_scroll(&self) -> f32 {
+    pub(super) fn settings_max_scroll(&self) -> f32 {
         let h = self.popup_rect(PopupKind::Settings).h;
         ui::settings_max_scroll(h, self.settings_rows(), self.scale)
     }
@@ -65,6 +65,24 @@ impl App {
         ui::settings_scrolled(panel, self.settings_scroll_now())
     }
 
+    /// Scrollbar thumb (top, height) in panel-local coords
+    /// for a presented scroll value; None when the page fits.
+    /// Same geometry the old single-panel draw used.
+    pub(super) fn settings_thumb_geom(&self, scroll: f32) -> Option<(f32, f32)> {
+        let rect = self.popup_rect(PopupKind::Settings);
+        let s = ui::sane_scale(self.scale);
+        let clip = settings_content_rect(
+            ui::Rect::new(0.0, 0.0, rect.w, rect.h), self.scale);
+        let max = self.settings_max_scroll();
+        if max <= 0.5 {
+            return None;
+        }
+        let thumb = (clip.h * clip.h / (clip.h + max))
+            .max(24.0 * s).min(clip.h);
+        let ty = clip.y + (clip.h - thumb) * (scroll / max).clamp(0.0, 1.0);
+        Some((ty, thumb))
+    }
+
     /// route_click for the settings panel, scroll applied.
     pub(super) fn settings_route(&self, panel: ui::Rect, x: f32, y: f32) -> ui::ClickRoute {
         if ui::settings_close_rect(panel, self.scale).contains(x, y) {
@@ -78,7 +96,11 @@ impl App {
     }
 
     /// Same distance setting, duration and ease-out as the
-    /// sidebar list.
+    /// sidebar list. build-new 99: native compositor scroll
+    /// like the sidebar — rows are pre-rendered in an
+    /// overscan layer and the wheel only retargets its DComp
+    /// OffsetY (plus the thumb's), zero D2D per frame. A
+    /// redraw happens only on rebase or hover clear.
     pub(super) fn settings_wheel(&mut self, delta: i32) {
         if self.slider_drag.is_some() || self.page_anim.is_some() {
             return;
@@ -95,13 +117,79 @@ impl App {
         if self.settings_edit.is_some() {
             self.commit_settings_edit();
         }
+        let had_hover = self.hover != Hit::None;
         self.hover = Hit::None;
+        let duration_ms =
+            (150.0 + (target - from).abs() * 0.12).min(300.0) as u32;
+        let over = sidebar_overscan(self.scale);
+        let layered = self.settings_popup.as_ref()
+            .map(|p| p.content.borrow().is_some()).unwrap_or(false);
+        if layered {
+            // Rebase first if either end leaves the buffer,
+            // keeping the presented position identical across
+            // the redraw (sidebar recipe).
+            let base = self.settings_scroll_base.get();
+            let stale_page = self.settings_scroll_base_page.get() != page as u8;
+            if stale_page
+                || (target - base).abs() > over - 40.0 * self.scale
+                || (from - base).abs() > over - 40.0 * self.scale {
+                let new_base = if stale_page {
+                    from
+                } else {
+                    target - (target - from).signum() * over * 0.35
+                };
+                self.settings_scroll_base.set(new_base);
+                self.settings_scroll_base_page.set(page as u8);
+                self.redraw_settings_content_only();
+            } else if had_hover {
+                // Paint the hover highlight out before it rides
+                // along with the moving rows.
+                self.redraw_settings_content_only();
+            }
+            let base = self.settings_scroll_base.get();
+            // Pin the presented position (clears any running
+            // offset animation), then arm the new one from
+            // exactly there: interruption never jumps.
+            if let Some(popup) = &self.settings_popup {
+                if let Some(panel) = popup.content.borrow().as_ref() {
+                    panel.set_offset(0.0, -(over + (from - base)));
+                }
+                if let (Some(panel), Some((ty, _))) = (
+                    popup.scroll_thumb.borrow().as_ref(),
+                    self.settings_thumb_geom(from),
+                ) {
+                    let r = self.popup_rect(PopupKind::Settings);
+                    panel.set_offset(r.w - 8.0 * self.scale, ty);
+                }
+            }
+            self.commit_dcomp("settings scroll pin");
+            let log = self.paths.logs.join("app.log");
+            if let Some(popup) = &self.settings_popup {
+                if let Some(panel) = popup.content.borrow().as_ref() {
+                    glass::animate_deferred(
+                        &self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                        -(over + (from - base)),
+                        -(over + (target - base)),
+                        duration_ms, &log);
+                }
+                if let (Some(panel), Some((ty_from, _)), Some((ty_to, _))) = (
+                    popup.scroll_thumb.borrow().as_ref(),
+                    self.settings_thumb_geom(from),
+                    self.settings_thumb_geom(target),
+                ) {
+                    glass::animate_deferred(
+                        &self.dcomp_device, &panel.visual, AnimProp::OffsetY,
+                        ty_from, ty_to, duration_ms, &log);
+                }
+            }
+            self.commit_dcomp("settings scroll");
+        }
         self.settings_scroll[page] = target;
         self.settings_scroll_anim = Some(AnimState {
             started: Instant::now(),
             from,
             to: target,
-            duration_ms: (150.0 + (target - from).abs() * 0.12).min(300.0) as u32,
+            duration_ms,
             linear: false,
         });
         self.start_settings_scroll_tick();
@@ -136,22 +224,53 @@ impl App {
     pub(super) fn on_settings_scroll_tick(&mut self) {
         let Some((_, pending)) = &self.settings_scroll_tick else { return };
         pending.store(false, Ordering::Release);
+        if !self.settings_open {
+            // Closed mid-scroll: stop the tick only; landing
+            // would jump the fading panel.
+            self.stop_settings_scroll_tick();
+            return;
+        }
         let done = self.settings_scroll_anim
             .map(|a| a.started.elapsed().as_millis() >= a.duration_ms as u128)
             .unwrap_or(true);
-        if done || !self.settings_open {
+        let layered = self.settings_popup.as_ref()
+            .map(|p| p.content.borrow().is_some()).unwrap_or(false);
+        if done {
             self.stop_settings_scroll();
-        }
-        if self.settings_open {
+            // One settle redraw: fresh glass, hover, knob
+            // refraction at the landed position.
+            self.redraw_settings();
+        } else if !layered {
+            // No content layer (creation failed): old path.
             self.redraw_settings();
         }
+        // Layered and still moving: the compositor owns the
+        // rows; this tick only watches for the settle.
     }
 
-    /// Land at the target and end the tick thread.
-    pub(super) fn stop_settings_scroll(&mut self) {
+    fn stop_settings_scroll_tick(&mut self) {
         self.settings_scroll_anim = None;
         if let Some((running, _)) = self.settings_scroll_tick.take() {
             running.store(false, Ordering::Release);
+        }
+    }
+
+    /// Land at the target and end the tick thread, pinning
+    /// the row layer and thumb at the landed offset.
+    pub(super) fn stop_settings_scroll(&mut self) {
+        let was_animating = self.settings_scroll_anim.is_some();
+        self.stop_settings_scroll_tick();
+        if was_animating && self.settings_open {
+            let over = sidebar_overscan(self.scale);
+            let base = self.settings_scroll_base.get();
+            if let Some(popup) = &self.settings_popup {
+                if let Some(panel) = popup.content.borrow().as_ref() {
+                    panel.set_offset(0.0,
+                        -(over + (self.settings_scroll_now() - base)));
+                }
+            }
+            self.sync_settings_scroll_thumb(true);
+            self.commit_dcomp("settings scroll land");
         }
     }
 
@@ -194,6 +313,7 @@ impl App {
         }
         // The "+" leaves the panel as the capsule grows.
         self.redraw_settings();
+        self.update_name_ime();
     }
 
     /// Animated close. The morph captures the capsule first.
@@ -243,6 +363,7 @@ impl App {
         }
         self.name_error = "";
         self.redraw_settings();
+        self.update_name_ime();
     }
 
     /// Click while naming: inside the capsule keeps typing
@@ -334,6 +455,7 @@ impl App {
             panel.set_visible(true);
         }
         self.commit_dcomp("name resting");
+        self.update_name_ime();
     }
 
     pub(super) fn redraw_name_resting(&self) {

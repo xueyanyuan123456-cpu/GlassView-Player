@@ -331,6 +331,18 @@ struct LiveSlots {
     generation: usize,
 }
 
+/// Which slice of the settings panel one draw paints
+/// (build-new 99): Full is the old single-panel composite
+/// (capture paths), Base is glass/header/close only, and
+/// Content is the overscan row layer that scrolls by DComp
+/// offset with zero per-frame D2D work.
+#[derive(Clone, Copy)]
+enum SettingsDrawMode {
+    Full,
+    Base,
+    Content { base_scroll: f32, overscan: f32 },
+}
+
 pub struct GlassRenderer {
     log_path: std::path::PathBuf,
     d2d_factory: ID2D1Factory1,
@@ -1143,6 +1155,38 @@ impl GlassRenderer {
         *self.captured.borrow_mut() = None;
         self.capture_size.set(None);
         self.capture_armed.set(true);
+    }
+
+    /// True while the next draw is redirected to a capture,
+    /// live-dust, or morph-content target. Split-layer redraws
+    /// must collapse to the old single full draw then, or the
+    /// first layer would consume the arm and capture only part
+    /// of the panel (build-new 99).
+    pub fn any_capture_armed(&self) -> bool {
+        self.capture_armed.get()
+            || self.live_armed.get()
+            || self.content_armed.get().is_some()
+    }
+
+    /// Width of input-bar text in the exact title_ellipsis
+    /// format draw_input_bar uses, for IME caret placement.
+    pub fn measure_input_text(&self, text: &str, scale: f32, max_w: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let Some(fmt) = self.formats(scale) else { return 0.0 };
+        let wide_text = wide(text);
+        let s = ui::sane_scale(scale);
+        unsafe {
+            self.dwrite.CreateTextLayout(
+                &wide_text, &fmt.title_ellipsis, max_w.max(10.0), 28.0 * s)
+        }
+        .map(|layout| {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = unsafe { layout.GetMetrics(&mut m) };
+            m.width
+        })
+        .unwrap_or(0.0)
     }
 
     /// build-new 31: capture into an explicit size (float-pair
@@ -2636,6 +2680,45 @@ impl GlassRenderer {
     }
 
     pub fn draw_settings(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.draw_settings_inner(panel, rect, client, snap, SettingsDrawMode::Full);
+    }
+
+    /// Glass base + header + close button only; the row layer
+    /// above it is untouched, so backdrop ticks stay cheap
+    /// while settings is open (build-new 99).
+    pub fn draw_settings_base(&self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot) {
+        self.draw_settings_inner(panel, rect, client, snap, SettingsDrawMode::Base);
+    }
+
+    /// Rows only, pre-rendered around `base_scroll` with
+    /// `overscan` above/below the viewport, exactly like the
+    /// sidebar content layer. `client` must already be shifted
+    /// by the caller so glass knobs sample the backdrop at
+    /// their drawn (base) position.
+    pub fn draw_settings_content(
+        &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+        base_scroll: f32, overscan: f32,
+    ) {
+        self.draw_settings_inner(
+            panel, rect, client, snap,
+            SettingsDrawMode::Content { base_scroll, overscan });
+    }
+
+    /// Scrollbar thumb alone on its own small panel, so it can
+    /// ride the same DComp offset animation as the rows.
+    pub fn draw_settings_scroll_thumb(&self, panel: &Panel, w: f32, h: f32, scale: f32) {
+        if !self.begin(panel) {
+            return;
+        }
+        let s = ui::sane_scale(scale);
+        self.fill_rounded(Rect::new(0.0, 0.0, w, h), 1.5 * s, white(0.35));
+        self.end(panel);
+    }
+
+    fn draw_settings_inner(
+        &self, panel: &Panel, rect: Rect, client: Rect, snap: &UiSnapshot,
+        mode: SettingsDrawMode,
+    ) {
         self.lens.set((snap.glass_refraction as f32, snap.glass_dispersion as f32, snap.glass_frost as f32));
         let Some(fmt) = self.formats(snap.scale) else { return };
         if !self.begin(panel) {
@@ -2645,8 +2728,9 @@ impl GlassRenderer {
         let header_h = ui::settings_header_h(s);
         let row_h = ui::settings_row_pitch(Rect::new(0.0, 0.0, rect.w, rect.h), s);
         let local = Rect::new(1.0, 1.0, rect.w - 2.0, rect.h - 2.0);
-        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
         let fg = ink(0.92);
+        if !matches!(mode, SettingsDrawMode::Content { .. }) {
+        self.glass_panel(client, local, 28.0 * s, s, snap.glass_opacity);
         self.text(
             match snap.settings_page {
                 1 => "玻璃外观",
@@ -2667,6 +2751,11 @@ impl GlassRenderer {
         let (cx, cy, g) = (close.x + close.w / 2.0, close.y + close.h / 2.0, 6.0 * s);
         self.line(cx - g, cy - g, cx + g, cy + g, fg, 1.8 * s);
         self.line(cx + g, cy - g, cx - g, cy + g, fg, 1.8 * s);
+        }
+        if matches!(mode, SettingsDrawMode::Base) {
+            self.end(panel);
+            return;
+        }
         let main_rows: [(&str, String, &str); ui::SETTINGS_ROWS] = [
             ("长按→键倍速", format!("{:.2}x", snap.hold_speed), "点击切换 · 中键输入"),
             ("方向键快进/快退", format!("{:.0} 秒", snap.click_seek_seconds), "点击切换 · 中键输入"),
@@ -2734,13 +2823,27 @@ impl GlassRenderer {
             _ => &main_rows,
         };
         let panel_local = Rect::new(0.0, 0.0, rect.w, rect.h);
-        let view = ui::settings_scrolled(panel_local, snap.settings_scroll);
-        let clip = Rect::new(0.0, header_h, rect.w, (rect.h - header_h - 8.0 * s).max(1.0));
+        // Content layer: row i lands at overscan + i*pitch -
+        // base_scroll in buffer pixels, independent of the
+        // presented scroll; the DComp offset does the rest.
+        let (eff_scroll, clip) = match mode {
+            SettingsDrawMode::Content { base_scroll, overscan } => (
+                header_h + base_scroll - overscan,
+                Rect::new(0.0, 0.0, rect.w,
+                    (rect.h - header_h - 8.0 * s).max(1.0) + overscan * 2.0),
+            ),
+            _ => (
+                snap.settings_scroll,
+                Rect::new(0.0, header_h, rect.w,
+                    (rect.h - header_h - 8.0 * s).max(1.0)),
+            ),
+        };
+        let view = ui::settings_scrolled(panel_local, eff_scroll);
         unsafe {
             self.d2d.PushAxisAlignedClip(&d2d_rect(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         for (i, (label, value, hint)) in rows.iter().enumerate() {
-            let y = header_h + i as f32 * row_h - snap.settings_scroll;
+            let y = header_h + i as f32 * row_h - eff_scroll;
             // Fully hidden rows draw nothing (no stray knobs).
             if y + row_h <= clip.y || y >= clip.bottom() { continue; }
             let row = ui::settings_row_rect(view, i, s);
@@ -2897,7 +3000,7 @@ impl GlassRenderer {
         }
         unsafe { self.d2d.PopAxisAlignedClip(); }
         let max = ui::settings_max_scroll(rect.h, rows.len(), s);
-        if max > 0.5 {
+        if matches!(mode, SettingsDrawMode::Full) && max > 0.5 {
             let thumb = (clip.h * clip.h / (clip.h + max)).max(24.0 * s).min(clip.h);
             let ty = clip.y + (clip.h - thumb) * (snap.settings_scroll / max).clamp(0.0, 1.0);
             self.fill_rounded(Rect::new(rect.w - 8.0 * s, ty, 3.0 * s, thumb), 1.5 * s, white(0.35));

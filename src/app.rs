@@ -80,9 +80,14 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow, CANDIDATEFORM, COMPOSITIONFORM,
+    CFS_CANDIDATEPOS, CFS_POINT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
+    VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_M, VK_O, VK_PROCESSKEY, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -328,6 +333,12 @@ struct PopupWindow {
     _target: IDCompositionTarget,
     _root: IDCompositionVisual,
     panel: Panel,
+    /// build-new 99 (settings only): overscan row layer and
+    /// scrollbar thumb, children of `panel` so popup
+    /// offset/opacity animations carry them along. RefCell:
+    /// resized from &self redraws, like the sidebar knob.
+    content: std::cell::RefCell<Option<Panel>>,
+    scroll_thumb: std::cell::RefCell<Option<Panel>>,
 }
 
 /// build-new 77: observed-property cache. Hot properties are
@@ -703,6 +714,11 @@ struct App {
     settings_scroll: [f32; 4],
     settings_scroll_anim: Option<AnimState>,
     settings_scroll_tick: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// build-new 99: scroll offset the settings content layer
+    /// was pre-rendered around, and for which page. Cell:
+    /// redraw_settings is &self.
+    settings_scroll_base: std::cell::Cell<f32>,
+    settings_scroll_base_page: std::cell::Cell<u8>,
     /// New-folder name input (settings popup).
     name_open: bool,
     name_text: String,
@@ -976,6 +992,26 @@ fn sidebar_content_rect(sidebar: ui::Rect, scale: f32) -> ui::Rect {
 /// normal scrolling never rebases mid-animation.
 fn sidebar_overscan(scale: f32) -> f32 {
     900.0 * ui::sane_scale(scale)
+}
+
+/// Settings row viewport in panel-local coords: below the
+/// header, above the bottom inset (the old draw clip).
+fn settings_content_rect(rect: ui::Rect, scale: f32) -> ui::Rect {
+    let s = ui::sane_scale(scale);
+    let header = ui::settings_header_h(s);
+    ui::Rect::new(0.0, header, rect.w, (rect.h - header - 8.0 * s).max(2.0))
+}
+
+/// IME composition/candidate messages. While naming or
+/// searching these must reach DefWindowProcW so the IME can
+/// compose and commit Chinese text as WM_CHAR; swallowing
+/// them was build-new 98's "cannot type Chinese" bug.
+fn is_ime_message(msg: u32) -> bool {
+    matches!(msg,
+        WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION
+        | WM_IME_COMPOSITION | WM_IME_CHAR | WM_IME_NOTIFY
+        | WM_IME_SETCONTEXT | WM_IME_CONTROL
+        | WM_IME_COMPOSITIONFULL | WM_IME_REQUEST)
 }
 
 /// Bottom corner radii for the sidebar content clip: frame
@@ -1462,6 +1498,8 @@ impl App {
             settings_scroll: [0.0; 4],
             settings_scroll_anim: None,
             settings_scroll_tick: None,
+            settings_scroll_base: std::cell::Cell::new(0.0),
+            settings_scroll_base_page: std::cell::Cell::new(255),
             name_open: false,
             name_text: String::new(),
             name_error: "",
@@ -2161,22 +2199,219 @@ impl App {
     }
 
     fn redraw_settings(&self) {
-        self.redraw_name_resting();
+        self.redraw_settings_layers(true, true);
+    }
+
+    /// Backdrop-tick redraw: glass base only. The row layer
+    /// is static between state changes (like the sidebar
+    /// content), so the 12 ms tick no longer repaints every
+    /// row and knob shader (build-new 99).
+    fn redraw_settings_base_only(&self) {
+        self.redraw_settings_layers(true, false);
+    }
+
+    /// Row layer only (wheel rebase / hover clear): the glass
+    /// base underneath is untouched.
+    pub(super) fn redraw_settings_content_only(&self) {
+        self.redraw_settings_layers(false, true);
+    }
+
+    fn redraw_settings_layers(&self, draw_base: bool, draw_content: bool) {
         // build-new 45: while the page spring runs, PSPage owns
-        // the panel pixels (240 Hz tick, latest backdrop); a
-        // normal redraw (backdrop tick, hover) would stomp the
-        // sliding frame with the landed page. Settle/cancel
-        // redraws the real page.
+        // the base panel pixels (240 Hz tick, latest backdrop);
+        // a normal redraw (backdrop tick, hover) would stomp
+        // the sliding frame with the landed page. The row layer
+        // is hidden for the slide; settle/cancel redraws it.
         if self.page_anim.is_some() {
+            self.redraw_name_resting();
             return;
         }
-        if let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) {
-            if self.settings_open {
-                let r = self.popup_rect(PopupKind::Settings);
-                let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
-                glass.draw_settings(&popup.panel, local, r, &self.snapshot());
+        let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) else {
+            return;
+        };
+        if !self.settings_open {
+            return;
+        }
+        let r = self.popup_rect(PopupKind::Settings);
+        let local = ui::Rect::new(0.0, 0.0, r.w, r.h);
+        // Capture paths (dust / live dust / morph content) arm
+        // the next draw: collapse to the old single full draw
+        // so the capture is the whole panel, and never let the
+        // name capsule consume the arm first.
+        if glass.any_capture_armed() {
+            // Hide the row layer or it would double-draw over
+            // the captured full panel; the next normal redraw
+            // (morph land / page settle / reopen) restores it.
+            self.set_settings_layers_visible(false);
+            glass.draw_settings(&popup.panel, local, r, &self.snapshot());
+            return;
+        }
+        self.redraw_name_resting();
+        if popup.content.borrow().is_none() {
+            // Layer creation failed at popup birth: old path.
+            glass.draw_settings(&popup.panel, local, r, &self.snapshot());
+            return;
+        }
+        let snap = self.snapshot();
+        if draw_base {
+            glass.draw_settings_base(&popup.panel, local, r, &snap);
+        }
+        if draw_content {
+            let over = sidebar_overscan(self.scale);
+            let page = self.settings_page.min(3);
+            let base = if self.settings_scroll_anim.is_none()
+                || self.settings_scroll_base_page.get() != page {
+                // Settled: recenter the overscan buffer on the
+                // target so the next wheel never rebases.
+                let target = self.settings_scroll[page as usize]
+                    .clamp(0.0, self.settings_max_scroll());
+                self.settings_scroll_base.set(target);
+                self.settings_scroll_base_page.set(page);
+                target
+            } else {
+                self.settings_scroll_base.get()
+            };
+            let viewport = settings_content_rect(local, self.scale);
+            let content_h = viewport.h + over * 2.0;
+            // Knobs sample the backdrop at their drawn (base)
+            // position: shift the client origin to match the
+            // buffer coordinates the rows are painted in.
+            let header = ui::settings_header_h(ui::sane_scale(self.scale));
+            let content_client = ui::Rect::new(r.x, r.y - (over - header), r.w, r.h);
+            if let Some(panel) = popup.content.borrow_mut().as_mut() {
+                let _ = panel.resize_clipped(viewport, content_h,
+                    (28.0 * self.scale, 20.0 * self.scale));
+                glass.draw_settings_content(
+                    panel, local, content_client, &snap, base, over);
+                if self.settings_scroll_anim.is_none() {
+                    panel.set_offset(0.0,
+                        -(over + (self.settings_scroll_now() - base)));
+                }
+                panel.set_visible(true);
+            }
+            self.sync_settings_scroll_thumb(false);
+        }
+        self.commit_dcomp("settings layers");
+    }
+
+    /// Place/draw the settings scrollbar thumb for the
+    /// presented scroll. While a scroll animation owns its
+    /// offset, only the pixels refresh; `pin` forces the
+    /// offset (landing). Hidden when the page fits.
+    pub(super) fn sync_settings_scroll_thumb(&self, pin: bool) {
+        let (Some(glass), Some(popup)) = (&self.glass, &self.settings_popup) else {
+            return;
+        };
+        let mut slot = popup.scroll_thumb.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        let Some((ty, thumb_h)) =
+            self.settings_thumb_geom(self.settings_scroll_now()) else {
+            panel.set_visible(false);
+            return;
+        };
+        let r = self.popup_rect(PopupKind::Settings);
+        let rect = ui::Rect::new(r.w - 8.0 * self.scale, ty,
+            3.0 * self.scale, thumb_h);
+        let _ = panel.resize(rect);
+        if pin || self.settings_scroll_anim.is_none() {
+            panel.set_offset(rect.x, rect.y);
+        }
+        panel.set_visible(true);
+        glass.draw_settings_scroll_thumb(panel, rect.w, rect.h, self.scale);
+    }
+
+    /// Show/hide the settings row layer + thumb together
+    /// (hidden while the page spring owns the base panel).
+    fn set_settings_layers_visible(&self, visible: bool) {
+        if let Some(popup) = &self.settings_popup {
+            if let Some(panel) = popup.content.borrow().as_ref() {
+                panel.set_visible(visible);
+            }
+            if let Some(panel) = popup.scroll_thumb.borrow().as_ref() {
+                panel.set_visible(visible
+                    && self.settings_thumb_geom(self.settings_scroll_now()).is_some());
             }
         }
+        self.commit_dcomp("settings layers visible");
+    }
+
+    /// Point the IME composition + candidate windows at a
+    /// self-drawn caret. Coordinates are client pixels of
+    /// `hwnd`; without this the candidate box floats wherever
+    /// the IME last left it (build-new 99).
+    fn set_ime_caret(&self, hwnd: HWND, caret: (f32, f32), candidate: (f32, f32)) {
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if himc.is_invalid() {
+                return;
+            }
+            let comp = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: windows::Win32::Foundation::POINT {
+                    x: caret.0.round() as i32,
+                    y: caret.1.round() as i32,
+                },
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCompositionWindow(himc, &comp);
+            let cand = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: windows::Win32::Foundation::POINT {
+                    x: candidate.0.round() as i32,
+                    y: candidate.1.round() as i32,
+                },
+                rcArea: RECT::default(),
+            };
+            let _ = ImmSetCandidateWindow(himc, &cand);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+
+    /// Caret x inside an input capsule, mirroring
+    /// draw_input_bar: text origin + measured width + 2,
+    /// capped before the close glyph.
+    fn input_caret_x(&self, bar: ui::Rect, text: &str, magnifier: bool) -> f32 {
+        let s = ui::sane_scale(self.scale);
+        let tx = if magnifier { 56.0 * s } else { 24.0 * s };
+        let tw = self.glass.as_ref()
+            .map(|g| g.measure_input_text(
+                text, self.scale, (bar.w - 110.0 * s).max(10.0)))
+            .unwrap_or(0.0);
+        (bar.x + tx + tw + 2.0 * s).min(bar.right() - 44.0 * s)
+    }
+
+    /// Name capsule: focus lives on the settings popup, so
+    /// its IME context gets popup-local coordinates; the main
+    /// window context gets the same point in main-client
+    /// coordinates in case focus stayed there.
+    pub(super) fn update_name_ime(&self) {
+        if !self.name_open {
+            return;
+        }
+        let bar = self.name_bar_client();
+        let caret_x = self.input_caret_x(bar, &self.name_text, false);
+        let caret = (caret_x, bar.y + bar.h / 2.0);
+        let candidate = (caret_x, bar.bottom() + 4.0 * self.scale);
+        self.set_ime_caret(self.hwnd, caret, candidate);
+        if let Some(popup) = &self.settings_popup {
+            let pop = self.popup_rect(PopupKind::Settings);
+            self.set_ime_caret(popup.hwnd,
+                (caret.0 - pop.x, caret.1 - pop.y),
+                (candidate.0 - pop.x, candidate.1 - pop.y));
+        }
+    }
+
+    /// Search capsule: main-window client coordinates.
+    pub(super) fn update_search_ime(&self) {
+        if !self.search_open {
+            return;
+        }
+        let bar = ui::sidebar_search_bar(self.layout.sidebar, self.scale);
+        let caret_x = self.input_caret_x(bar, &self.search_text, true);
+        self.set_ime_caret(self.hwnd,
+            (caret_x, bar.y + bar.h / 2.0),
+            (caret_x, bar.bottom() + 4.0 * self.scale));
     }
 
     /// Folder playlist via the in-memory scan cache. Cache
@@ -3601,9 +3836,46 @@ impl App {
         };
         panel.set_opacity(1.0);
         panel.set_visible(true);
+        // build-new 99: settings rows live on their own
+        // overscan layer (child of the base panel, so popup
+        // enter/exit/page-fallback motion carries them), with
+        // the scrollbar thumb above it. Creation failure just
+        // leaves the old single-panel draw in place.
+        let (content, scroll_thumb) = if kind == PopupKind::Settings {
+            let viewport = settings_content_rect(home, self.scale);
+            let over = sidebar_overscan(self.scale);
+            let content = glass::create_panel_clipped(
+                &self.dcomp_device, &self.factory, &self.device,
+                &panel.visual, viewport, viewport.h + over * 2.0,
+                (28.0 * self.scale, 20.0 * self.scale),
+                "settings-content", self.paths.logs.join("app.log"),
+            ).map_err(|e| self.log(&format!("settings content layer failed: {e}"))).ok();
+            if let Some(panel) = &content {
+                panel.set_offset(0.0, -over);
+                panel.set_visible(true);
+            }
+            let thumb_rect = ui::Rect::new(
+                home.w - 8.0 * self.scale, viewport.y,
+                3.0 * self.scale, 24.0 * self.scale);
+            let scroll_thumb = glass::create_panel(
+                &self.dcomp_device, &self.factory, &self.device,
+                &panel.visual, thumb_rect,
+                "settings-scroll-thumb", self.paths.logs.join("app.log"),
+            ).map_err(|e| self.log(&format!("settings scroll thumb failed: {e}"))).ok();
+            if let Some(panel) = &scroll_thumb {
+                panel.set_visible(false);
+            }
+            (content, scroll_thumb)
+        } else {
+            (None, None)
+        };
         self.commit_dcomp("popup create");
         self.log(&format!("{name} popup created visual3_ok={}", panel.visual3_ok()));
-        *self.popup_slot(kind) = Some(PopupWindow { hwnd, _target: target, _root: root, panel });
+        *self.popup_slot(kind) = Some(PopupWindow {
+            hwnd, _target: target, _root: root, panel,
+            content: std::cell::RefCell::new(content),
+            scroll_thumb: std::cell::RefCell::new(scroll_thumb),
+        });
         true
     }
 
@@ -5242,7 +5514,14 @@ impl App {
                 self.redraw_scroll_knob();
             }
         }
-        self.redraw_settings();
+        // build-new 99: while the settings scroll animation
+        // runs, the compositor owns the rows; the 12 ms
+        // backdrop path must not repaint settings at all or
+        // it fights the offset animation for the UI thread.
+        // Settled, only the glass base tracks the backdrop.
+        if self.settings_scroll_anim.is_none() {
+            self.redraw_settings_base_only();
+        }
         self.redraw_stats();
         if let (Some(popup), Some(rect)) = (&self.menu_popup, self.menu_rect) {
             let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
@@ -7423,10 +7702,15 @@ impl App {
         };
         // First frame before the logical flip is visible: at
         // progress 0 it is the old page, pixel-equal content.
+        // The row layer hides first or it would cover the
+        // sliding frame painted into the base panel.
+        self.set_settings_layers_visible(false);
         if let Err(e) = self.render_page_frame(&anim) {
             self.log(&format!("page: first frame failed ({e}), slide+fade fallback"));
+            self.set_settings_layers_visible(true);
             return false;
         }
+        self.commit_dcomp("settings page slide");
         self.settings_page = to;
         // One message per compositor frame (240 Hz here),
         // same clock as the morph tick.
@@ -9367,6 +9651,7 @@ impl App {
         }
         self.animate_search(true);
         self.redraw_ui();
+        self.update_search_ime();
     }
 
     fn close_search(&mut self) {
@@ -9420,6 +9705,7 @@ impl App {
             panel.set_visible(true);
         }
         self.commit_dcomp("search resting");
+        self.update_search_ime();
     }
 
     /// Backdrop-tick redraw so the capsule glass tracks the
@@ -9445,6 +9731,7 @@ impl App {
             }
         }
         self.apply_search_filter();
+        self.update_search_ime();
     }
 
     fn apply_search_filter(&mut self) {
@@ -9845,7 +10132,9 @@ impl App {
             } else {
                 active = true;
             }
-            if self.settings_open {
+            // Scroll animation owns the rows; the settle
+            // redraw shows the landed toggle state.
+            if self.settings_open && self.settings_scroll_anim.is_none() {
                 self.redraw_settings();
             }
         }
@@ -10100,6 +10389,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
     if let Some(kind) = app.popup_open() {
         if kind == PopupKind::Settings && app.name_open {
+            // IME composition must reach DefWindowProcW or
+            // Chinese text can never commit as WM_CHAR.
+            if is_ime_message(msg)
+                || (matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+                    && wparam.0 as u16 == VK_PROCESSKEY.0) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             match msg {
                 WM_CHAR => {
                     app.name_char(char::from_u32(wparam.0 as u32).unwrap_or('\0'));
@@ -10140,7 +10436,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_PAINT | WM_MPV_FRAME | WM_MPV_EVENT | WM_TIMER
             | WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE
             | WM_THUMB_READY | WM_DESTROY | WM_GETMINMAXINFO
-            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK => {}
+            | app_morph::WM_MORPH_TICK | WM_PAGE_TICK | WM_FLOAT_TICK | WM_SIDEBAR_TICK | WM_SIDEBAR_PAGE_TICK | WM_SPRING_TICK | WM_SETTINGS_SCROLL_TICK => {}
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN
             | WM_NCLBUTTONDBLCLK => {
                 // Click outside the popup (capture lost): exit
@@ -10507,11 +10803,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         // No system beep for the Alt+S character.
         WM_SYSCHAR if matches!(wparam.0 as u32, 0x53 | 0x73) => LRESULT(0),
+        m if app.search_open && is_ime_message(m) => {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CHAR if app.search_open => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 app.search_char(ch);
             }
             LRESULT(0)
+        }
+        WM_KEYDOWN if app.search_open && wparam.0 as u16 == VK_PROCESSKEY.0 => {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN => {
             // Ignore key auto-repeat for toggles (space/F/M/O), allow it
@@ -10539,6 +10841,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.on_key(vk);
             }
             LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP if app.search_open && wparam.0 as u16 == VK_PROCESSKEY.0 => {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYUP | WM_SYSKEYUP => {
             // Allowed even with a popup open so hold-speed can
@@ -10628,6 +10933,11 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         // While naming, the input owns keys and clicks.
         if app.name_open {
+            if is_ime_message(msg)
+                || (matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+                    && wparam.0 as u16 == VK_PROCESSKEY.0) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             match msg {
                 WM_CHAR => {
                     app.name_char(char::from_u32(wparam.0 as u32).unwrap_or('\0'));
@@ -10687,7 +10997,11 @@ unsafe extern "system" fn popup_wnd_proc(
                 app.hover = hit;
                 match kind {
                     PopupKind::Menu => app.redraw_menu(),
-                    PopupKind::Settings => app.redraw_settings(),
+                    // Scroll animation owns the rows; hover is
+                    // stored and painted by the settle redraw.
+                    PopupKind::Settings if app.settings_scroll_anim.is_none() =>
+                        app.redraw_settings(),
+                    PopupKind::Settings => {}
                     PopupKind::Stats => {}
                 }
             }
