@@ -81,9 +81,11 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::Ime::{
-    ImmAssociateContext, ImmGetContext, ImmReleaseContext,
-    ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM,
-    COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT,
+    ImmAssociateContext, ImmGetCompositionStringW, ImmGetContext,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT,
+    GCS_COMPSTR, GCS_CURSORPOS, ISC_SHOWUICANDIDATEWINDOW,
+    ISC_SHOWUICOMPOSITIONWINDOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
@@ -727,6 +729,11 @@ struct App {
     /// build-new 74: sidebar search.
     search_open: bool,
     search_text: String,
+    /// build-new 101: IME composition string + cursor (char
+    /// index), shared by the name and search capsules (only
+    /// one is open at a time), drawn inline underlined.
+    ime_comp: String,
+    ime_comp_cursor: usize,
     search_backup: Option<Vec<PlaylistItem>>,
     panel_search: std::cell::RefCell<Option<Panel>>,
     /// build-new 58: playlist is m3u live channels (read-only:
@@ -1506,6 +1513,8 @@ impl App {
             name_panel: Default::default(),
             search_open: false,
             search_text: String::new(),
+            ime_comp: String::new(),
+            ime_comp_cursor: 0,
             search_backup: None,
             panel_search: std::cell::RefCell::new(panel_search),
             live_mode: false,
@@ -2389,13 +2398,19 @@ impl App {
 
     /// Caret x inside an input capsule, mirroring
     /// draw_input_bar: text origin + measured width + 2,
-    /// capped before the close glyph.
+    /// capped before the close glyph. build-new 101: the
+    /// width includes the composition prefix up to the
+    /// composition cursor, so the candidate window follows
+    /// the inline caret while composing.
     fn input_caret_x(&self, bar: ui::Rect, text: &str, magnifier: bool) -> f32 {
         let s = ui::sane_scale(self.scale);
         let tx = if magnifier { 56.0 * s } else { 24.0 * s };
+        let comp_prefix: String = self.ime_comp.chars()
+            .take(self.ime_comp_cursor).collect();
+        let shown = format!("{text}{comp_prefix}");
         let tw = self.glass.as_ref()
             .map(|g| g.measure_input_text(
-                text, self.scale, (bar.w - 110.0 * s).max(10.0)))
+                &shown, self.scale, (bar.w - 110.0 * s).max(10.0)))
             .unwrap_or(0.0);
         (bar.x + tx + tw + 2.0 * s).min(bar.right() - 44.0 * s)
     }
@@ -2440,6 +2455,141 @@ impl App {
         self.set_ime_caret(self.hwnd,
             (caret_x, bar.y + bar.h / 2.0),
             (caret_x, bar.bottom() + 4.0 * self.scale));
+    }
+
+    /// build-new 101: ask the IME to keep its own composition
+    /// window hidden (we draw the composition inline); the
+    /// candidate window stays system-drawn. Sent once when a
+    /// capsule opens, in case WM_IME_SETCONTEXT already ran
+    /// with the floating-box flag before the capsule existed;
+    /// handle_ime_message filters every later SETCONTEXT.
+    fn ime_suppress_comp_window(&self, hwnd: HWND) {
+        // Posted, not sent: no synchronous wnd_proc re-entry
+        // while the open-click handler still holds &mut App.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_IME_SETCONTEXT,
+                WPARAM(1), LPARAM(ISC_SHOWUICANDIDATEWINDOW as isize));
+        }
+    }
+
+    fn clear_ime_comp(&mut self) {
+        self.ime_comp.clear();
+        self.ime_comp_cursor = 0;
+    }
+
+    /// Redraw whichever input capsule is open (composition
+    /// state changed) and re-place the candidate window.
+    fn refresh_input_capsule(&mut self) {
+        if self.name_open {
+            self.redraw_name_resting();
+            self.update_name_ime();
+        }
+        if self.search_open {
+            self.redraw_search_resting();
+            self.update_search_ime();
+        }
+    }
+
+    /// Read the current composition string + cursor from the
+    /// IME context of `hwnd` into ime_comp / ime_comp_cursor.
+    fn read_ime_comp(&mut self, hwnd: HWND) {
+        unsafe {
+            let mut source = hwnd;
+            let mut himc = ImmGetContext(hwnd);
+            if himc.is_invalid() && hwnd != self.hwnd {
+                source = self.hwnd;
+                himc = ImmGetContext(self.hwnd);
+            }
+            if himc.is_invalid() {
+                return;
+            }
+            let bytes = ImmGetCompositionStringW(
+                himc, GCS_COMPSTR, None, 0);
+            let mut comp = String::new();
+            let mut cursor_chars = 0usize;
+            if bytes > 0 {
+                let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+                let got = ImmGetCompositionStringW(
+                    himc, GCS_COMPSTR,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    bytes as u32);
+                if got > 0 {
+                    buf.truncate((got as usize).div_ceil(2));
+                    // GCS_CURSORPOS counts WCHARs, not chars.
+                    let cur_w = ImmGetCompositionStringW(
+                        himc, GCS_CURSORPOS, None, 0);
+                    let cur_w = if cur_w < 0 {
+                        buf.len()
+                    } else {
+                        (cur_w as usize).min(buf.len())
+                    };
+                    cursor_chars = String::from_utf16_lossy(&buf[..cur_w])
+                        .chars().count();
+                    comp = String::from_utf16_lossy(&buf);
+                }
+            }
+            let _ = ImmReleaseContext(source, himc);
+            self.ime_comp = comp;
+            self.ime_comp_cursor = cursor_chars
+                .min(self.ime_comp.chars().count());
+        }
+    }
+
+    /// build-new 101: inline composition. The composition
+    /// string is read and drawn inside the capsule; the
+    /// system floating composition box is suppressed via
+    /// ISC_SHOWUICOMPOSITIONWINDOW, while the candidate
+    /// window stays system-drawn beside the capsule.
+    /// Commit still flows through DefWindowProcW ->
+    /// WM_IME_CHAR -> WM_CHAR exactly as in 99/100 (the
+    /// result string is never inserted here, so nothing
+    /// double-commits), and composition keys (Esc,
+    /// Backspace, arrows, Enter) are consumed by the IME as
+    /// VK_PROCESSKEY, never reaching the capsule's own
+    /// close/create handling.
+    fn handle_ime_message(&mut self, hwnd: HWND, msg: u32,
+                          wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_IME_SETCONTEXT => {
+                // Filter EVERY setcontext while a capsule is
+                // open: association transfers and activation
+                // changes resend it with default flags.
+                let flags = (lparam.0 as u32)
+                    & !ISC_SHOWUICOMPOSITIONWINDOW
+                    | ISC_SHOWUICANDIDATEWINDOW;
+                unsafe {
+                    DefWindowProcW(hwnd, msg, wparam,
+                        LPARAM(flags as isize))
+                }
+            }
+            WM_IME_STARTCOMPOSITION => {
+                self.clear_ime_comp();
+                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                self.refresh_input_capsule();
+                r
+            }
+            WM_IME_COMPOSITION => {
+                self.read_ime_comp(hwnd);
+                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                // Candidate window follows the inline caret
+                // on every composition change.
+                self.refresh_input_capsule();
+                r
+            }
+            WM_IME_ENDCOMPOSITION => {
+                let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                self.clear_ime_comp();
+                self.refresh_input_capsule();
+                r
+            }
+            // Defensive: an Esc delivered as WM_IME_CHAR while
+            // composing must cancel composition only, never
+            // close the capsule via WM_CHAR.
+            WM_IME_CHAR if wparam.0 == 0x1b && !self.ime_comp.is_empty() => {
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
     }
 
     /// Folder playlist via the in-memory scan cache. Cache
@@ -5238,6 +5388,12 @@ impl App {
     /// Focus loss must not leave hold-speed stuck on, a menu
     /// hanging open, or half-finished input state behind.
     fn on_focus_lost(&mut self) {
+        // build-new 101: composition dies with focus; do not
+        // leave a stale inline composition drawn.
+        if !self.ime_comp.is_empty() {
+            self.clear_ime_comp();
+            self.refresh_input_capsule();
+        }
         if let Some(panel) = &self.panel_magnifier {
             panel.set_visible(false);
         }
@@ -9686,18 +9842,21 @@ impl App {
     fn open_search(&mut self) {
         self.search_open = true;
         self.search_text.clear();
+        self.clear_ime_comp();
         if self.search_backup.is_none() {
             self.search_backup = Some(self.playlist.clone());
         }
         self.animate_search(true);
         self.redraw_ui();
         self.update_search_ime();
+        self.ime_suppress_comp_window(self.hwnd);
     }
 
     fn close_search(&mut self) {
         if !self.search_open { return; }
         self.search_open = false;
         self.search_text.clear();
+        self.clear_ime_comp();
         if let Some(backup) = self.search_backup.take() {
             self.playlist = backup;
             self.current_index = self.current_file.as_ref()
@@ -9744,6 +9903,7 @@ impl App {
             panel.set_offset(local.x, local.y);
             if let Some(glass) = &self.glass {
                 glass.draw_search_bar(panel, rect, &self.search_text,
+                                      &self.ime_comp, self.ime_comp_cursor,
                                       self.scale, self.settings.glass_opacity);
             }
         }
@@ -10442,9 +10602,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         if kind == PopupKind::Settings && app.name_open {
             // IME composition must reach DefWindowProcW or
             // Chinese text can never commit as WM_CHAR.
-            if is_ime_message(msg)
-                || (matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
-                    && wparam.0 as u16 == VK_PROCESSKEY.0) {
+            if is_ime_message(msg) {
+                return app.handle_ime_message(hwnd, msg, wparam, lparam);
+            }
+            if matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+                && wparam.0 as u16 == VK_PROCESSKEY.0 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             match msg {
@@ -10855,7 +11017,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         // No system beep for the Alt+S character.
         WM_SYSCHAR if matches!(wparam.0 as u32, 0x53 | 0x73) => LRESULT(0),
         m if app.search_open && is_ime_message(m) => {
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            app.handle_ime_message(hwnd, msg, wparam, lparam)
         }
         WM_CHAR if app.search_open => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
@@ -10984,9 +11146,11 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         // While naming, the input owns keys and clicks.
         if app.name_open {
-            if is_ime_message(msg)
-                || (matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
-                    && wparam.0 as u16 == VK_PROCESSKEY.0) {
+            if is_ime_message(msg) {
+                return app.handle_ime_message(hwnd, msg, wparam, lparam);
+            }
+            if matches!(msg, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+                && wparam.0 as u16 == VK_PROCESSKEY.0 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             match msg {

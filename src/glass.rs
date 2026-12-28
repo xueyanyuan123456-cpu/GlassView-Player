@@ -1177,9 +1177,12 @@ impl GlassRenderer {
         let Some(fmt) = self.formats(scale) else { return 0.0 };
         let wide_text = wide(text);
         let s = ui::sane_scale(scale);
+        let _ = max_w;
         unsafe {
+            // Natural width; callers cap the caret themselves
+            // (build-new 101: composition prefix included).
             self.dwrite.CreateTextLayout(
-                &wide_text, &fmt.title_ellipsis, max_w.max(10.0), 28.0 * s)
+                &wide_text, &fmt.title_ellipsis, 8192.0, 28.0 * s)
         }
         .map(|layout| {
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -2225,12 +2228,19 @@ impl GlassRenderer {
     /// formula. Content capture (morph) skips the glass and
     /// keeps only icon/text, exactly like menu/settings.
     pub fn draw_search_bar(&self, panel: &Panel, client: Rect,
-                           text: &str, scale: f32, glass_opacity: f64) {
-        self.draw_input_bar(panel, client, text, scale, glass_opacity, "搜索", true);
+                           text: &str, comp: &str, comp_cursor: usize,
+                           scale: f32, glass_opacity: f64) {
+        self.draw_input_bar(panel, client, text, comp, comp_cursor,
+                            scale, glass_opacity, "搜索", true);
     }
 
     /// Search capsule body, also used for the folder name input.
-    pub fn draw_input_bar(&self, panel: &Panel, client: Rect, text: &str, scale: f32,
+    /// build-new 101: `comp` is the IME composition string,
+    /// drawn inline after the committed text with an underline
+    /// (like a real edit control) instead of the IME's own
+    /// floating box; `comp_cursor` is a char index into `comp`.
+    pub fn draw_input_bar(&self, panel: &Panel, client: Rect, text: &str,
+                          comp: &str, comp_cursor: usize, scale: f32,
                           glass_opacity: f64, placeholder: &str, magnifier: bool) {
         if !self.begin(panel) { return; }
         let Some(fmt) = self.formats(scale) else { return };
@@ -2246,27 +2256,77 @@ impl GlassRenderer {
             self.line(cx + 5.5 * s, cy + 5.5 * s, cx + 11.5 * s, cy + 11.5 * s, fg, 3.2 * s);
         }
         let tx = if magnifier { 56.0 * s } else { 24.0 * s };
-        let shown = if text.is_empty() { placeholder } else { text };
-        let tc = if text.is_empty() { muted(0.85) } else { fg };
-        self.text(shown, Rect::new(tx, (h - 28.0 * s) / 2.0, (w - 110.0 * s).max(10.0), 28.0 * s),
-            &fmt.title_ellipsis, tc);
+        let avail = (w - 110.0 * s).max(10.0);
+        let text_y = (h - 28.0 * s) / 2.0;
+        let measure = |t: &str| -> f32 {
+            if t.is_empty() { return 0.0; }
+            let wide_text = wide(t);
+            // Natural width (no ellipsis clamp) so the
+            // truncation loop above sees true overflow.
+            unsafe { self.dwrite.CreateTextLayout(&wide_text, &fmt.title_ellipsis, 8192.0, 28.0 * s) }
+                .map(|layout| {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let _ = unsafe { layout.GetMetrics(&mut m) };
+                    m.width
+                }).unwrap_or(0.0)
+        };
+        // Caret offset from tx; placeholder keeps it at tx.
+        let mut caret_off = 0.0f32;
+        if text.is_empty() && comp.is_empty() {
+            self.text(placeholder, Rect::new(tx, text_y, avail, 28.0 * s),
+                &fmt.title_ellipsis, muted(0.85));
+        } else {
+            // build-new 101: committed + composition must fit
+            // the capsule without covering the close glyph.
+            // Drop leading committed chars first (the tail and
+            // the composition stay visible, like an edit
+            // control scrolling); only if the composition
+            // alone overflows, drop its leading chars too and
+            // shift the cursor with them.
+            let mut shown_text = text;
+            let mut shown_comp = comp;
+            let mut cursor = comp_cursor.min(comp.chars().count());
+            let mut comp_w = measure(shown_comp);
+            let mut text_w = measure(shown_text);
+            while text_w + comp_w > avail && !shown_text.is_empty() {
+                let cut = shown_text.char_indices().nth(1)
+                    .map(|(i, _)| i).unwrap_or(shown_text.len());
+                shown_text = &shown_text[cut..];
+                text_w = measure(shown_text);
+            }
+            while comp_w > avail && !shown_comp.is_empty() {
+                let cut = shown_comp.char_indices().nth(1)
+                    .map(|(i, _)| i).unwrap_or(shown_comp.len());
+                shown_comp = &shown_comp[cut..];
+                cursor = cursor.saturating_sub(1);
+                comp_w = measure(shown_comp);
+            }
+            if !shown_text.is_empty() {
+                self.text(shown_text, Rect::new(tx, text_y, avail, 28.0 * s),
+                    &fmt.title_ellipsis, fg);
+            }
+            if !shown_comp.is_empty() {
+                let comp_x = tx + text_w;
+                self.text(shown_comp, Rect::new(comp_x, text_y, avail, 28.0 * s),
+                    &fmt.title_ellipsis, fg);
+                // Underline marks the uncommitted composition.
+                self.line(comp_x, h / 2.0 + 12.5 * s,
+                          (comp_x + comp_w).min(w - 44.0 * s),
+                          h / 2.0 + 12.5 * s, fg, 1.6 * s);
+            }
+            let comp_prefix: String = shown_comp.chars().take(cursor).collect();
+            caret_off = text_w + measure(&comp_prefix);
+        }
         // build-new 75: blinking input caret after the text
         // (before placeholder when empty), ~530ms phase;
         // backdrop tick redraws the resting capsule.
-        let blink_on = std::time::SystemTime::now()
+        // build-new 101: solid while composing, so the
+        // composition cursor never blinks away mid-edit.
+        let blink_on = !comp.is_empty() || std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_millis() / 530) % 2 == 0).unwrap_or(true);
         if blink_on {
-            let tw = if text.is_empty() { 0.0 } else {
-                let wide_text = wide(text);
-                unsafe { self.dwrite.CreateTextLayout(&wide_text, &fmt.title_ellipsis, (w - 110.0 * s).max(10.0), 28.0 * s) }
-                    .map(|layout| {
-                        let mut m = DWRITE_TEXT_METRICS::default();
-                        let _ = unsafe { layout.GetMetrics(&mut m) };
-                        m.width
-                    }).unwrap_or(0.0)
-            };
-            let caret_x = (tx + tw + 2.0 * s).min(w - 44.0 * s);
+            let caret_x = (tx + caret_off + 2.0 * s).min(w - 44.0 * s);
             self.line(caret_x, h / 2.0 - 11.0 * s, caret_x, h / 2.0 + 11.0 * s, fg, 2.0 * s);
         }
         let (xx, xy) = (w - 24.0 * s, h / 2.0);

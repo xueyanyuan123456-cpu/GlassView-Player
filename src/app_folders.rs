@@ -304,6 +304,7 @@ impl App {
     fn open_name_input(&mut self) {
         self.name_open = true;
         self.name_text.clear();
+        self.clear_ime_comp();
         self.name_error = "";
         self.hover = Hit::None;
         self.stop_settings_scroll();
@@ -314,6 +315,9 @@ impl App {
         // The "+" leaves the panel as the capsule grows.
         self.redraw_settings();
         self.update_name_ime();
+        if let Some(popup) = &self.settings_popup {
+            self.ime_suppress_comp_window(popup.hwnd);
+        }
     }
 
     /// Animated close. The morph captures the capsule first.
@@ -324,6 +328,7 @@ impl App {
         let morphing = self.start_name_morph(false);
         self.name_open = false;
         self.name_text.clear();
+        self.clear_ime_comp();
         if !morphing {
             self.hide_name_resting();
         }
@@ -334,6 +339,7 @@ impl App {
     pub(super) fn end_name_input(&mut self) {
         self.name_open = false;
         self.name_text.clear();
+        self.clear_ime_comp();
         self.name_error = "";
         if matches!(&self.morph, Some(m) if m.naming) {
             self.cancel_morph();
@@ -440,7 +446,8 @@ impl App {
         if let (Some(panel), Some(glass)) = (slot.as_mut(), &self.glass) {
             let _ = panel.resize(local);
             panel.set_offset(local.x, local.y);
-            glass.draw_input_bar(panel, rect, &self.name_text, self.scale,
+            glass.draw_input_bar(panel, rect, &self.name_text,
+                                 &self.ime_comp, self.ime_comp_cursor, self.scale,
                                  self.settings.glass_opacity, "输入名称，回车创建", false);
         }
     }
