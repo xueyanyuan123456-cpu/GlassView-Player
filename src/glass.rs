@@ -2083,7 +2083,9 @@ impl GlassRenderer {
         }
         let s = ui::sane_scale(scale);
         let r = Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0));
-        // build-new 82: no fill, rim only (thumbnail not washed)
+        // build-new 83: 2% white fill + rim (82 rim-only read
+        // too faint; 2% barely washes the thumbnail).
+        self.fill_rounded(r, 14.0 * s, white(0.02));
         self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
         self.end(panel);
     }
@@ -2104,14 +2106,19 @@ impl GlassRenderer {
         match part {
             0 => {
                 let r = Rect::new(1.0, 1.0, iw, (cap * 2.0 - 2.0).max(0.0));
+                self.fill_rounded(r, 14.0 * s, white(0.02));
                 self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
             }
             2 => {
                 let r = Rect::new(1.0, 1.0 - cap, iw, (cap * 2.0 - 2.0).max(0.0));
+                self.fill_rounded(r, 14.0 * s, white(0.02));
                 self.stroke_rounded(r, 14.0 * s, white(0.55), 1.2 * s);
             }
             _ => {
                 let uh = panel.rect.h.max(1.0);
+                // Middle fill: plain rect (caps own the corners);
+                // ScaleY stretch keeps the 2% wash uniform.
+                self.fill_rounded(Rect::new(1.0, 0.0, iw, uh), 0.0, white(0.02));
                 self.line(1.0, 0.0, 1.0, uh, white(0.55), 1.2 * s);
                 self.line(w - 1.0, 0.0, w - 1.0, uh, white(0.55), 1.2 * s);
             }
@@ -2235,7 +2242,8 @@ impl GlassRenderer {
                 // layer and slid by the compositor, so sampled
                 // pixels bake in and smear against the video
                 // while scrolling (41 glass frame looked stuck).
-                // build-new 82: baked highlight rim only, no fill
+                // build-new 83: baked highlight 2% fill + rim
+                self.fill_rounded(row, 14.0 * s, white(0.02));
                 self.stroke_rounded(row, 14.0 * s, white(0.45), 1.0 * s);
             } else if !is_current && snap.hover == Hit::SidebarItem(i) {
                 self.fill_rounded(row, 14.0 * s, white(0.09));
@@ -3236,6 +3244,29 @@ impl DcompDevice {
             transform.SetScaleY2(value)?;
             visual.SetTransform(&transform)
         }
+    }
+
+    /// build-new 83: non-uniform scale keyframes (star pin
+    /// squash-and-stretch), centred like animate_scale.
+    pub fn animate_scale_xy(&self, visual: &IDCompositionVisual, cx: f32, cy: f32,
+                            keys_x: &[(f32, f32)], keys_y: &[(f32, f32)])
+        -> windows::core::Result<()> {
+        let anim_x = self.keyframes(keys_x)?;
+        let anim_y = self.keyframes(keys_y)?;
+        let transform = self.create_scale_transform()?;
+        unsafe {
+            transform.SetCenterX2(cx)?;
+            transform.SetCenterY2(cy)?;
+            transform.SetScaleX(&anim_x)?;
+            transform.SetScaleY(&anim_y)?;
+            visual.SetTransform(&transform)
+        }
+    }
+
+    pub fn animate_offset_x(&self, visual: &IDCompositionVisual, keys: &[(f32, f32)])
+        -> windows::core::Result<()> {
+        let anim = self.keyframes(keys)?;
+        unsafe { visual.SetOffsetX(&anim) }
     }
 
     pub fn animate_offset_y(&self, visual: &IDCompositionVisual, keys: &[(f32, f32)])

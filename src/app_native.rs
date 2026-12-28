@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) const COVER_LAYERS: usize = 12;
 pub(super) const ROW_LAYERS: usize = 32;
-const STAR_SECONDS: f32 = 1.05; // build-new 82: covers 1s dust dissolve
+const STAR_SECONDS: f32 = 1.25; // build-new 83: covers 1.2s dust dissolve
 
 #[derive(Default)]
 pub(super) struct NativeLayers {
@@ -53,7 +53,7 @@ impl App {
     /// Unfavorite (build-new 81): the white star sits static
     /// underneath from the first frame; the yellow star over
     /// it dissolves via the existing dust (Thanos) effect,
-    /// 0.6 s, revealing the white where the yellow crumbles.
+    /// 1.2 s, revealing the white where the yellow crumbles.
     /// Dust failure falls back to the old sink-and-rise.
     pub(super) fn start_star_anim(&mut self, favorited: bool) {
         // One dust host only: a re-click supersedes particles
@@ -106,7 +106,7 @@ impl App {
             let dust_rect = ui::Rect::new(rect.x + ox, rect.y + oy, side, side);
             let dissolved = match captured {
                 Some((_w, _h, pixels)) => self.dust_play_pixels_cell(
-                    pixels, dust_rect, side / 2.0, 1.0, false, 4.0),
+                    pixels, dust_rect, side / 2.0, 1.2, false, 1.0),
                 None => false,
             };
             if dissolved {
@@ -130,6 +130,7 @@ impl App {
             }
         }
         self.favorite_anim = Some(Instant::now());
+        self.favorite_anim_dur = STAR_SECONDS;
         self.redraw_float_buttons();
         self.redraw_control();
         self.commit_dcomp("star anim");
@@ -137,12 +138,70 @@ impl App {
     }
 
     pub(super) fn star_anim_done(&self) -> bool {
-        self.favorite_anim.map_or(true, |at| at.elapsed().as_secs_f32() >= STAR_SECONDS)
+        self.favorite_anim.map_or(true,
+            |at| at.elapsed().as_secs_f32() >= self.favorite_anim_dur)
+    }
+
+    /// build-new 83: pin / unpin the star. Same star layer as
+    /// favorite (yellow or white, whichever is current), no
+    /// extra UI, ends exactly at rest. Pin: squash down,
+    /// stretch up, slam back with spring settle (locked).
+    /// Unpin: loose side-to-side wiggle, small lift, settle.
+    pub(super) fn start_pin_anim(&mut self, pinned: bool, favorited: bool) {
+        if let Some(dust) = &self.dust { dust.cancel(); }
+        self.unmount_dust_host();
+        let rect = self.layout.favorite_btn;
+        let side = (rect.w * 2.0).round().max(2.0);
+        let (ox, oy) = (((rect.w - side) / 2.0).round(), ((rect.h - side) / 2.0).round());
+        let radius = rect.w * (11.5 / 46.0);
+        let Some(glass) = &self.glass else { return };
+        if self.native.star.len() < 3 { return; }
+        for (i, panel) in self.native.star.iter_mut().enumerate() {
+            if panel.resize(ui::Rect::new(0.0, 0.0, side, side)).is_err() { return; }
+            glass.draw_star_layer(panel, side, radius, i);
+            panel.set_offset(ox, oy);
+            panel.set_opacity(1.0);
+            panel.set_visible(i == if favorited { 0 } else { 1 });
+        }
+        let star = &self.native.star[if favorited { 0 } else { 1 }];
+        let (cx, cy) = (side / 2.0, side / 2.0);
+        let (kx, ky, dx, dy): (&[(f32, f32)], &[(f32, f32)], &[(f32, f32)], &[(f32, f32)]) =
+            if pinned {
+                (&[(0.0, 1.0), (0.12, 1.18), (0.24, 0.92), (0.34, 1.06), (0.46, 0.99), (0.58, 1.0)],
+                 &[(0.0, 1.0), (0.12, 0.76), (0.22, 1.24), (0.32, 0.93), (0.43, 1.04), (0.55, 1.0)],
+                 &[(0.0, ox), (0.58, ox)],
+                 &[(0.0, oy), (0.12, oy + 3.0), (0.22, oy - 8.0), (0.32, oy + 2.0), (0.43, oy - 1.0), (0.55, oy)])
+            } else {
+                (&[(0.0, 1.0), (0.14, 1.07), (0.30, 0.97), (0.46, 1.02), (0.60, 1.0)],
+                 &[(0.0, 1.0), (0.14, 0.94), (0.30, 1.05), (0.46, 0.99), (0.60, 1.0)],
+                 &[(0.0, ox), (0.10, ox - 4.0), (0.22, ox + 4.0), (0.34, ox - 2.5), (0.46, ox + 1.2), (0.58, ox)],
+                 &[(0.0, oy), (0.16, oy - 4.0), (0.34, oy + 1.5), (0.50, oy)])
+            };
+        if let Err(e) = self.dcomp_device.animate_scale_xy(&star.visual, cx, cy, kx, ky) {
+            self.log(&format!("pin scale failed: {e}"));
+        }
+        if let Err(e) = self.dcomp_device.animate_offset_x(&star.visual, dx) {
+            self.log(&format!("pin offset x failed: {e}"));
+        }
+        if let Err(e) = self.dcomp_device.animate_offset_y(&star.visual, dy) {
+            self.log(&format!("pin offset y failed: {e}"));
+        }
+        self.favorite_anim = Some(Instant::now());
+        self.favorite_anim_dur = 0.65;
+        self.redraw_float_buttons();
+        self.commit_dcomp("pin anim");
+        self.ensure_spring_tick();
     }
 
     /// Hand the glyph back to the button surface.
     pub(super) fn finish_star_anim(&mut self) {
         self.favorite_anim = None;
+        // Unpin while UI hidden: button leaves with the glyph.
+        if !self.favorite_on_screen() {
+            if let Some(panel) = &self.panel_favorite {
+                panel.set_opacity(0.0);
+            }
+        }
         self.redraw_float_buttons();
         for panel in &self.native.star {
             panel.set_visible(false);

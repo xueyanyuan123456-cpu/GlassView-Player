@@ -706,6 +706,9 @@ struct App {
     autoscroll: Option<Autoscroll>,
     /// Star transition start; progress derived in snapshot.
     favorite_anim: Option<Instant>,
+    /// Seconds the current star animation owns the glyph
+    /// (dust unfavorite 1.25, pin/unpin 0.65).
+    favorite_anim_dur: f32,
     /// Favorite button drag (QuickView): grab offset inside the
     /// button + press point; movement past threshold = drag
     /// (move + persist), below = click (toggle favorite).
@@ -1406,6 +1409,7 @@ impl App {
             load_failed: false,
             autoscroll: None,
             favorite_anim: None,
+            favorite_anim_dur: 1.25,
             fav_grab: None,
             fav_press: (0, 0),
             fav_dragged: false,
@@ -3370,6 +3374,15 @@ impl App {
                 self.toggle_pause();
             }
             Gesture::ToggleMagnifier => {
+                // build-new 83: middle-click the star pins /
+                // unpins it (permanent show, like sidebar pin).
+                // Press must also have started on the star.
+                if self.favorite_on_screen()
+                    && self.layout.favorite_btn.contains(x as f32, y as f32)
+                    && self.layout.favorite_btn.contains(press.x as f32, press.y as f32) {
+                    self.toggle_favorite_pin();
+                    return;
+                }
                 // Video area only (sidebar middle-click is
                 // autoscroll, handled earlier; UI panels keep
                 // their own middle-click meanings).
@@ -5715,7 +5728,8 @@ impl App {
             self.animate_float_suite(true);
         } else {
             self.float_dust_until = [None, None];
-            if self.current_file.is_some() && !self.favorite_revealed {
+            if self.current_file.is_some() && !self.favorite_revealed
+                && !self.settings.favorite_pinned {
                 if let Some(panel) = &self.panel_favorite {
                     glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 0.0, 1.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
                 }
@@ -5831,7 +5845,7 @@ impl App {
     /// (window-bar model). Star also needs a current file.
     fn favorite_on_screen(&self) -> bool {
         self.current_file.is_some()
-            && (self.ui_visible
+            && (self.ui_visible || self.settings.favorite_pinned
                 || (self.settings.control_autohide && self.favorite_revealed))
     }
     fn settings_btn_on_screen(&self) -> bool {
@@ -5845,6 +5859,10 @@ impl App {
     /// Apple falls back to normal until it lands. Interruptible:
     /// reversing cancels the overlay and animates back.
     fn set_float_revealed(&mut self, which: usize, revealed: bool) {
+        if which == 0 && self.settings.favorite_pinned && !revealed {
+            self.favorite_revealed = true;
+            return;
+        }
         let state = if which == 0 {
             &mut self.favorite_revealed
         } else {
@@ -6134,7 +6152,8 @@ impl App {
     /// the first button's particles mid-flight.
     fn animate_float_suite(&mut self, revealed: bool) {
         let mut targets: Vec<usize> = Vec::new();
-        if self.current_file.is_some() && !self.favorite_revealed {
+        if self.current_file.is_some() && !self.favorite_revealed
+            && !self.settings.favorite_pinned {
             targets.push(0);
         }
         if !self.settings_btn_revealed {
@@ -6275,8 +6294,10 @@ impl App {
         }
         let apron = 14.0 * self.scale;
         let (x, y) = (x as f32, y as f32);
-        let want_fav = self.current_file.is_some()
-            && self.layout.favorite_btn.expanded(apron, apron).contains(x, y);
+        // Pinned star never retracts on pointer leave.
+        let want_fav = self.settings.favorite_pinned
+            || (self.current_file.is_some()
+                && self.layout.favorite_btn.expanded(apron, apron).contains(x, y));
         let want_set = self.layout.settings_btn.expanded(apron, apron).contains(x, y);
         if want_fav != self.favorite_revealed {
             self.set_float_revealed(0, want_fav);
@@ -6406,8 +6427,10 @@ impl App {
             self.animate_float_suite(false);
             return;
         }
-        if let Some(panel) = &self.panel_favorite {
-            glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+        if !self.settings.favorite_pinned {
+            if let Some(panel) = &self.panel_favorite {
+                glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
+            }
         }
         if let Some(panel) = &self.panel_settings_btn {
             glass::animate(&self.dcomp_device, &panel.visual, AnimProp::Opacity, 1.0, 0.0, motion::CONTROL_BAR_MS, &self.paths.logs.join("app.log"));
@@ -7435,6 +7458,26 @@ impl App {
         }
         self.redraw_settings();
         self.redraw_ui();
+    }
+
+    /// build-new 83: middle-click star = pin/unpin permanent
+    /// show. No extra UI: state shows only through the pin /
+    /// unpin star animation, ends exactly as before.
+    fn toggle_favorite_pin(&mut self) {
+        self.settings.favorite_pinned = !self.settings.favorite_pinned;
+        let pinned = self.settings.favorite_pinned;
+        if pinned { self.favorite_revealed = true; }
+        self.save_settings();
+        self.log(&format!("favorite pinned={pinned}"));
+        let favorited = self.current_file.as_ref()
+            .map(|f| self.favorites.contains(f)).unwrap_or(false);
+        self.start_pin_anim(pinned, favorited);
+        if !pinned && !self.favorite_on_screen() {
+            // UI hidden: after the unpin wiggle the whole
+            // button fades away (finish_star_anim pins 0).
+            self.favorite_revealed = false;
+        }
+        self.redraw_float_buttons();
     }
 
     fn toggle_pin(&mut self) {
@@ -10081,6 +10124,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let (x, y) = mouse_pos(lparam);
                 if app.autoscroll.is_some() {
                     app.stop_autoscroll();
+                } else if app.favorite_on_screen()
+                    && app.layout.favorite_btn.contains(x as f32, y as f32) {
+                    // Star may sit over the sidebar; pin wins
+                    // over autoscroll (build-new 83).
+                    app.on_button_down(Button::Middle, x, y, false);
                 } else if app.sidebar_on_screen()
                     && app.layout.sidebar.contains(x as f32, y as f32) {
                     app.start_autoscroll(x, y);

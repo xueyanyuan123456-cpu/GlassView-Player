@@ -212,6 +212,9 @@ pub struct Settings {
     pub glass_render_scale: f64,
     /// Sidebar stays on screen regardless of auto-hide.
     pub sidebar_pinned: bool,
+    /// Favorite star stays on screen regardless of UI hide
+    /// (build-new 83, middle-click the star to toggle).
+    pub favorite_pinned: bool,
     /// Popup animation family (build-new 23): normal slide/fade,
     /// dust assemble/dissolve, or Apple morph (reserved).
     /// No migration from the old menu_dust toggle (user
@@ -296,6 +299,7 @@ impl Default for Settings {
             glass_frost: 0.6,
             glass_render_scale: 0.5,
             sidebar_pinned: false,
+            favorite_pinned: false,
             popup_anim_mode: PopupAnimMode::Normal,
             normal_anim_duration: 0.28,
             dust_duration: 0.55,
