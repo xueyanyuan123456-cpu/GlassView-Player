@@ -196,6 +196,10 @@ struct PageAnim {
     /// Knob circles, w = page (0 old, 1 new).
     knobs: Vec<[f32; 4]>,
     rect: ui::Rect,
+    /// build-new 112: in-shader hover row (destination page),
+    /// refreshed per tick from the physical cursor.
+    hover_box: [f32; 4],
+    hover_look: [f32; 4],
     last: Instant,
     running: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
@@ -549,6 +553,9 @@ struct App {
     menu_fav_scroll: f32,
     /// build-new 108: hover glass block (all popups share).
     hover_glass: Option<HoverGlass>,
+    /// build-new 112: same block state for the in-shader hover
+    /// (morph overlay + page slide), lerped on the CPU per tick.
+    shader_hover: Option<HoverGlass>,
     /// After enabling via Tab/button the sidebar reveals as
     /// feedback; grace period stops the next mouse move
     /// (pointer still at the button / screen center) from
@@ -1479,6 +1486,7 @@ impl App {
             menu_page: 0,
             menu_fav_scroll: 0.0,
             hover_glass: None,
+            shader_hover: None,
             sidebar_grace_until: None,
             sidebar_temp_reveal: false,
             slider_drag: None,
@@ -4936,6 +4944,19 @@ impl App {
             popup.panel.set_opacity(start_opacity);
             Some(popup.hwnd)
         } else { None };
+        if assemble_s.is_some() && self.morph.is_none() {
+            // build-new 112: dust assemble shows no hover
+            // (xue: morph/normal only); clear any stale block
+            // so the layer cannot ride the crossfade.
+            if matches!(self.hover_glass, Some(a) if a.kind == kind) {
+                self.hover_glass = None;
+            }
+            if let Some(popup) = self.popup_ref(kind) {
+                if let Some(panel) = popup.hover.borrow().as_ref() {
+                    panel.set_visible(false);
+                }
+            }
+        }
         if assemble_s.is_some() {
             // Pin the transparent state in a committed frame
             // BEFORE the window becomes visible, so DComp can
@@ -5015,6 +5036,15 @@ impl App {
             unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         }
         self.commit_dcomp("popup open");
+        // build-new 112: normal rise/fade shows hover during
+        // the animation too (child layer rides the panel
+        // offset/opacity); morph/dust assemble paths keep
+        // their own hover (shader / landing refresh).
+        if assemble_s.is_none()
+            && matches!(kind, PopupKind::Menu | PopupKind::Settings | PopupKind::Tuning)
+        {
+            self.refresh_hover_glass_at_cursor(kind);
+        }
         self.arm_popup_exit_timer();
         if let Some(popup) = self.popup_ref(kind) {
             unsafe {
@@ -8697,6 +8727,18 @@ impl App {
     fn redraw_hover_glass(&self, kind: PopupKind) {
         let (Some(glass), Some(popup)) = (&self.glass, self.popup_ref(kind))
         else { return };
+        // build-new 112: during a page slide the content text
+        // is painted into the base panel (PSPage) while this
+        // layer sits ABOVE the base: showing it covered the
+        // hover row glyphs (blank row until landing). The
+        // in-shader hover under the text owns the slide.
+        if matches!(&self.page_anim, Some(a) if a.kind == kind) {
+            if let Some(panel) = popup.hover.borrow().as_ref() {
+                panel.set_visible(false);
+            }
+            self.commit_dcomp("hover glass page slide hide");
+            return;
+        }
         let snap = self.snapshot();
         let mut slot = popup.hover.borrow_mut();
         let Some(panel) = slot.as_mut() else { return };
@@ -8714,6 +8756,142 @@ impl App {
             None => panel.set_visible(false),
         }
         self.commit_dcomp("hover glass");
+    }
+
+
+    /// Row routing shared by mouse-move, landing refresh and
+    /// the in-shader hover (panel-local coords).
+    pub(super) fn hover_row_at(&self, kind: PopupKind, x: f32, y: f32)
+        -> Option<usize>
+    {
+        let rect = self.popup_rect(kind);
+        let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
+        if !local.contains(x, y) {
+            return None;
+        }
+        let hit = match kind {
+            PopupKind::Menu if self.menu_page == 1 => {
+                match self.menu_folders_route(local, x, y) {
+                    ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
+                    ui::ClickRoute::SettingsClose => Hit::SettingsClose,
+                    _ => Hit::None,
+                }
+            }
+            PopupKind::Menu => match ui::menu_item_at(local, x, y, self.scale) {
+                Some(i) => Hit::MenuItem(i),
+                None => Hit::None,
+            },
+            PopupKind::Settings => match self.settings_route(local, x, y) {
+                ui::ClickRoute::Settings(Some(r)) => Hit::SettingsRow(r),
+                ui::ClickRoute::SettingsClose => Hit::SettingsClose,
+                _ => Hit::None,
+            },
+            PopupKind::Tuning => {
+                if ui::settings_close_rect(local, self.scale).contains(x, y) {
+                    Hit::TuningClose
+                } else {
+                    match self.tuning_row_at(local, x, y) {
+                        Some(r) => Hit::TuningRow(r),
+                        None => Hit::None,
+                    }
+                }
+            }
+            _ => Hit::None,
+        };
+        match hit {
+            Hit::MenuItem(i) | Hit::SettingsRow(i) | Hit::TuningRow(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Physical cursor in main-window client px.
+    pub(super) fn cursor_client(&self) -> Option<(f32, f32)> {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err()
+            || !unsafe { ScreenToClient(self.hwnd, &mut pt) }.as_bool()
+        {
+            return None;
+        }
+        Some((pt.x as f32, pt.y as f32))
+    }
+
+    /// build-new 112: in-shader hover uniform for one tick.
+    /// Same 0.16 s ease-out slide/fade as the layer block,
+    /// lerped here so morph/page frames just pass the rect.
+    pub(super) fn shader_hover_uniform(
+        &mut self, kind: PopupKind, row: Option<usize>,
+    ) -> ([f32; 4], [f32; 4]) {
+        let cur = self.shader_hover
+            .filter(|a| a.kind == kind)
+            .and_then(|a| {
+                let p = (a.started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                let e = 1.0 - (1.0 - p).powi(3);
+                let alpha = a.a_from + (a.a_to - a.a_from) * e;
+                if alpha <= 0.01 && p >= 1.0 { None } else {
+                    let lerp = |x: f32, y: f32| x + (y - x) * e;
+                    Some((ui::Rect::new(
+                        lerp(a.from.x, a.to.x), lerp(a.from.y, a.to.y),
+                        lerp(a.from.w, a.to.w), lerp(a.from.h, a.to.h)), alpha))
+                }
+            });
+        let target = row.and_then(|i| self.hover_row_rect(kind, i).map(|r| (i, r)));
+        let same = matches!(self.shader_hover,
+            Some(a) if a.kind == kind && a.row == row && a.a_to >= 1.0);
+        if !same {
+            match target {
+                Some((i, to)) => {
+                    let (from, a_from) = cur.unwrap_or((to, 0.0));
+                    self.shader_hover = Some(HoverGlass {
+                        kind, row: Some(i), from, to,
+                        started: Instant::now(), a_from, a_to: 1.0,
+                    });
+                }
+                None => {
+                    if let Some((from, a_from)) = cur {
+                        self.shader_hover = Some(HoverGlass {
+                            kind, row: None, from, to: from,
+                            started: Instant::now(), a_from, a_to: 0.0,
+                        });
+                    } else {
+                        self.shader_hover = None;
+                    }
+                }
+            }
+        }
+        // Recompute presented rect after any retarget.
+        let Some(a) = self.shader_hover.filter(|a| a.kind == kind)
+        else { return ([0.0; 4], [0.0; 4]) };
+        let p = (a.started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - p).powi(3);
+        let alpha = a.a_from + (a.a_to - a.a_from) * e;
+        if alpha <= 0.01 {
+            return ([0.0; 4], [0.0; 4]);
+        }
+        let lerp = |x: f32, y: f32| x + (y - x) * e;
+        let r = ui::Rect::new(
+            lerp(a.from.x, a.to.x), lerp(a.from.y, a.to.y),
+            lerp(a.from.w, a.to.w), lerp(a.from.h, a.to.h));
+        let s = ui::sane_scale(self.scale);
+        let radius = if r.h > 40.0 * s { 14.0 * s } else { 10.0 * s };
+        let hl = crate::tuning::get();
+        ([r.x, r.y, r.w, r.h], [alpha, radius, hl.hl_fill, hl.hl_stroke])
+    }
+
+    /// Page-slide hover: cursor in popup-local coords routed
+    /// on the destination page (logical page already flipped).
+    fn update_page_hover(&mut self, anim: &mut PageAnim) {
+        let row = self.popup_ref(anim.kind).and_then(|popup| {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_err()
+                || !unsafe { ScreenToClient(popup.hwnd, &mut pt) }.as_bool()
+            {
+                return None;
+            }
+            self.hover_row_at(anim.kind, pt.x as f32, pt.y as f32)
+        });
+        let (b, l) = self.shader_hover_uniform(anim.kind, row);
+        anim.hover_box = b;
+        anim.hover_look = l;
     }
 
     /// build-new 111: opening animations clear hover state and
@@ -9050,8 +9228,10 @@ impl App {
                 PopupKind::Menu => self.menu_page = to,
                 _ => self.settings_page = to,
             }
-            if let Some(a) = &self.page_anim {
-                let _ = self.render_page_frame(a);
+            if let Some(mut a) = self.page_anim.take() {
+                self.update_page_hover(&mut a);
+                let _ = self.render_page_frame(&a);
+                self.page_anim = Some(a);
             }
             return true;
         }
@@ -9076,7 +9256,7 @@ impl App {
         }
         knobs.extend(new_knobs.into_iter().map(|mut k| { k[3] = 1.0; k }));
         knobs.truncate(12);
-        let anim = PageAnim {
+        let mut anim = PageAnim {
             kind,
             from,
             to,
@@ -9086,6 +9266,8 @@ impl App {
             new,
             knobs,
             rect,
+            hover_box: [0.0; 4],
+            hover_look: [0.0; 4],
             last: Instant::now(),
             running: Arc::new(AtomicBool::new(true)),
             pending: Arc::new(AtomicBool::new(false)),
@@ -9099,6 +9281,16 @@ impl App {
         }
         if kind == PopupKind::Menu {
             self.set_menu_layers_visible(false);
+        }
+        // Destination-page hover from the first slide frame.
+        match kind {
+            PopupKind::Menu => self.menu_page = to,
+            _ => self.settings_page = to,
+        }
+        self.update_page_hover(&mut anim);
+        match kind {
+            PopupKind::Menu => self.menu_page = from,
+            _ => self.settings_page = from,
         }
         if let Err(e) = self.render_page_frame(&anim) {
             self.log(&format!("page: first frame failed ({e}), slide+fade fallback"));
@@ -9158,6 +9350,8 @@ impl App {
             fade: [1.0, anim.knobs.len().min(12) as f32, rect.w * crate::tuning::get().page_travel_frac, 0.0],
             knobs,
             mtune: crate::tuning::get().morph_uniform(),
+            hover_box: anim.hover_box,
+            hover_look: anim.hover_look,
         };
         glass.draw_settings_page(&popup.panel, rect, &anim.old, &anim.new,
                                  &params, self.scale, self.settings.glass_opacity)
@@ -9180,6 +9374,12 @@ impl App {
         let done = anim.motion.settled();
         if done {
             anim.motion.finish();
+            // Landing frame: the real hover layer takes over
+            // in the same tick; shader hover off so the two
+            // never double up.
+            anim.hover_look[0] = 0.0;
+        } else {
+            self.update_page_hover(&mut anim);
         }
         let drawn = self.render_page_frame(&anim);
         if let Err(e) = &drawn {
@@ -11037,6 +11237,8 @@ impl App {
             fade: [1.0, anim.knobs.len().min(12) as f32, rect.w * crate::tuning::get().page_travel_frac, 0.0],
             knobs,
             mtune: crate::tuning::get().morph_uniform(),
+            hover_box: [0.0; 4],
+            hover_look: [0.0; 4],
         };
         glass.draw_settings_page(panel, rect, &anim.old, &anim.new,
                                  &params, self.scale, self.settings.glass_opacity)

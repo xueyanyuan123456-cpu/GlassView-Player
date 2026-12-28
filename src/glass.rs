@@ -4695,6 +4695,8 @@ mod morph_gpu_tests {
                     k
                 },
                 mtune: crate::tuning::get().morph_uniform(),
+                hover_box: [0.0; 4],
+                hover_look: [0.0; 4],
             };
             // Draw, then again, as the tick loop does.
             for _ in 0..3 {
@@ -4717,6 +4719,8 @@ mod morph_gpu_tests {
                     k
                 },
                 mtune: crate::tuning::get().morph_uniform(),
+                hover_box: [0.0; 4],
+                hover_look: [0.0; 4],
             };
             glass.draw_morph_inner(&chain, Rect::new(10.0, 10.0, 320.0, 240.0),
                 &content, &icon, &page_params, 1.0, 0.0, true)

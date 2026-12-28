@@ -152,6 +152,8 @@ cbuffer Morph : register(b1) {
     float4 knobs[12];    // knob cx, cy, radius in content px
     float4 mtune0; // content band, knob stroke w/a, page old fade (104)
     float4 mtune1; // page new start, unused
+    float4 hover_box;  // build-new 112 hover row, content px
+    float4 hover_look; // alpha, radius px, white fill, white stroke
 };
 Texture2D popup_content : register(t2);  // premultiplied, no glass
 Texture2D source_content : register(t3); // button icon
@@ -178,6 +180,35 @@ float morph_sdf(float2 p) {
 float4 content_tap(Texture2D tex, float2 uv) {
     float inside = all(uv >= 0.0) && all(uv <= 1.0) ? 1.0 : 0.0;
     return tex.SampleLevel(samp, uv, 0) * inside;
+}
+
+// build-new 112: hover-glass block inside the morph/page
+// shader, composited over the panel glass and UNDER the
+// content text. The separate hover layer sits above the
+// base panel, so during a page slide (content painted into
+// the base) it covered the row glyphs and the row read
+// blank until landing restored the content layer.
+float4 hover_glass(float2 p, float4 box, float radius, float alpha) {
+    if (alpha <= 0.001 || box.z <= 0.5 || box.w <= 0.5)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    float d = box_sdf(p, box, radius);
+    if (d > 2.0) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 n = float2(box_sdf(p + float2(1, 0), box, radius)
+                      - box_sdf(p - float2(1, 0), box, radius),
+                      box_sdf(p + float2(0, 1), box, radius)
+                      - box_sdf(p - float2(0, 1), box, radius));
+    n = dot(n, n) > 1e-8 ? normalize(n) : float2(0.0, -1.0);
+    float4 g = shade(p, d, n, min(box.z, box.w));
+    float mask = saturate(tune7.w - d) * alpha;
+    float fa = hover_look.z * mask;
+    g = float4(fa, fa, fa, fa) + g * (1.0 - fa);
+    float inset = 0.6 * frame_radius_unit.w;
+    float sd = box_sdf(p, float4(box.xy + inset, box.zw - 2.0 * inset),
+                       max(radius - inset, 0.0));
+    float cover = saturate(0.5 * 1.2 * frame_radius_unit.w + 0.5 - abs(sd));
+    float sa = hover_look.w * cover * alpha;
+    g = float4(sa, sa, sa, sa) + g * (1.0 - sa);
+    return float4(g.rgb * alpha, mask);
 }
 
 float4 PSMorph(VSOut i) : SV_Target {
@@ -214,9 +245,20 @@ float4 PSMorph(VSOut i) : SV_Target {
         float4 icon = content_tap(source_content, suv) * (1.0 - content_look.x);
         c = icon + c * (1.0 - icon.a);
     }
+    // build-new 112: hover row rides the content transform
+    // (uniform scale about the popup centre, like knobs) and
+    // sits under the content text.
+    float2 hcen = pop_box.xy + 0.5 * pop_box.zw
+        + (hover_box.xy + 0.5 * hover_box.zw - 0.5 * content_size.xy)
+          * content_look.w;
+    float4 hbox = float4(hcen - 0.5 * hover_box.zw * content_look.w,
+                         hover_box.zw * content_look.w);
+    float4 hg = hover_glass(p, hbox, hover_look.y * content_look.w,
+                            hover_look.x * content_look.x);
+    float4 base = hg + glass * (1.0 - hg.a);
     // Premultiplied content over premultiplied glass, clipped.
     float mask = saturate(tune7.w - d);
-    float4 out_c = c * mask + glass * (1.0 - c.a * mask);
+    float4 out_c = c * mask + base * (1.0 - c.a * mask);
 
     // build-new 44: knob circles as true glass SDFs over the
     // content, shaded exactly like the landed glass_knob pass
@@ -317,7 +359,13 @@ float4 PSPage(VSOut i) : SV_Target {
     // page underneath slides back in.
     float4 c = dir > 0.0 ? new_c + old_c * (1.0 - new_c.a)
                          : old_c + new_c * (1.0 - old_c.a);
-    float4 out_c = c * mask + glass * (1.0 - c.a * mask);
+    // build-new 112: hover belongs to the destination page,
+    // slides with it (new_ox), under both pages' text so the
+    // row glyphs stay visible through the whole return.
+    float4 hg = hover_glass(p, hover_box + float4(new_ox, 0.0, 0.0, 0.0),
+                            hover_look.y, hover_look.x * new_op);
+    float4 base = hg + glass * (1.0 - hg.a);
+    float4 out_c = c * mask + base * (1.0 - c.a * mask);
 
     // Knobs ride their own page, shaded exactly like the
     // landed glass_knob pass (build-new 44 parameters), so

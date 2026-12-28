@@ -35,6 +35,10 @@ pub(super) struct MorphRun {
     icon: SharedTexture,
     icon_size: (f32, f32),
     last: Instant,
+    /// build-new 112: in-shader hover row, refreshed per tick
+    /// from the physical cursor (opening morphs only).
+    hover_box: [f32; 4],
+    hover_look: [f32; 4],
     /// Close: ticks left before the real popup is hidden.
     hide_popup: Option<u8>,
     /// Open: ticks left before the overlay is removed.
@@ -239,11 +243,15 @@ impl App {
             icon,
             icon_size,
             last: Instant::now(),
+            hover_box: [0.0; 4],
+            hover_look: [0.0; 4],
             hide_popup: if opening { None } else { Some(OVERLAP_FRAMES) },
             retire: None,
             running: Arc::new(AtomicBool::new(true)),
             pending: Arc::new(AtomicBool::new(false)),
         };
+        let mut run = run;
+        self.update_morph_hover(&mut run);
         if let Err(e) = self.render_morph_frame(&run) {
             self.log(&format!("morph: first frame failed ({e}), normal animation"));
             return false;
@@ -330,6 +338,8 @@ impl App {
             icon,
             icon_size: (btn.w, btn.h),
             last: Instant::now(),
+            hover_box: [0.0; 4],
+            hover_look: [0.0; 4],
             hide_popup: None,
             retire: None,
             running: Arc::new(AtomicBool::new(true)),
@@ -421,6 +431,8 @@ impl App {
             icon,
             icon_size: (btn.w, btn.h),
             last: Instant::now(),
+            hover_box: [0.0; 4],
+            hover_look: [0.0; 4],
             hide_popup: None,
             retire: None,
             running: Arc::new(AtomicBool::new(true)),
@@ -515,6 +527,36 @@ impl App {
         });
     }
 
+
+    /// build-new 112: hover row during the opening morph.
+    /// Cursor (main-window client) is inverse-mapped through
+    /// the same uniform scale the shader applies to content,
+    /// then routed exactly like mouse-move. Dust never calls
+    /// this (no morph run); closing/search/naming stay dark.
+    fn update_morph_hover(&mut self, run: &mut MorphRun) {
+        if run.search || run.naming || !run.motion.opening() {
+            run.hover_look[0] = 0.0;
+            return;
+        }
+        let f = run.motion.frame(&run.geometry);
+        let row = self.cursor_client().and_then(|(cx, cy)| {
+            let pop_cx = f.popup.x + f.popup.w / 2.0;
+            let pop_cy = f.popup.y + f.popup.h / 2.0;
+            if cx < f.popup.x || cx > f.popup.right()
+                || cy < f.popup.y || cy > f.popup.bottom()
+            {
+                return None;
+            }
+            let scale = f.popup_scale.max(0.001);
+            let lx = run.rect.w / 2.0 + (cx - pop_cx) / scale;
+            let ly = run.rect.h / 2.0 + (cy - pop_cy) / scale;
+            self.hover_row_at(run.kind, lx, ly)
+        });
+        let (b, l) = self.shader_hover_uniform(run.kind, row);
+        run.hover_box = b;
+        run.hover_look = l;
+    }
+
     fn render_morph_frame(&self, run: &MorphRun) -> Result<(), String> {
         let glass = self.glass.as_ref().ok_or("no glass renderer")?;
         let f = run.motion.frame(&run.geometry);
@@ -534,6 +576,8 @@ impl App {
             fade: [f.alpha, run.knobs.len().min(12) as f32, 0.0, 0.0],
             knobs,
             mtune: crate::tuning::get().morph_uniform(),
+            hover_box: run.hover_box,
+            hover_look: run.hover_look,
         };
         glass.draw_morph(&run.swap_chain, o, &run.content, &run.icon, &params,
                          self.scale, self.settings.glass_opacity)
@@ -578,6 +622,10 @@ impl App {
         let done = run.motion.settled();
         if done {
             run.motion.finish();
+            // Landing: real hover layer takes over this tick.
+            run.hover_look[0] = 0.0;
+        } else {
+            self.update_morph_hover(&mut run);
         }
         let drawn = self.render_morph_frame(&run);
         let (kind, opening) = (run.kind, run.motion.opening());

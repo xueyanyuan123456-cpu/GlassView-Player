@@ -53,6 +53,12 @@ pub struct MorphParams {
     pub knobs: [[f32; 4]; 12],
     /// build-new 104 tuning (tuning::morph_uniform).
     pub mtune: [[f32; 4]; 2],
+    /// build-new 112: hover-glass row in content px (x,y,w,h),
+    /// composited under the content text in PSMorph/PSPage so
+    /// it shows during the animation without covering glyphs.
+    pub hover_box: [f32; 4],
+    /// alpha, corner radius px, white fill, white stroke.
+    pub hover_look: [f32; 4],
 }
 
 /// A texture usable both by Direct2D (bitmap) and by the shader.
