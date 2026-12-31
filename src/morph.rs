@@ -240,6 +240,13 @@ pub struct PageMotion {
     forward: bool,
     t: f32,
     k: f32,
+    /// Spring target: 1 normally; the sidebar Saved slide
+    /// flips it to 0 on reversal so progress retraces the
+    /// exact pose path with position/velocity untouched.
+    target: f32,
+    /// build-new 118: sidebar-only (response, damping)
+    /// override; settings/menu page flips keep tuning.
+    sidebar_spring: Option<(f32, f32)>,
 }
 
 impl PageMotion {
@@ -250,7 +257,40 @@ impl PageMotion {
             forward,
             t: 0.0,
             k: duration_s.clamp(0.10, 1.0) / crate::tuning::get().anim_spring_response,
+            target: 1.0,
+            sidebar_spring: None,
         }
+    }
+
+    /// build-new 118: Apple-navigation rhythm for the sidebar
+    /// Saved slide only. The old mapping used the Apple slider
+    /// value itself as spring response, so 0.30 s crossed half
+    /// progress in ~70 ms and visually stopped at 200 ms.
+    /// Here total duration floors at 0.45 s (still scaling with
+    /// the slider) and response is stretched 1.55x duration:
+    /// half progress lands near 180 ms, with a restrained
+    /// ~1% overshoot that settles instead of being clamped.
+    pub fn sidebar(forward: bool, apple_duration_s: f32) -> Self {
+        let duration = (apple_duration_s * 1.15).clamp(0.45, 1.15);
+        Self {
+            x: 0.0,
+            v: 0.0,
+            forward,
+            t: 0.0,
+            k: duration / crate::tuning::get().anim_spring_response,
+            target: 1.0,
+            sidebar_spring: Some((duration * 1.55, 0.84)),
+        }
+    }
+
+    /// Sidebar reversal: flip the spring target only.
+    /// Progress and velocity are untouched, so the pose
+    /// retraces its exact path (parallax endpoints included)
+    /// with no jump and no brick-wall restart.
+    pub fn reverse_sidebar(&mut self) {
+        self.forward = !self.forward;
+        self.target = 1.0 - self.target;
+        self.t = 0.0;
     }
 
     pub fn progress(&self) -> f32 {
@@ -275,7 +315,9 @@ impl PageMotion {
 
     pub fn advance(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.05);
-        let (response, damping) = if self.forward {
+        let (response, damping) = if let Some(spring) = self.sidebar_spring {
+            spring
+        } else if self.forward {
             (crate::tuning::get().anim_spring_response * self.k, crate::tuning::get().anim_spring_open_damping)
         } else {
             (crate::tuning::get().anim_spring_response * crate::tuning::get().anim_spring_close_ratio * self.k, crate::tuning::get().anim_spring_close_damping)
@@ -284,7 +326,7 @@ impl PageMotion {
         let steps = (dt / 0.001).ceil().max(1.0) as u32;
         let h = dt / steps as f32;
         for _ in 0..steps {
-            let a = -w * w * (self.x - 1.0) - 2.0 * damping * w * self.v;
+            let a = -w * w * (self.x - self.target) - 2.0 * damping * w * self.v;
             self.v += a * h;
             self.x += self.v * h;
         }
@@ -292,52 +334,109 @@ impl PageMotion {
     }
 
     pub fn settled(&self) -> bool {
-        (self.x - 1.0).abs() < 0.002 && self.v.abs() < 0.04 && self.t > 0.3 * self.k
+        (self.x - self.target).abs() < 0.002 && self.v.abs() < 0.04 && self.t > 0.3 * self.k
     }
 
     pub fn finish(&mut self) {
-        self.x = 1.0;
+        self.x = self.target;
         self.v = 0.0;
     }
 }
 
-/// build-new 117: sidebar Saved pose, pure and testable.
-/// Returns (active_x, inactive_x, active_opacity,
-/// inactive_opacity). Travel is floored so an extreme
-/// tuning value (page_travel_frac = 0, meant for settings
-/// pages) can never make the sidebar switch invisible;
-/// opacity endpoints stay strict 0/1 for a flash-free land.
-pub fn sidebar_page_pose(
+/// build-new 118: sidebar Saved pose in physical page
+/// coordinates: [folder_x, favorites_x, folder_opacity,
+/// favorites_opacity]. Apple navigation parallax: the
+/// entering page travels the full sidebar width while the
+/// leaving page only retreats 35% of the width, stays mostly
+/// opaque, and fades only in the last stretch. Reversal
+/// retraces the same endpoint interpolation (the spring
+/// target flips, progress/velocity untouched), so asymmetric
+/// parallax endpoints can never jump mid-flight.
+pub type SidebarPose = [f32; 4];
+
+fn sidebar_travel(width: f32, travel_frac: f32) -> f32 {
+    // Full-width entry regardless of extreme tuning values;
+    // settings page flips keep their own travel semantics.
+    width.max(0.0) * travel_frac.clamp(1.0, 1.25)
+}
+
+/// (from, to) endpoint poses for a fresh Saved slide.
+/// Entering favorites: favorites full-width from the right,
+/// folder parallax-retreats left. Returning: folder
+/// full-width from the left (it was parked hidden, so
+/// repositioning it off-screen is invisible), favorites
+/// parallax-retreats right. The entering page starts at
+/// >= 0.92 opacity: page_new_start is remapped into
+/// 0.92..=1.0 so tuning cannot reintroduce the strong
+/// crossfade that read as a fast wipe.
+pub fn sidebar_pose_endpoints(
     width: f32,
     travel_frac: f32,
-    old_fade: f32,
     new_start: f32,
+    to_favorites: bool,
+) -> (SidebarPose, SidebarPose) {
+    let travel = sidebar_travel(width, travel_frac);
+    let parallax = width.max(0.0) * 0.35;
+    let start_op = 0.92 + 0.08 * new_start.clamp(0.0, 1.0);
+    if to_favorites {
+        ([0.0, travel, 1.0, start_op],
+         [-parallax, 0.0, 0.0, 1.0])
+    } else {
+        ([-travel, 0.0, start_op, 1.0],
+         [0.0, parallax, 1.0, 0.0])
+    }
+}
+
+/// Landed pose: active page at rest fully opaque, parked
+/// page hidden (favorites parked off right; folder parked
+/// at its parallax offset under favorites).
+pub fn sidebar_pose_landed(
+    width: f32,
+    travel_frac: f32,
     favorites_active: bool,
-    favorites_inactive: bool,
-    progress: Option<(bool, f32)>, // (to_favorites, spring x)
-) -> (f32, f32, f32, f32) {
-    let travel = width.max(0.0) * travel_frac.clamp(0.45, 2.0);
-    let Some((to, x)) = progress else {
-        let inactive = if favorites_inactive { travel } else { -travel };
-        return (0.0, inactive, 1.0, 0.0);
-    };
-    let q = if to { x } else { 1.0 - x }.clamp(0.0, 1.0);
-    let folder_x = -travel * q;
-    let fav_x = travel * (1.0 - q);
+) -> SidebarPose {
+    if favorites_active {
+        [-width.max(0.0) * 0.35, 0.0, 0.0, 1.0]
+    } else {
+        [0.0, sidebar_travel(width, travel_frac), 1.0, 0.0]
+    }
+}
+
+/// Interpolate endpoint poses at spring progress `x`.
+/// Offsets follow the spring including its small overshoot
+/// (soft-clamped to 3% of travel so no edge hole opens);
+/// opacity is shaped separately: the entering page reaches
+/// full opacity early, the leaving page holds then fades
+/// only in the last stretch (page_old_fade remapped to the
+/// fade-begin point 0.70..=0.85, never a strong crossfade).
+pub fn sidebar_pose_interp(
+    from: SidebarPose,
+    to: SidebarPose,
+    x: f32,
+    to_favorites: bool,
+    old_fade: f32,
+) -> SidebarPose {
+    let s = x.clamp(-0.03, 1.03);
+    let sc = x.clamp(0.0, 1.0);
     let smooth = |a: f32, b: f32, v: f32| {
         let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let fav_op = ((new_start.clamp(0.0, 1.0)
-        + (1.0 - new_start.clamp(0.0, 1.0)) * q)
-        * smooth(0.0, 0.12, q)).clamp(0.0, 1.0);
-    let folder_op = ((1.0 - old_fade.clamp(0.0, 1.0) * q * q)
-        * (1.0 - smooth(0.85, 1.0, q))).clamp(0.0, 1.0);
-    if favorites_active {
-        (fav_x, folder_x, fav_op, folder_op)
+    let enter = smooth(0.0, 0.40, sc);
+    let fade_begin = 0.85 - 0.15 * old_fade.clamp(0.0, 1.0);
+    let leave = smooth(fade_begin, 1.0, sc);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let (folder_t, fav_t) = if to_favorites {
+        (leave, enter)
     } else {
-        (folder_x, fav_x, folder_op, fav_op)
-    }
+        (enter, leave)
+    };
+    [
+        lerp(from[0], to[0], s),
+        lerp(from[1], to[1], s),
+        lerp(from[2], to[2], folder_t).clamp(0.0, 1.0),
+        lerp(from[3], to[3], fav_t).clamp(0.0, 1.0),
+    ]
 }
 
 #[cfg(test)]
@@ -361,33 +460,76 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_pose_endpoints_and_travel_floor() {
-        // Start: folder at rest/opaque, favorites off right.
-        let start = sidebar_page_pose(400.0, 0.0, 0.85, 0.45,
-            true, false, Some((true, 0.0)));
-        assert_eq!(start.1, 0.0);
-        assert_eq!(start.3, 1.0);
-        assert!(start.0 >= 180.0, "travel floor: {start:?}");
-        assert_eq!(start.2, 0.0);
-        // Landed favorites: exact rest, folder gone.
-        let end = sidebar_page_pose(400.0, 1.0, 0.85, 0.45,
-            true, false, Some((true, 1.0)));
-        assert_eq!(end, (0.0, -400.0, 1.0, 0.0));
-        // Mid-flight both pages are displaced and visible.
-        let mid = sidebar_page_pose(400.0, 1.0, 0.85, 0.45,
-            true, false, Some((true, 0.5)));
-        assert!(mid.0 > 0.0 && mid.1 < 0.0 && mid.2 > 0.0 && mid.3 > 0.0);
+    fn sidebar_pose_parallax_opacity_and_overshoot() {
+        // Enter favorites: full-width entry even with extreme
+        // tuning, folder parallax-retreats exactly 35%.
+        let (from, to) = sidebar_pose_endpoints(400.0, 0.0, 0.0, true);
+        assert_eq!(from[0], 0.0);
+        assert_eq!(from[1], 400.0);
+        assert!(from[3] >= 0.92, "entering opacity {from:?}");
+        assert_eq!(to, [-140.0, 0.0, 0.0, 1.0]);
+        // Return mirrors: folder full-width from the left,
+        // favorites parallax-retreats right.
+        let (from, to) = sidebar_pose_endpoints(400.0, 2.0, 0.45, false);
+        assert_eq!(from[0], -500.0);
+        assert_eq!(to, [0.0, 140.0, 1.0, 0.0]);
+        // Mid-flight: leaving page still mostly opaque,
+        // entering page near full opacity (no strong crossfade).
+        let (from, to) = sidebar_pose_endpoints(400.0, 1.0, 0.45, true);
+        let mid = sidebar_pose_interp(from, to, 0.5, true, 0.85);
+        assert_eq!(mid[0], -70.0);
+        assert_eq!(mid[1], 200.0);
+        assert!(mid[2] > 0.95, "leaving opacity {mid:?}");
+        assert!(mid[3] > 0.99, "entering opacity {mid:?}");
+        // Overshoot is presented, soft-clamped to 3%.
+        let over = sidebar_pose_interp(from, to, 1.02, true, 0.85);
+        assert!(over[1] < 0.0 && over[1] >= -12.0, "overshoot {over:?}");
+        let clamped = sidebar_pose_interp(from, to, 1.20, true, 0.85);
+        assert_eq!(clamped[1], -12.0);
+        // Landed endpoints strict.
+        assert_eq!(sidebar_pose_landed(400.0, 1.0, true),
+            [-140.0, 0.0, 0.0, 1.0]);
+        assert_eq!(sidebar_pose_landed(400.0, 0.0, false),
+            [0.0, 400.0, 1.0, 0.0]);
     }
 
     #[test]
-    fn page_motion_reverse_keeps_position_and_velocity() {
-        let mut m = PageMotion::new(true, 0.35);
-        for _ in 0..24 { m.advance(1.0 / 240.0); }
+    fn sidebar_spring_half_progress_near_180ms() {
+        let mut m = PageMotion::sidebar(true, 0.35);
+        let mut half_at = None;
+        let mut peak = 0.0f32;
+        for i in 1..=240 {
+            m.advance(1.0 / 240.0);
+            peak = peak.max(m.progress());
+            if half_at.is_none() && m.progress() >= 0.5 {
+                half_at = Some(i as f32 / 240.0);
+            }
+        }
+        let half = half_at.expect("crosses half");
+        assert!((0.14..=0.22).contains(&half), "half at {half}s");
+        assert!(peak > 1.0 && peak < 1.03, "peak {peak}");
+        assert!(m.settled(), "settles within 1s x={}", m.progress());
+    }
+
+    #[test]
+    fn sidebar_reverse_retraces_without_jump() {
+        let mut m = PageMotion::sidebar(true, 0.35);
+        for _ in 0..43 { m.advance(1.0 / 240.0); }
         let (x, v) = (m.x, m.v);
-        assert!(x > 0.0 && x < 1.0 && v > 0.0);
-        m.reverse();
-        assert!((m.x - (1.0 - x)).abs() < 1e-6);
-        assert!((m.v + v).abs() < 1e-6);
+        assert!(x > 0.3 && x < 0.8 && v > 0.0);
+        m.reverse_sidebar();
+        // Position and velocity untouched: pose retraces.
+        assert_eq!(m.x, x);
+        assert_eq!(m.v, v);
+        for _ in 0..480 { m.advance(1.0 / 240.0); }
+        assert!(m.settled() && m.progress().abs() < 0.002);
+        // Settings page motion reverse is unchanged.
+        let mut p = PageMotion::new(true, 0.35);
+        for _ in 0..24 { p.advance(1.0 / 240.0); }
+        let (x, v) = (p.x, p.v);
+        p.reverse();
+        assert!((p.x - (1.0 - x)).abs() < 1e-6);
+        assert!((p.v + v).abs() < 1e-6);
     }
 
     #[test]

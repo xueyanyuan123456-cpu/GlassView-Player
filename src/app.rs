@@ -213,6 +213,14 @@ struct PageAnim {
 struct SidebarPageAnim {
     to: bool,
     motion: PageMotion,
+    /// build-new 118: physical endpoint poses (folder,
+    /// favorites) for Apple parallax; reversal retraces the
+    /// same interpolation by flipping the spring target.
+    from_pose: crate::morph::SidebarPose,
+    to_pose: crate::morph::SidebarPose,
+    /// Endpoint-pair direction fixed at slide start;
+    /// reversal retraces it (a.to flips, this does not).
+    enter_favorites: bool,
     last: Instant,
     running: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
@@ -11774,24 +11782,30 @@ impl App {
         }
     }
 
-    /// (active offset, inactive offset, active opacity,
-    /// inactive opacity) for the current slide phase. One
-    /// phase q (0 = folder landed, 1 = favorites landed)
-    /// drives both pages, so mid-flight reversal is exact:
-    /// PageMotion::reverse flips progress and velocity and q
-    /// stays continuous. Opacity endpoints are strict 0/1.
-    fn sidebar_page_pose(&self) -> (f32, f32, f32, f32) {
+    /// Physical (folder, favorites) pose for the Saved slide.
+    /// build-new 118: endpoint interpolation with Apple
+    /// parallax; landed when no slide runs.
+    fn sidebar_physical_pose(&self) -> crate::morph::SidebarPose {
         let tune = crate::tuning::get();
-        crate::morph::sidebar_page_pose(
-            self.layout.sidebar.w,
-            tune.page_travel_frac,
-            tune.page_old_fade,
-            tune.page_new_start,
-            self.favorites_mode,
-            self.inactive_sidebar_state.favorites_mode,
-            self.sidebar_page_anim.as_ref()
-                .map(|a| (a.to, a.motion.progress())),
-        )
+        match &self.sidebar_page_anim {
+            Some(a) => crate::morph::sidebar_pose_interp(
+                a.from_pose, a.to_pose, a.motion.progress(),
+                a.enter_favorites, tune.page_old_fade),
+            None => crate::morph::sidebar_pose_landed(
+                self.layout.sidebar.w, tune.page_travel_frac,
+                self.favorites_mode),
+        }
+    }
+
+    /// (active offset, inactive offset, active opacity,
+    /// inactive opacity) mapped from the physical pose.
+    fn sidebar_page_pose(&self) -> (f32, f32, f32, f32) {
+        let [fx, vx, fop, vop] = self.sidebar_physical_pose();
+        if self.favorites_mode {
+            (vx, fx, vop, fop)
+        } else {
+            (fx, vx, fop, vop)
+        }
     }
 
     /// Apply the current pose to both real page roots and
@@ -12039,7 +12053,7 @@ impl App {
             self.refresh_sidebar_headers();
             if let Some(a) = self.sidebar_page_anim.as_mut() {
                 a.to = to;
-                a.motion.reverse();
+                a.motion.reverse_sidebar();
                 a.last = Instant::now();
             }
             self.sidebar_settling = false;
@@ -12092,12 +12106,19 @@ impl App {
         self.swap_sidebar_pages();
         self.refresh_sidebar_headers();
         debug_assert_eq!(self.favorites_mode, to);
+        let tune = crate::tuning::get();
+        let (from_pose, to_pose) = crate::morph::sidebar_pose_endpoints(
+            self.layout.sidebar.w, tune.page_travel_frac,
+            tune.page_new_start, to);
         let anim = SidebarPageAnim {
             to,
-            // Floor the duration: a 0.10s Apple slider made
-            // the slide finish before it could be seen.
-            motion: PageMotion::new(to,
-                (self.settings.apple_anim_duration as f32).max(0.30)),
+            // build-new 118: Apple-navigation spring (0.45 s
+            // floor, half progress ~180 ms), sidebar only.
+            motion: PageMotion::sidebar(to,
+                self.settings.apple_anim_duration as f32),
+            from_pose,
+            to_pose,
+            enter_favorites: to,
             last: Instant::now(),
             running: Arc::new(AtomicBool::new(true)),
             pending: Arc::new(AtomicBool::new(false)),
