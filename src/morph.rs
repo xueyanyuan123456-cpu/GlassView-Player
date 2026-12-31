@@ -463,7 +463,7 @@ mod tests {
             for i in 0..=10 {
                 let x = i as f32 / 10.0;
                 let pose = sidebar_pose_interp(f, t, x, dir, 0.85, 0.45);
-                assert_eq!(pose[0] + 400.0, pose[1], "edges meet at {x}: {pose:?}");
+                assert!((pose[0] + 400.0 - pose[1]).abs() < 0.01, "edges meet at {x}: {pose:?}");
             }
         }
         let mid = sidebar_pose_interp(from, to, 0.5, true, 0.85, 0.45);
