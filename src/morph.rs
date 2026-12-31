@@ -285,7 +285,7 @@ impl PageMotion {
 
     /// Sidebar reversal: flip the spring target only.
     /// Progress and velocity are untouched, so the pose
-    /// retraces its exact path (parallax endpoints included)
+    /// retraces its exact path
     /// with no jump and no brick-wall restart.
     pub fn reverse_sidebar(&mut self) {
         self.forward = !self.forward;
@@ -343,109 +343,86 @@ impl PageMotion {
     }
 }
 
-/// build-new 119: sidebar Saved pose in physical page
+/// build-new 120: sidebar Saved pose in physical page
 /// coordinates: [folder_x, favorites_x, folder_opacity,
-/// favorites_opacity]. True Apple push/pop: favorites is
-/// always the top page and travels the full sidebar width
-/// in both directions; folder underneath only parallaxes
-/// 35% of the width. Reversal retraces the same endpoint
-/// interpolation (the spring target flips, progress/
-/// velocity untouched), so asymmetric parallax endpoints
-/// can never jump mid-flight.
+/// favorites_opacity]. The two real pages sit side by side
+/// and slide together the full sidebar width (the pre-118
+/// geometry): entering favorites, folder goes 0 -> -W while
+/// favorites goes +W -> 0; returning mirrors it. Edges meet
+/// exactly mid-flight, no overlap, no parallax cover.
+/// Reversal retraces the same endpoint interpolation (the
+/// spring target flips, progress/velocity untouched).
 pub type SidebarPose = [f32; 4];
 
-fn sidebar_travel(width: f32, travel_frac: f32) -> f32 {
-    // Full-width entry regardless of extreme tuning values;
-    // settings page flips keep their own travel semantics.
-    width.max(0.0) * travel_frac.clamp(1.0, 1.25)
-}
-
 /// (from, to) endpoint poses for a fresh Saved slide.
-/// build-new 119: true Apple push/pop, one physical
-/// endpoint pair shared by both directions. Push (enter
-/// favorites): favorites on top slides full-width from the
-/// right, folder underneath parallax-retreats 35% left and
-/// dims out. Pop (return): favorites on top exits
-/// full-width to the right, folder underneath returns from
-/// -35% to rest and back to opaque. 118 mirrored push for
-/// pop (folder full-width under a favorites page that only
-/// retreated 35%), so the pages overlapped misaligned.
-/// The entering favorites page starts at >= 0.92 opacity:
-/// page_new_start is remapped into 0.92..=1.0 so tuning
-/// cannot reintroduce the strong crossfade that read as a
-/// fast wipe.
+/// Travel is exactly the sidebar width so the page edges
+/// meet; page_travel_frac extremes can neither shrink the
+/// slide away nor open a gap (settings page flips keep
+/// their own travel semantics). Entering page opacity
+/// starts at 0 off-screen and is shaped in interp from
+/// page_new_start, as in build-new 117.
 pub fn sidebar_pose_endpoints(
     width: f32,
-    travel_frac: f32,
-    new_start: f32,
+    _travel_frac: f32,
+    _new_start: f32,
     to_favorites: bool,
 ) -> (SidebarPose, SidebarPose) {
-    let travel = sidebar_travel(width, travel_frac);
-    let parallax = width.max(0.0) * 0.35;
-    let start_op = 0.92 + 0.08 * new_start.clamp(0.0, 1.0);
+    let w = width.max(0.0);
     if to_favorites {
-        ([0.0, travel, 1.0, start_op],
-         [-parallax, 0.0, 0.0, 1.0])
+        ([0.0, w, 1.0, 0.0], [-w, 0.0, 0.0, 1.0])
     } else {
-        ([-parallax, 0.0, 0.0, 1.0],
-         [0.0, travel, 1.0, 0.0])
+        ([-w, 0.0, 0.0, 1.0], [0.0, w, 1.0, 0.0])
     }
 }
 
 /// Landed pose: active page at rest fully opaque, parked
-/// page hidden (favorites parked off right; folder parked
-/// at its parallax offset under favorites).
+/// page hidden a full width out on its own side.
 pub fn sidebar_pose_landed(
     width: f32,
-    travel_frac: f32,
+    _travel_frac: f32,
     favorites_active: bool,
 ) -> SidebarPose {
+    let w = width.max(0.0);
     if favorites_active {
-        [-width.max(0.0) * 0.35, 0.0, 0.0, 1.0]
+        [-w, 0.0, 0.0, 1.0]
     } else {
-        [0.0, sidebar_travel(width, travel_frac), 1.0, 0.0]
+        [0.0, w, 1.0, 0.0]
     }
 }
 
 /// Interpolate endpoint poses at spring progress `x`.
-/// build-new 119: offset progress is clamped to 0..=1 in
-/// the render mapping only (spring state untouched, so
-/// reversal keeps its travel): page edges never cross the
-/// sidebar edge, so no empty seam opens at overshoot; the
-/// spring elasticity lives in the velocity curve. Opacity
-/// reads the same clamped progress: the entering page
-/// reaches full opacity early, the leaving page holds then
-/// fades only in the last stretch (page_old_fade remapped
-/// to the fade-begin point 0.70..=0.85, never a strong
-/// crossfade).
+/// Offset progress is clamped to 0..=1 in the render
+/// mapping only (spring state untouched, so reversal keeps
+/// its travel): edges never cross the sidebar edge and the
+/// two pages stay exactly adjacent. Opacity restores the
+/// build-new 117 shaping on the slower 118 spring: the
+/// entering page rises from page_new_start, the leaving
+/// page fades by page_old_fade and out in the last stretch.
+/// Endpoints are strict (active 1, parked 0).
 pub fn sidebar_pose_interp(
     from: SidebarPose,
     to: SidebarPose,
     x: f32,
     to_favorites: bool,
     old_fade: f32,
+    new_start: f32,
 ) -> SidebarPose {
     let s = x.clamp(0.0, 1.0);
-    let sc = s;
     let smooth = |a: f32, b: f32, v: f32| {
         let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let enter = smooth(0.0, 0.40, sc);
-    let fade_begin = 0.85 - 0.15 * old_fade.clamp(0.0, 1.0);
-    let leave = smooth(fade_begin, 1.0, sc);
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let (folder_t, fav_t) = if to_favorites {
-        (leave, enter)
+    let ns = new_start.clamp(0.0, 1.0);
+    let enter_op = ((ns + (1.0 - ns) * s) * smooth(0.0, 0.12, s)).clamp(0.0, 1.0);
+    let leave_op = ((1.0 - old_fade.clamp(0.0, 1.0) * s * s)
+        * (1.0 - smooth(0.85, 1.0, s))).clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| a + (b - a) * s;
+    let (folder_op, fav_op) = if to_favorites {
+        (leave_op, enter_op)
     } else {
-        (enter, leave)
+        (enter_op, leave_op)
     };
-    [
-        lerp(from[0], to[0], s),
-        lerp(from[1], to[1], s),
-        lerp(from[2], to[2], folder_t).clamp(0.0, 1.0),
-        lerp(from[3], to[3], fav_t).clamp(0.0, 1.0),
-    ]
+    [lerp(from[0], to[0]), lerp(from[1], to[1]), folder_op, fav_op]
 }
 
 #[cfg(test)]
@@ -469,60 +446,44 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_pose_push_pop_geometry_and_edges() {
-        // Push: favorites full-width from the right even with
-        // extreme tuning, folder parallax-retreats exactly 35%.
+    fn sidebar_pose_side_by_side_geometry_and_edges() {
+        // Enter favorites: folder 0 -> -W, favorites +W -> 0,
+        // full width even with extreme tuning.
         let (from, to) = sidebar_pose_endpoints(400.0, 0.0, 0.0, true);
-        assert_eq!(from[0], 0.0);
-        assert_eq!(from[1], 400.0);
-        assert!(from[3] >= 0.92, "entering opacity {from:?}");
-        assert_eq!(to, [-140.0, 0.0, 0.0, 1.0]);
-        // Pop is not a mirror: favorites exits full-width to
-        // the right, folder returns from -35% underneath.
-        let (pfrom, pto) = sidebar_pose_endpoints(400.0, 1.0, 0.45, false);
-        assert_eq!(pfrom, [-140.0, 0.0, 0.0, 1.0]);
-        assert_eq!(pto, [0.0, 400.0, 1.0, 0.0]);
-        // One physical endpoint pair: pop starts exactly
-        // where push lands.
-        assert_eq!(pfrom, to);
-        // Push mid-flight: folder still mostly opaque,
-        // favorites near full opacity (no strong crossfade).
-        let (from, to) = sidebar_pose_endpoints(400.0, 1.0, 0.45, true);
-        let mid = sidebar_pose_interp(from, to, 0.5, true, 0.85);
-        assert_eq!(mid[0], -70.0);
-        assert_eq!(mid[1], 200.0);
-        assert!(mid[2] > 0.95, "leaving opacity {mid:?}");
-        assert!(mid[3] > 0.99, "entering opacity {mid:?}");
-        // Pop mid-flight: favorites left edge stays right of
-        // the folder left edge and monotonically yields the
-        // covered region; folder never crosses under it.
-        let mut prev_fav_x = f32::NEG_INFINITY;
-        for i in 0..=10 {
-            let x = i as f32 / 10.0;
-            let pose = sidebar_pose_interp(pfrom, pto, x, false, 0.85);
-            assert!(pose[1] >= pose[0], "pop overlap at {x}: {pose:?}");
-            assert!(pose[1] >= prev_fav_x, "pop not monotonic at {x}");
-            assert!(pose[0] >= -140.0 && pose[0] <= 0.0);
-            prev_fav_x = pose[1];
+        assert_eq!(from, [0.0, 400.0, 1.0, 0.0]);
+        assert_eq!(to, [-400.0, 0.0, 0.0, 1.0]);
+        // Return mirrors: folder -W -> 0, favorites 0 -> +W.
+        let (rfrom, rto) = sidebar_pose_endpoints(400.0, 2.0, 0.45, false);
+        assert_eq!(rfrom, [-400.0, 0.0, 0.0, 1.0]);
+        assert_eq!(rto, [0.0, 400.0, 1.0, 0.0]);
+        // Mid-flight both directions: edges exactly adjacent
+        // (folder right edge == favorites left edge), no
+        // overlap and no gap.
+        for (f, t, dir) in [(from, to, true), (rfrom, rto, false)] {
+            for i in 0..=10 {
+                let x = i as f32 / 10.0;
+                let pose = sidebar_pose_interp(f, t, x, dir, 0.85, 0.45);
+                assert_eq!(pose[0] + 400.0, pose[1], "edges meet at {x}: {pose:?}");
+            }
         }
-        let pmid = sidebar_pose_interp(pfrom, pto, 0.5, false, 0.85);
-        assert_eq!(pmid[0], -70.0);
-        assert_eq!(pmid[1], 200.0);
-        assert!(pmid[2] > 0.99, "folder restored {pmid:?}");
-        assert!(pmid[3] > 0.95, "favorites holds {pmid:?}");
+        let mid = sidebar_pose_interp(from, to, 0.5, true, 0.85, 0.45);
+        assert_eq!(mid[0], -200.0);
+        assert_eq!(mid[1], 200.0);
+        // 117-style fade on the slow spring: both pages
+        // partly translucent mid-flight, endpoints strict.
+        assert!(mid[2] > 0.5 && mid[2] < 1.0, "leaving opacity {mid:?}");
+        assert!(mid[3] > 0.5 && mid[3] < 1.0, "entering opacity {mid:?}");
+        assert_eq!(sidebar_pose_interp(from, to, 0.0, true, 0.85, 0.45), from);
+        assert_eq!(sidebar_pose_interp(from, to, 1.0, true, 0.85, 0.45), to);
+        assert_eq!(sidebar_pose_interp(rfrom, rto, 0.0, false, 0.85, 0.45), rfrom);
+        assert_eq!(sidebar_pose_interp(rfrom, rto, 1.0, false, 0.85, 0.45), rto);
         // Offsets never cross the edge: overshoot and
         // undershoot render exactly as the endpoints.
-        let over = sidebar_pose_interp(from, to, 1.02, true, 0.85);
-        assert_eq!(over[0], -140.0);
-        assert_eq!(over[1], 0.0);
-        let under = sidebar_pose_interp(pfrom, pto, -0.02, false, 0.85);
-        assert_eq!(under[0], -140.0);
-        assert_eq!(under[1], 0.0);
-        // Landed endpoints strict.
-        assert_eq!(sidebar_pose_landed(400.0, 1.0, true),
-            [-140.0, 0.0, 0.0, 1.0]);
-        assert_eq!(sidebar_pose_landed(400.0, 0.0, false),
-            [0.0, 400.0, 1.0, 0.0]);
+        assert_eq!(sidebar_pose_interp(from, to, 1.02, true, 0.85, 0.45), to);
+        assert_eq!(sidebar_pose_interp(rfrom, rto, -0.02, false, 0.85, 0.45), rfrom);
+        // Landed: parked page a full width out, hidden.
+        assert_eq!(sidebar_pose_landed(400.0, 1.0, true), [-400.0, 0.0, 0.0, 1.0]);
+        assert_eq!(sidebar_pose_landed(400.0, 0.0, false), [0.0, 400.0, 1.0, 0.0]);
     }
 
     #[test]

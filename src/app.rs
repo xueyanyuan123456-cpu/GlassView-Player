@@ -214,7 +214,7 @@ struct SidebarPageAnim {
     to: bool,
     motion: PageMotion,
     /// build-new 118: physical endpoint poses (folder,
-    /// favorites) for Apple parallax; reversal retraces the
+    /// favorites) for the side-by-side slide; reversal retraces the
     /// same interpolation by flipping the spring target.
     from_pose: crate::morph::SidebarPose,
     to_pose: crate::morph::SidebarPose,
@@ -11784,13 +11784,13 @@ impl App {
 
     /// Physical (folder, favorites) pose for the Saved slide.
     /// build-new 118: endpoint interpolation with Apple
-    /// parallax; landed when no slide runs.
+    /// side-by-side; landed when no slide runs.
     fn sidebar_physical_pose(&self) -> crate::morph::SidebarPose {
         let tune = crate::tuning::get();
         match &self.sidebar_page_anim {
             Some(a) => crate::morph::sidebar_pose_interp(
                 a.from_pose, a.to_pose, a.motion.progress(),
-                a.enter_favorites, tune.page_old_fade),
+                a.enter_favorites, tune.page_old_fade, tune.page_new_start),
             None => crate::morph::sidebar_pose_landed(
                 self.layout.sidebar.w, tune.page_travel_frac,
                 self.favorites_mode),
