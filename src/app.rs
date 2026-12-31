@@ -677,6 +677,13 @@ struct App {
     hover: Hit,
     pressed_hit: Hit,
     ui_visible: bool,
+    /// build-new 116: true only while a sidebar-origin action
+    /// (row click load, Saved, search, sort, pin, close) is
+    /// executing synchronously. In eye mode it suppresses the
+    /// suite wake those paths used to trigger via load_file /
+    /// toggle_sidebar; drag-drop, keyboard and startup loads
+    /// never set it and keep waking as before.
+    sidebar_action: bool,
     settings_open: bool,
     /// F5 playback-data overlay (click-through, stays up while
     /// the rest of the UI auto-hides).
@@ -1682,6 +1689,7 @@ impl App {
             hover: Hit::None,
             pressed_hit: Hit::None,
             ui_visible: true,
+            sidebar_action: false,
             settings_open: false,
             stats_open: false,
             stats_lines: Vec::new(),
@@ -3555,7 +3563,9 @@ impl App {
         self.current_index = Some(index);
         self.sync_sidebar_scroll(true);
         self.apply_panel_offsets();
-        self.show_ui();
+        if !self.suite_wake_suppressed() {
+            self.show_ui();
+        }
         self.redraw_ui();
         self.set_title(&format!("{} - GlassView Player", item.name));
     }
@@ -3699,7 +3709,9 @@ impl App {
         // favorites mode looked unimplemented - the button was
         // simply invisible). Re-apply offsets on every load.
         self.apply_panel_offsets();
-        self.show_ui();
+        if !self.suite_wake_suppressed() {
+            self.show_ui();
+        }
         self.log(&format!(
             "favorite button visible={} rect=({:.0},{:.0},{:.0}x{:.0}) favorites={} mode={}",
             self.ui_visible, self.layout.favorite_btn.x, self.layout.favorite_btn.y,
@@ -7314,14 +7326,25 @@ impl App {
     }
 
     fn apply_panel_offsets(&self) {
+        // build-new 116: while the suite show/hide animation is
+        // in flight, do not pin control/capsule to their final
+        // offset/opacity (a load or settle landing mid-fade
+        // snapped them, reading as a flash). The settle timer
+        // re-runs this after the animation lands.
+        let suite_animating =
+            self.control_anim.map(|a| a.active()).unwrap_or(false);
         if let Some(panel) = &self.panel_control {
-            let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale };
-            panel.set_offset(self.layout.control_bar.x, y);
-            panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+            if !suite_animating {
+                let y = if self.ui_visible { self.layout.control_bar.y } else { self.layout.control_bar.y + crate::tuning::get().beh_control_rise_px * self.scale };
+                panel.set_offset(self.layout.control_bar.x, y);
+                panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+            }
         }
         if let Some(panel) = &self.panel_capsule {
             panel.set_offset(self.layout.capsule.x, self.layout.capsule.y);
-            panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+            if !suite_animating {
+                panel.set_opacity(if self.ui_visible { 1.0 } else { 0.0 });
+            }
         }
         if let Some(panel) = &self.panel_favorite {
             panel.set_offset(self.layout.favorite_btn.x.round(), self.layout.favorite_btn.y.round());
@@ -7345,9 +7368,14 @@ impl App {
             } else {
                 self.layout.sidebar.x + self.layout.sidebar.w + ui::PANEL_MARGIN * self.scale
             };
-            glass::set_visual_offset(root, x, self.layout.sidebar.y, &self.paths.logs.join("app.log"));
-            glass::set_visual_opacity(
-                root, if self.sidebar_on_screen() { 1.0 } else { 0.0 });
+            // build-new 116: same mid-animation rule for the
+            // sidebar root; its reveal slide owns offset and
+            // opacity until it lands, then settle pins finals.
+            if !self.sidebar_anim.map(|a| a.active()).unwrap_or(false) {
+                glass::set_visual_offset(root, x, self.layout.sidebar.y, &self.paths.logs.join("app.log"));
+                glass::set_visual_opacity(
+                    root, if self.sidebar_on_screen() { 1.0 } else { 0.0 });
+            }
             }
         }
         if let Some(root) = &self.window_root {
@@ -7465,6 +7493,35 @@ impl App {
     /// shown, leaving every keep surface hides immediately
     /// (no grace timer, movement outside cannot postpone).
     /// Guards (popup/drag/press/autoscroll) freeze the state.
+    /// build-new 116: hits that belong to the sidebar surface
+    /// itself (SidebarToggle is the control-bar button, not
+    /// sidebar-origin). Eye mode: these never wake the suite.
+    fn is_sidebar_hit(hit: Hit) -> bool {
+        matches!(hit, Hit::SidebarPin | Hit::SidebarSearch
+            | Hit::SidebarItem(_) | Hit::SidebarSort
+            | Hit::SidebarClose | Hit::SidebarFavorites
+            | Hit::SidebarScrollbar | Hit::SidebarResize)
+    }
+
+    /// build-new 116: a sidebar-origin action is executing in
+    /// eye mode, so suite wakes on its synchronous call chain
+    /// (load_file / load_channel / toggle_sidebar) are skipped.
+    fn suite_wake_suppressed(&self) -> bool {
+        self.settings.control_autohide && self.sidebar_action
+    }
+
+    /// build-new 116: pointer is over the revealed sidebar
+    /// (plus the usual 14px apron). The sidebar is an
+    /// independent surface in eye mode: its lower part overlaps
+    /// the bottom wake strip, but resting/operating there must
+    /// neither wake the suite nor keep it up.
+    fn pointer_in_sidebar(&self, x: i32, y: i32) -> bool {
+        self.sidebar_on_screen()
+            && self.layout.sidebar
+                .expanded(14.0 * self.scale, 14.0 * self.scale)
+                .contains(x as f32, y as f32)
+    }
+
     fn update_eye_suite(&mut self, x: i32, y: i32) {
         if !self.settings.control_autohide
             || self.popup_open().is_some()
@@ -7474,7 +7531,13 @@ impl App {
         {
             return;
         }
-        if ui::control_suite_wake(x as f32, y as f32, &self.layout, self.scale) {
+        if self.pointer_in_sidebar(x, y) {
+            // Entering the sidebar hides the suite once; staying
+            // and operating there never re-wakes it (116).
+            if self.ui_visible {
+                self.hide_ui();
+            }
+        } else if ui::control_suite_wake(x as f32, y as f32, &self.layout, self.scale) {
             self.show_ui();
         } else if self.ui_visible
             && !ui::control_suite_keep(
@@ -7562,7 +7625,12 @@ impl App {
                 }
             }
         }
-        if self.sidebar_revealed {
+        // build-new 116: in eye mode the sidebar root opacity
+        // is owned by the sidebar reveal animation alone;
+        // waking the suite must not restart its fade (that
+        // restart was part of the whole-UI flash). Eye off
+        // keeps the suite-owned fade.
+        if self.sidebar_revealed && !self.settings.control_autohide {
             if let Some(root) = &self.sidebar_root {
                 glass::animate(&self.dcomp_device, root, AnimProp::Opacity, 0.0, 1.0, crate::tuning::get().anim_control_bar_ms as u32, &self.paths.logs.join("app.log"));
             }
@@ -8446,7 +8514,9 @@ impl App {
         self.settings.sidebar_pinned = false;
         self.settings.sidebar_visible = !self.settings.sidebar_visible;
         self.save_settings();
-        self.show_ui();
+        if !self.suite_wake_suppressed() {
+            self.show_ui();
+        }
         if self.settings.sidebar_visible {
             self.sidebar_grace_until =
                 Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_sidebar_grace_ms as u64));
@@ -10273,9 +10343,11 @@ impl App {
             self.stop_float_zoom();
         }
         // Floating star/gear in eye mode must not wake the
-        // suite (build-new 24 special case).
+        // suite (build-new 24); build-new 116 adds every
+        // sidebar-origin hit to the same rule.
         if !(self.settings.control_autohide
-            && matches!(hit, Hit::FavoriteButton | Hit::SettingsButton)) {
+            && (matches!(hit, Hit::FavoriteButton | Hit::SettingsButton)
+                || Self::is_sidebar_hit(hit))) {
             self.show_ui();
         }
         if matches!(hit, Hit::FavoriteButton | Hit::SidebarFavorites) {
@@ -10511,6 +10583,10 @@ impl App {
         }
         // Activate only if released over the same control.
         if self.hit_test(x as f32, y as f32) == pressed {
+            // build-new 116: mark sidebar-origin activation so
+            // its synchronous load/toggle chain cannot wake the
+            // suite in eye mode. Cleared right after the match.
+            self.sidebar_action = Self::is_sidebar_hit(pressed);
             match pressed {
                 Hit::Play => self.toggle_pause(),
                 Hit::Prev => self.play_relative(-1),
@@ -10527,7 +10603,10 @@ impl App {
                 Hit::SidebarSearch => self.toggle_search(),
                 Hit::FavoriteButton => self.toggle_favorite_current(),
                 Hit::SidebarSort => {
-                    if self.live_mode { return true; }
+                    if self.live_mode {
+                        self.sidebar_action = false;
+                        return true;
+                    }
                     self.cycle_sidebar_sort();
                     self.save_settings();
                     self.sync_sidebar_scroll(true);
@@ -10543,6 +10622,7 @@ impl App {
                 },
                 _ => {}
             }
+            self.sidebar_action = false;
         }
         self.redraw_ui();
         true
@@ -10726,7 +10806,11 @@ impl App {
             auto.cur_y = y as f32;
             self.restore_cursor();
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_CURSOR_HIDE); }
-            self.show_ui();
+            // build-new 116: autoscroll is sidebar operation;
+            // eye mode keeps the suite exactly as it was.
+            if !self.settings.control_autohide {
+                self.show_ui();
+            }
             return;
         }
         if self.settings.control_autohide {
@@ -10746,9 +10830,14 @@ impl App {
                 DragMode::FavoriteBtn | DragMode::SettingsBtn) {
                 // Dragging a floating button must not wake the
                 // suite; it stays revealed under the pointer.
-            } else {
+            } else if !(self.settings.control_autohide
+                && (Self::is_sidebar_hit(self.pressed_hit)
+                    || matches!(self.drag_mode,
+                        DragMode::SidebarResize | DragMode::SidebarScroll))) {
                 // Drag/press in progress: never yank the suite
                 // mid-interaction (existing guard behaviour).
+                // build-new 116: a sidebar press/drag is not a
+                // suite interaction and must not wake it either.
                 self.show_ui();
             }
             self.arm_cursor_hide_timer(x, y);
@@ -11458,7 +11547,11 @@ impl App {
         if !self.settings.sidebar_visible {
             self.sidebar_temp_reveal = true;
         }
-        self.show_ui();
+        // build-new 116: opening the sidebar never wakes the
+        // suite in eye mode (it hid again on the next move).
+        if !self.settings.control_autohide {
+            self.show_ui();
+        }
         self.sidebar_grace_until =
             Some(Instant::now() + std::time::Duration::from_millis(crate::tuning::get().beh_sidebar_grace_ms as u64));
         self.set_sidebar_revealed(true, "favorites");
@@ -12019,7 +12112,9 @@ impl App {
             SetCapture(self.hwnd);
             SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None);
         }
-        self.show_ui();
+        if !self.settings.control_autohide {
+            self.show_ui();
+        }
         self.redraw_sidebar();
     }
 
