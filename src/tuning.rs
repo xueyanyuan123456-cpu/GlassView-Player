@@ -84,6 +84,7 @@ tuning_fields! {
     // ---- animation basics ----
     anim_control_bar_ms: "动画_控制栏时长ms", "底部控制栏升起/落下时长(毫秒)。范围10~2000,默认220", 220.0, 10.0, 2000.0;
     anim_sidebar_ms: "动画_侧边栏时长ms", "侧边栏滑入/滑出时长(毫秒):改大明显变慢,改小变快。范围10~2000,默认320", 320.0, 10.0, 2000.0;
+    anim_saved_s: "动画_Saved切换时长秒", "侧边栏Saved收藏夹/普通文件夹双页同滑切换总时长(秒):F6面板拖动后下一次切换生效,设置Apple时长不再决定此速度。范围0.25~1,默认0.45", 0.45, 0.25, 1.0;
     anim_ease_a: "动画_缓动系数一", "通用缓动三次曲线 f=a*u+b*u^2+c*u^3 的a(默认3,-3,1为强ease-out,三系数和应为1)。范围-10~10", 3.0, -10.0, 10.0;
     anim_ease_b: "动画_缓动系数二", "通用缓动三次曲线的b。范围-10~10,默认-3", -3.0, -10.0, 10.0;
     anim_ease_c: "动画_缓动系数三", "通用缓动三次曲线的c。范围-10~10,默认1", 1.0, -10.0, 10.0;
@@ -236,7 +237,7 @@ pub struct PanelParam {
     pub decimals: usize,
 }
 
-/// The 22 most useful parameters, priority order.
+/// The 23 most useful parameters, priority order.
 pub const PANEL: &[PanelParam] = &[
     PanelParam { key: "玻璃_色散偏移系数", label: "色散偏移", decimals: 2 },
     PanelParam { key: "玻璃_鲜艳度", label: "鲜艳度", decimals: 2 },
@@ -248,6 +249,7 @@ pub const PANEL: &[PanelParam] = &[
     PanelParam { key: "玻璃_边缘压暗", label: "边缘压暗", decimals: 2 },
     PanelParam { key: "玻璃_放大镜色散系数", label: "放大镜色散", decimals: 2 },
     PanelParam { key: "动画_侧边栏时长ms", label: "侧边栏时长", decimals: 0 },
+    PanelParam { key: "动画_Saved切换时长秒", label: "Saved切换时长", decimals: 2 },
     PanelParam { key: "动画_滚动时长上限ms", label: "滚动时长上限", decimals: 0 },
     PanelParam { key: "动画_液态弹簧response秒", label: "弹簧response", decimals: 2 },
     PanelParam { key: "动画_液态弹簧开damping", label: "开damping", decimals: 2 },
@@ -287,7 +289,7 @@ pub fn reset_one(key: &str) -> Option<f32> {
     Some(param.def)
 }
 
-/// Panel "恢复默认": the 22 panel parameters back to the
+/// Panel "恢复默认": the 23 panel parameters back to the
 /// shipped defaults, live. Caller persists.
 pub fn reset_panel() {
     let mut guard = TUNING.write().unwrap();
@@ -425,7 +427,8 @@ fn fmt_value(v: f32) -> String {
 }
 
 const BASICS: &[&str] = &[
-    "动画_控制栏时长ms", "动画_侧边栏时长ms", "动画_缓动系数一",
+    "动画_控制栏时长ms", "动画_侧边栏时长ms", "动画_Saved切换时长秒",
+    "动画_缓动系数一",
     "动画_缓动系数二", "动画_缓动系数三", "动画_液态弹簧response秒",
     "动画_液态弹簧开damping", "动画_液态弹簧关damping",
     "动画_液态弹簧关比", "动画_浮钮弹出起始缩放",
@@ -455,7 +458,7 @@ pub fn render_file(
     unknown: &serde_json::Map<String, serde_json::Value>,
 ) -> String {
     let mut out = String::from(
-        "{\n  \"_说明\": \"GlassView-Player 调试参数后门(build-new 107)。F6面板可实时调22项并自动写回本文件;其余改数字后重启播放器生效;不改与原版完全一致。写错的值自动回退默认并记日志,删掉本文件下次启动重新生成。数组参数按说明里的顺序逐位对应。\",\n  \"_版本\": 107,\n",
+        "{\n  \"_说明\": \"GlassView-Player 调试参数后门(build-new 121)。F6面板可实时调23项并自动写回本文件;其余改数字后重启播放器生效;不改与原版完全一致。写错的值自动回退默认并记日志,删掉本文件下次启动重新生成。数组参数按说明里的顺序逐位对应。\",\n  \"_版本\": 121,\n",
     );
     // Collect (group, note, key, rendered value) in table order.
     let mut rows: Vec<(&str, &str, &str, String)> = Vec::new();
@@ -610,12 +613,12 @@ pub fn init(path: &Path) -> Vec<String> {
                     let version = value.get("_版本").and_then(|v| v.as_f64());
                     let complete = PARAMS.iter().all(|p| value.get(p.key).is_some())
                         && ARRAY_PARAMS.iter().all(|p| value.get(p.key).is_some());
-                    if version != Some(107.0) || !complete {
+                    if version != Some(121.0) || !complete {
                         let bak = path.with_extension("json.bak");
                         let _ = std::fs::copy(path, &bak);
                         write_atomic(path, &render_file(&t, &unknown));
                         warnings.push(
-                            "tuning.json: 已合并升级到107版式(保留已改值,旧文件备份为tuning.json.bak)".into(),
+                            "tuning.json: 已合并升级到121版式(保留已改值,旧文件备份为tuning.json.bak)".into(),
                         );
                     }
                     (t, unknown)
@@ -670,14 +673,16 @@ mod tests {
         let value = serde_json::json!({
             "玻璃_色散偏移系数": 0,
             "动画_侧边栏时长ms": 99999,
+            "动画_Saved切换时长秒": 9,
             "动画_光标闪烁ms": "快",
             "不存在的参数": 1
         });
         let (tuning, warnings, unknown) = apply_json(&value);
         assert_eq!(tuning.glass_dispersion_spread, 0.0);
         assert_eq!(tuning.anim_sidebar_ms, 2000.0);
+        assert_eq!(tuning.anim_saved_s, 1.0); // clamped
         assert_eq!(tuning.anim_caret_blink_ms, 530.0);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         assert_eq!(unknown.get("不存在的参数"), Some(&serde_json::json!(1)));
         assert_eq!(tuning.glass_vibrancy, 1.35);
     }
@@ -712,10 +717,13 @@ mod tests {
         assert_eq!(value["玻璃_色散偏移系数"], serde_json::json!(0));
         assert_eq!(value["动画_侧边栏时长ms"], serde_json::json!(1000));
         assert_eq!(value["我的备注"], serde_json::json!("别删"));
-        assert_eq!(value["_版本"], serde_json::json!(107));
+        assert_eq!(value["_版本"], serde_json::json!(121));
         // New 104 params present with defaults.
         assert!(value.get("morph_开_kick脉冲").is_some());
         assert!(value.get("行为_长按判定ms").is_some());
+        // build-new 121: missing Saved duration fills default.
+        assert_eq!(value["动画_Saved切换时长秒"], serde_json::json!(0.45));
+        assert_eq!(tuning.anim_saved_s, 0.45);
         let (again, warnings, _) = apply_json(&value);
         assert_eq!(again.glass_dispersion_spread, 0.0);
         assert_eq!(again.anim_sidebar_ms, 1000.0);
@@ -724,7 +732,16 @@ mod tests {
 
     #[test]
     fn panel_params_exist_and_clamp() {
-        assert_eq!(PANEL.len(), 22);
+        assert_eq!(PANEL.len(), 23);
+        // build-new 121: Saved duration slider, right after
+        // the sidebar slide duration, 2 decimals.
+        let saved = PANEL.iter().position(|p| p.key == "动画_Saved切换时长秒")
+            .expect("saved panel param");
+        assert_eq!(PANEL[saved - 1].key, "动画_侧边栏时长ms");
+        assert_eq!(PANEL[saved].label, "Saved切换时长");
+        assert_eq!(PANEL[saved].decimals, 2);
+        assert_eq!(panel_range("动画_Saved切换时长秒"), Some((0.25, 1.0, 0.45)));
+        assert_eq!(Tuning::default().anim_saved_s, 0.45);
         for pp in PANEL {
             let (min, max, def) = panel_range(pp.key).expect(pp.key);
             assert!(min <= def && def <= max, "{}", pp.key);
@@ -733,15 +750,21 @@ mod tests {
         assert_eq!(set_live("玻璃_色散偏移系数", 99.0), Some(2.0));
         assert_eq!(panel_value("玻璃_色散偏移系数"), 2.0);
         assert_eq!(set_live("不存在", 1.0), None);
+        // Saved duration clamps to its F6 range and resets.
+        assert_eq!(set_live("动画_Saved切换时长秒", 9.0), Some(1.0));
+        assert_eq!(set_live("动画_Saved切换时长秒", 0.01), Some(0.25));
+        assert_eq!(reset_one("动画_Saved切换时长秒"), Some(0.45));
         // build-new 106: single reset restores only that one.
         assert_eq!(set_live("动画_侧边栏时长ms", 1000.0), Some(1000.0));
         assert_eq!(reset_one("玻璃_色散偏移系数"), Some(0.45));
         assert_eq!(panel_value("玻璃_色散偏移系数"), 0.45);
         assert_eq!(panel_value("动画_侧边栏时长ms"), 1000.0);
         assert_eq!(reset_one("不存在"), None);
+        assert_eq!(set_live("动画_Saved切换时长秒", 0.8), Some(0.8));
         reset_panel();
         assert_eq!(panel_value("玻璃_色散偏移系数"), 0.45);
         assert_eq!(panel_value("动画_侧边栏时长ms"), 320.0);
+        assert_eq!(panel_value("动画_Saved切换时长秒"), 0.45);
     }
 
     #[test]

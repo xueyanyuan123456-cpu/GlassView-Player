@@ -3077,11 +3077,14 @@ impl GlassRenderer {
                 let hov = snap.tuning_hover == Some(i);
                 self.fill_rounded(pill, 16.0 * s, white(if hov { 0.24 } else { 0.14 }));
                 self.stroke_rounded(pill, 16.0 * s, white(0.20), 1.0 * s);
-                self.text("重置22项", pill, &fmt.center, fg);
+                self.text("重置23项", pill, &fmt.center, fg);
                 continue;
             }
             let pp = &crate::tuning::PANEL[i];
-            self.text(pp.label, Rect::new(24.0 * s, y, 100.0 * s, row_h),
+            // build-new 121: wider label box so the longest
+            // label (Saved切换时长) is never clipped; the
+            // value text and slider track stay where they were.
+            self.text(pp.label, Rect::new(24.0 * s, y, 180.0 * s, row_h),
                 &fmt.settings_label, fg);
             let (min, max, _def) = crate::tuning::panel_range(pp.key)
                 .unwrap_or((0.0, 1.0, 0.0));

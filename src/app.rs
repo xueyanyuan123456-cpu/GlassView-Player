@@ -12112,10 +12112,11 @@ impl App {
             tune.page_new_start, to);
         let anim = SidebarPageAnim {
             to,
-            // build-new 118: Apple-navigation spring (0.45 s
-            // floor, half progress ~180 ms), sidebar only.
+            // build-new 121: Saved duration from the F6
+            // tuning slider (default 0.45 s, the 120 feel);
+            // read fresh here so a drag applies next switch.
             motion: PageMotion::sidebar(to,
-                self.settings.apple_anim_duration as f32),
+                crate::tuning::get().anim_saved_s),
             from_pose,
             to_pose,
             enter_favorites: to,

@@ -262,16 +262,15 @@ impl PageMotion {
         }
     }
 
-    /// build-new 118: Apple-navigation rhythm for the sidebar
-    /// Saved slide only. The old mapping used the Apple slider
-    /// value itself as spring response, so 0.30 s crossed half
-    /// progress in ~70 ms and visually stopped at 200 ms.
-    /// Here total duration floors at 0.45 s (still scaling with
-    /// the slider) and response is stretched 1.55x duration:
-    /// half progress lands near 180 ms, with a restrained
-    /// ~1% overshoot that settles instead of being clamped.
-    pub fn sidebar(forward: bool, apple_duration_s: f32) -> Self {
-        let duration = (apple_duration_s * 1.15).clamp(0.45, 1.15);
+    /// build-new 118/121: rhythm for the sidebar Saved slide
+    /// only. Total duration comes straight from the tuning
+    /// parameter 动画_Saved切换时长秒 (F6 slider, default
+    /// 0.45 s = the 120 feel, half progress near 180 ms);
+    /// response is stretched 1.55x duration with damping
+    /// 0.84. The settings Apple duration no longer drives
+    /// this slide (it still drives morph/settings flips).
+    pub fn sidebar(forward: bool, duration_s: f32) -> Self {
+        let duration = duration_s.clamp(0.25, 1.0);
         Self {
             x: 0.0,
             v: 0.0,
@@ -488,25 +487,38 @@ mod tests {
 
     #[test]
     fn sidebar_spring_half_progress_near_180ms() {
-        let mut m = PageMotion::sidebar(true, 0.35);
-        let mut half_at = None;
-        let mut peak = 0.0f32;
-        for i in 1..=240 {
-            m.advance(1.0 / 240.0);
-            peak = peak.max(m.progress());
-            if half_at.is_none() && m.progress() >= 0.5 {
-                half_at = Some(i as f32 / 240.0);
+        // build-new 121: duration is the tuning value itself.
+        // Default 0.45 s keeps the 120 feel (half ~180 ms);
+        // the F6 range ends scale the rhythm both ways.
+        fn half_at(duration: f32) -> (f32, f32, bool) {
+            let mut m = PageMotion::sidebar(true, duration);
+            let mut half = None;
+            let mut peak = 0.0f32;
+            for i in 1..=480 {
+                m.advance(1.0 / 240.0);
+                peak = peak.max(m.progress());
+                if half.is_none() && m.progress() >= 0.5 {
+                    half = Some(i as f32 / 240.0);
+                }
             }
+            (half.expect("crosses half"), peak, m.settled())
         }
-        let half = half_at.expect("crosses half");
+        let (half, peak, settled) = half_at(0.45);
         assert!((0.14..=0.22).contains(&half), "half at {half}s");
         assert!(peak > 1.0 && peak < 1.03, "peak {peak}");
-        assert!(m.settled(), "settles within 1s x={}", m.progress());
+        assert!(settled, "default settles within 2s");
+        let (fast, _, _) = half_at(0.25);
+        let (slow, _, _) = half_at(1.0);
+        assert!(fast < half && half < slow,
+            "scaling fast={fast} default={half} slow={slow}");
+        // Out-of-range durations clamp to the F6 range.
+        assert_eq!(half_at(0.01).0, fast);
+        assert_eq!(half_at(9.0).0, slow);
     }
 
     #[test]
     fn sidebar_reverse_retraces_without_jump() {
-        let mut m = PageMotion::sidebar(true, 0.35);
+        let mut m = PageMotion::sidebar(true, 0.45);
         for _ in 0..43 { m.advance(1.0 / 240.0); }
         let (x, v) = (m.x, m.v);
         assert!(x > 0.3 && x < 0.8 && v > 0.0);
