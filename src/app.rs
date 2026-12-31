@@ -1568,7 +1568,8 @@ impl App {
             FavoritesStore::load(&paths.favorites_file(&settings.favorites_name)).count(),
             paths.favorites_file(&settings.favorites_name).display()));
 
-        // A selected folder that was deleted outside the app.
+        // A selected folder deleted outside the app keeps its
+        // name (117); only an illegal stored name falls back.
         settings.favorites_name = crate::favorites::resolve_folder(
             &crate::favorites::list_folders(&paths.data_dir()), &settings.favorites_name);
         let favorites = FavoritesStore::load(&paths.favorites_file(&settings.favorites_name));
@@ -3658,6 +3659,9 @@ impl App {
             self.sidebar_page_identity = self.sidebar_page_identity_for(false);
             self.sidebar_page_initialized = true;
         }
+        // 117: parked folder page header tracks the new
+        // current folder even while favorites is showing.
+        self.refresh_sidebar_headers();
         self.thumb_window_key = None;
         // Let the video open first; the 5 s cap covers files
         // that never report a first frame.
@@ -6158,11 +6162,8 @@ impl App {
     /// settings sub-page, hosted in the menu panel.
     fn open_menu_folders(&mut self) {
         self.fav_folders = crate::favorites::list_folders(&self.paths.data_dir());
-        if !self.fav_folders.is_empty() {
-            let name = crate::favorites::resolve_folder(
-                &self.fav_folders, &self.settings.favorites_name);
-            self.select_folder(name);
-        }
+        // 117: opening the list never re-selects another
+        // folder when the selected file is missing.
         self.menu_fav_scroll = 0.0;
         self.name_error = "";
         self.goto_menu_page(1, 1.0);
@@ -6723,14 +6724,8 @@ impl App {
             tuning_hover: self.tuning_hover,
             folder_naming: self.name_open || matches!(&self.morph, Some(m) if m.naming),
             folder_error: self.name_error,
-            folder_name: self.playlist.first()
-                .and_then(|i| i.path.parent().map(|p| p.to_path_buf()))
-                .or_else(|| self.current_file.as_ref()
-                    .and_then(|f| f.parent().map(|p| p.to_path_buf())))
-                .map(|dir| dir.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| dir.to_string_lossy().into_owned()))
-                .unwrap_or_default(),
+            folder_name: crate::favorites::folder_title_for_file(
+                self.current_file.as_deref()),
             search_button_hidden: self.search_open || matches!(&self.morph, Some(m) if m.search),
             amf_frc_enabled: self.settings.amf_frc_enabled,
             start_fullscreen: self.settings.start_fullscreen,
@@ -11637,6 +11632,43 @@ impl App {
             self.favorites_mode, self.playlist.len()));
     }
 
+    /// build-new 117: redraw BOTH page headers (title, count,
+    /// sort) from their own state. The parked page used to
+    /// keep a stale header, so it slid in with the old title
+    /// (both pages reading the same folder name). Inactive
+    /// header is drawn hover-free with its own mode/count.
+    fn refresh_sidebar_headers(&mut self) {
+        if self.sidebar_merged_shown && !self.sidebar_settling { return; }
+        // Parked favorites page tracks selection/star changes
+        // made while the folder page was showing.
+        if self.inactive_sidebar_state.favorites_mode {
+            self.inactive_sidebar_state.playlist = self.favorites_items();
+            self.inactive_sidebar_state.current_index = self.current_file.as_ref()
+                .and_then(|f| self.inactive_sidebar_state.playlist.iter()
+                    .position(|i| same_path(&i.path, f)));
+            self.inactive_sidebar_state.identity =
+                self.sidebar_page_identity_for(true);
+            self.inactive_sidebar_state.initialized = true;
+        }
+        let Some(glass) = &self.glass else { return };
+        if let Some(panel) = &self.panel_sidebar {
+            let snap = self.snapshot();
+            glass.draw_sidebar(panel, self.layout.sidebar, &snap);
+        }
+        if let Some(panel) = &self.inactive_sidebar_page.frame {
+            let mut snap = self.snapshot();
+            snap.favorites_mode = self.inactive_sidebar_state.favorites_mode;
+            snap.playlist = &self.inactive_sidebar_state.playlist;
+            snap.current_index = self.inactive_sidebar_state.current_index;
+            snap.hover = Hit::None;
+            snap.pressed = Hit::None;
+            snap.prev_hover = Hit::None;
+            snap.hover_t = 0.0;
+            snap.prev_t = 0.0;
+            glass.draw_sidebar(panel, self.layout.sidebar, &snap);
+        }
+    }
+
     /// Swap active <-> inactive page, layers and state whole.
     /// The leaving page is first pinned at its presented
     /// scroll so a parked scroll animation cannot jump it on
@@ -11749,33 +11781,17 @@ impl App {
     /// PageMotion::reverse flips progress and velocity and q
     /// stays continuous. Opacity endpoints are strict 0/1.
     fn sidebar_page_pose(&self) -> (f32, f32, f32, f32) {
-        let travel = self.layout.sidebar.w
-            * crate::tuning::get().page_travel_frac;
-        let Some(anim) = &self.sidebar_page_anim else {
-            let inactive = if self.inactive_sidebar_state.favorites_mode {
-                travel
-            } else { -travel };
-            return (0.0, inactive, 1.0, 0.0);
-        };
-        let p = anim.motion.progress();
-        let q = if anim.to { p } else { 1.0 - p }.clamp(0.0, 1.0);
-        let folder_x = -travel * q;
-        let fav_x = travel * (1.0 - q);
-        let smooth = |a: f32, b: f32, x: f32| {
-            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
         let tune = crate::tuning::get();
-        let fav_op = ((tune.page_new_start
-            + (1.0 - tune.page_new_start) * q)
-            * smooth(0.0, 0.12, q)).clamp(0.0, 1.0);
-        let folder_op = ((1.0 - tune.page_old_fade * q * q)
-            * (1.0 - smooth(0.85, 1.0, q))).clamp(0.0, 1.0);
-        if self.favorites_mode {
-            (fav_x, folder_x, fav_op, folder_op)
-        } else {
-            (folder_x, fav_x, folder_op, fav_op)
-        }
+        crate::morph::sidebar_page_pose(
+            self.layout.sidebar.w,
+            tune.page_travel_frac,
+            tune.page_old_fade,
+            tune.page_new_start,
+            self.favorites_mode,
+            self.inactive_sidebar_state.favorites_mode,
+            self.sidebar_page_anim.as_ref()
+                .map(|a| (a.to, a.motion.progress())),
+        )
     }
 
     /// Apply the current pose to both real page roots and
@@ -12014,14 +12030,19 @@ impl App {
         let to = !self.favorites_mode;
         // Mid-flight reversal: swap pages back, carry the
         // spring (position + velocity) through reverse().
+        // Commits defer until the reversed pose is applied,
+        // so no intermediate rest frame is ever presented.
         if matches!(&self.sidebar_page_anim, Some(a) if a.to != to) {
+            self.sidebar_settling = true;
             self.redraw_active_page_no_hover();
             self.swap_sidebar_pages();
+            self.refresh_sidebar_headers();
             if let Some(a) = self.sidebar_page_anim.as_mut() {
                 a.to = to;
                 a.motion.reverse();
                 a.last = Instant::now();
             }
+            self.sidebar_settling = false;
             self.apply_sidebar_page_pose();
             self.commit_dcomp("sidebar page reverse");
             return;
@@ -12029,34 +12050,62 @@ impl App {
         if self.sidebar_page_anim.is_some() {
             return;
         }
-        // Slide only when the sidebar is actually on screen;
-        // control-bar pop-out keeps its reveal animation.
-        let can_slide = self.sidebar_on_screen()
+        // build-new 117: a residual merged flag with no drag
+        // in flight used to hard-cut every Saved switch.
+        // Clear it and restore the real layers, then slide.
+        if self.sidebar_merged_shown && self.sidebar_drag_base.is_none()
+            && !self.sidebar_settling {
+            self.log("sidebar page: clearing residual merged state");
+            if let Some(panel) = &self.panel_sidebar_merged {
+                panel.set_visible(false);
+                panel.set_offset(0.0, 0.0);
+            }
+            self.sidebar_merged_shown = false;
+            self.set_sidebar_layers_visible(true);
+            self.pin_sidebar_pages();
+        }
+        // Slide whenever the sidebar itself is revealed (the
+        // user just clicked Saved on it); control-bar pop-out
+        // toggles before reveal and keeps its reveal motion.
+        let roots_ok = self.sidebar_page_root.is_some()
+            && self.inactive_sidebar_page.root.is_some();
+        let can_slide = self.sidebar_revealed
             && self.sidebar_drag_base.is_none()
             && !self.sidebar_merged_shown
-            && self.sidebar_page_root.is_some()
-            && self.inactive_sidebar_page.root.is_some();
+            && roots_ok;
         if !can_slide {
+            self.log(&format!(
+                "sidebar page hard switch: revealed={} drag={} merged={} roots={}",
+                self.sidebar_revealed,
+                self.sidebar_drag_base.is_some(),
+                self.sidebar_merged_shown, roots_ok));
             self.switch_sidebar_page(to);
             return;
         }
-        // Leaving page drops hover/press paint (the old
-        // screenshot path did the same); target redraws with
-        // the live hover state inside swap.
+        // Leaving page drops hover/press paint; both headers
+        // refresh from their own state before the slide.
+        // Commits defer across the swap: swap's scroll sync
+        // used to commit the target page at rest before the
+        // first pose, presenting an instant switch.
+        self.sidebar_settling = true;
         self.redraw_active_page_no_hover();
         self.swap_sidebar_pages();
+        self.refresh_sidebar_headers();
         debug_assert_eq!(self.favorites_mode, to);
         let anim = SidebarPageAnim {
             to,
-            motion: PageMotion::new(to, self.settings.apple_anim_duration as f32),
+            // Floor the duration: a 0.10s Apple slider made
+            // the slide finish before it could be seen.
+            motion: PageMotion::new(to,
+                (self.settings.apple_anim_duration as f32).max(0.30)),
             last: Instant::now(),
             running: Arc::new(AtomicBool::new(true)),
             pending: Arc::new(AtomicBool::new(false)),
         };
         self.sidebar_page_anim = Some(anim);
-        // First pose (progress 0 = leaving page at rest,
-        // target at travel/transparent) in the same commit
-        // as the swap: no intermediate frame.
+        self.sidebar_settling = false;
+        // First pose (leaving page at rest, target displaced
+        // and transparent) in the first commit after swap.
         self.apply_sidebar_page_pose();
         self.commit_dcomp("sidebar page slide");
         let anim = self.sidebar_page_anim.as_ref().unwrap();
@@ -12510,6 +12559,18 @@ impl App {
         if self.morph_overdue() {
             self.log("morph: overdue (occluded?), hard dismiss");
             self.hard_dismiss_popups("morph overdue");
+        }
+        // build-new 117: Saved slide watchdog. Keep the
+        // timer alive while it runs; if DwmFlush ticks stall
+        // (occluded / post failed), drive the same tick from
+        // here instead of freezing or landing instantly.
+        if matches!(&self.sidebar_page_anim,
+            Some(a) if a.last.elapsed() > std::time::Duration::from_millis(120))
+        {
+            self.on_sidebar_page_tick();
+        }
+        if self.sidebar_page_anim.is_some() {
+            active = true;
         }
         // Page spring occlusion timeout: DwmFlush ticks can
         // stall while covered; land the page instead of

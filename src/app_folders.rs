@@ -2,7 +2,7 @@
 //! new-folder name input (the search capsule's liquid morph,
 //! hosted on the settings popup).
 use super::*;
-use crate::favorites::{list_folders, resolve_folder, valid_folder_name, FavoritesStore};
+use crate::favorites::{list_folders, valid_folder_name, FavoritesStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -10,11 +10,8 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 impl App {
     pub(super) fn open_folders_page(&mut self) {
         self.fav_folders = list_folders(&self.paths.data_dir());
-        // The selected file may have been removed outside.
-        if !self.fav_folders.is_empty() {
-            let name = resolve_folder(&self.fav_folders, &self.settings.favorites_name);
-            self.select_folder(name);
-        }
+        // 117: a missing selected file keeps its name and
+        // empty list; opening settings never re-selects.
         self.settings_scroll[3] = 0.0;
         self.name_error = "";
         self.goto_settings_page(3, 1.0);
@@ -379,6 +376,7 @@ impl App {
             self.apply_favorites_mode(true, true);
         }
         self.log(&format!("favorites folder selected count={}", self.favorites.count()));
+        self.refresh_sidebar_headers();
         self.redraw_ui();
     }
 
@@ -511,6 +509,7 @@ impl App {
                 self.settings_scroll[3] = below.clamp(0.0, self.settings_max_scroll());
             }
         }
+        self.refresh_sidebar_headers();
         self.close_name_input();
     }
 

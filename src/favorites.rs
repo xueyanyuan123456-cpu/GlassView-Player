@@ -146,15 +146,33 @@ pub fn list_folders(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Keep the current choice if its file exists, else the first
-/// file; the default name only when there is no file at all.
+/// Keep the selected name even when its file is missing:
+/// build-new 117 must never silently re-select another
+/// favorites folder (that also renamed the sidebar title).
+/// An existing file only normalises case; a missing but
+/// usable name stays selected and loads as an empty list.
+/// Only an empty/illegal stored name falls back to default.
 pub fn resolve_folder(list: &[String], current: &str) -> String {
+    if !usable_folder_stem(current) {
+        return DEFAULT_FOLDER.to_string();
+    }
     let lower = current.to_lowercase();
     list.iter()
         .find(|n| n.to_lowercase() == lower)
-        .or_else(|| list.first())
         .cloned()
-        .unwrap_or_else(|| DEFAULT_FOLDER.to_string())
+        .unwrap_or_else(|| current.to_string())
+}
+
+/// Sidebar folder title source (build-new 117): the current
+/// file's real parent folder, never the playlist's first
+/// item (sorting/search/page swaps can make that another
+/// folder). Empty means the caller shows the placeholder.
+pub fn folder_title_for_file(file: Option<&Path>) -> String {
+    file.and_then(|f| f.parent())
+        .map(|dir| dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.to_string_lossy().into_owned()))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -188,8 +206,11 @@ mod tests {
         let list = list_folders(&dir);
         assert_eq!(list, ["A", "b"]);
         assert_eq!(resolve_folder(&list, "B"), "b");
-        assert_eq!(resolve_folder(&list, "favorites"), "A");
-        assert_eq!(resolve_folder(&[], "gone"), "favorites");
+        // Missing selection is retained, never auto-reselected.
+        assert_eq!(resolve_folder(&list, "favorites"), "favorites");
+        assert_eq!(resolve_folder(&[], "gone"), "gone");
+        assert_eq!(resolve_folder(&list, ""), "favorites");
+        assert_eq!(resolve_folder(&list, "a/b"), "favorites");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -207,5 +228,18 @@ mod tests {
         assert_eq!(loaded.count(), 2);
         assert!(loaded.contains(Path::new(r"e:\B\2.mkv")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn folder_title_comes_from_current_file() {
+        assert_eq!(
+            folder_title_for_file(Some(Path::new(r"D:\Media\Real Folder\clip.mp4"))),
+            "Real Folder");
+        assert_eq!(folder_title_for_file(None), "");
     }
 }

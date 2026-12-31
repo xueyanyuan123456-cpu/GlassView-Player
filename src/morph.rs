@@ -301,6 +301,45 @@ impl PageMotion {
     }
 }
 
+/// build-new 117: sidebar Saved pose, pure and testable.
+/// Returns (active_x, inactive_x, active_opacity,
+/// inactive_opacity). Travel is floored so an extreme
+/// tuning value (page_travel_frac = 0, meant for settings
+/// pages) can never make the sidebar switch invisible;
+/// opacity endpoints stay strict 0/1 for a flash-free land.
+pub fn sidebar_page_pose(
+    width: f32,
+    travel_frac: f32,
+    old_fade: f32,
+    new_start: f32,
+    favorites_active: bool,
+    favorites_inactive: bool,
+    progress: Option<(bool, f32)>, // (to_favorites, spring x)
+) -> (f32, f32, f32, f32) {
+    let travel = width.max(0.0) * travel_frac.clamp(0.45, 2.0);
+    let Some((to, x)) = progress else {
+        let inactive = if favorites_inactive { travel } else { -travel };
+        return (0.0, inactive, 1.0, 0.0);
+    };
+    let q = if to { x } else { 1.0 - x }.clamp(0.0, 1.0);
+    let folder_x = -travel * q;
+    let fav_x = travel * (1.0 - q);
+    let smooth = |a: f32, b: f32, v: f32| {
+        let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let fav_op = ((new_start.clamp(0.0, 1.0)
+        + (1.0 - new_start.clamp(0.0, 1.0)) * q)
+        * smooth(0.0, 0.12, q)).clamp(0.0, 1.0);
+    let folder_op = ((1.0 - old_fade.clamp(0.0, 1.0) * q * q)
+        * (1.0 - smooth(0.85, 1.0, q))).clamp(0.0, 1.0);
+    if favorites_active {
+        (fav_x, folder_x, fav_op, folder_op)
+    } else {
+        (folder_x, fav_x, folder_op, fav_op)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +358,36 @@ mod tests {
         for _ in 0..(seconds * 240.0) as u32 {
             m.advance(1.0 / 240.0);
         }
+    }
+
+    #[test]
+    fn sidebar_pose_endpoints_and_travel_floor() {
+        // Start: folder at rest/opaque, favorites off right.
+        let start = sidebar_page_pose(400.0, 0.0, 0.85, 0.45,
+            true, false, Some((true, 0.0)));
+        assert_eq!(start.1, 0.0);
+        assert_eq!(start.3, 1.0);
+        assert!(start.0 >= 180.0, "travel floor: {start:?}");
+        assert_eq!(start.2, 0.0);
+        // Landed favorites: exact rest, folder gone.
+        let end = sidebar_page_pose(400.0, 1.0, 0.85, 0.45,
+            true, false, Some((true, 1.0)));
+        assert_eq!(end, (0.0, -400.0, 1.0, 0.0));
+        // Mid-flight both pages are displaced and visible.
+        let mid = sidebar_page_pose(400.0, 1.0, 0.85, 0.45,
+            true, false, Some((true, 0.5)));
+        assert!(mid.0 > 0.0 && mid.1 < 0.0 && mid.2 > 0.0 && mid.3 > 0.0);
+    }
+
+    #[test]
+    fn page_motion_reverse_keeps_position_and_velocity() {
+        let mut m = PageMotion::new(true, 0.35);
+        for _ in 0..24 { m.advance(1.0 / 240.0); }
+        let (x, v) = (m.x, m.v);
+        assert!(x > 0.0 && x < 1.0 && v > 0.0);
+        m.reverse();
+        assert!((m.x - (1.0 - x)).abs() < 1e-6);
+        assert!((m.v + v).abs() < 1e-6);
     }
 
     #[test]
