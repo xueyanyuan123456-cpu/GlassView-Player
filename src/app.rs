@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionRectangleClip, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual3};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
@@ -204,22 +204,68 @@ struct PageAnim {
     running: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
 }
-/// build-new 63: sidebar favorites <-> folder whole-page
-/// spring, same capture + PSPage slide as settings pages
-/// (45). Host is the merged sidebar panel (60/61); trio
-/// hides for the slide, logical mode flips at click time.
+/// build-new 115: sidebar favorites/folder pages are two
+/// long-lived real layer trees over one stationary backdrop.
+/// No page screenshots, no merged/PSPage handoff: the spring
+/// only moves/fades the two page roots inside a stationary
+/// rounded clip, and settling merely pins offsets/opacity, so
+/// there is no layer-ownership swap left to flash.
 struct SidebarPageAnim {
-    from: bool,
     to: bool,
-    dir: f32,
     motion: PageMotion,
-    old: SharedTexture,
-    new: SharedTexture,
-    knobs: Vec<[f32; 4]>,
-    rect: ui::Rect,
     last: Instant,
     running: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
+}
+
+/// One sidebar page's logical state. The active page lives in
+/// the App fields (existing code paths); the inactive page is
+/// parked here and swapped in whole on a Saved toggle, so
+/// list/scroll/current-row state can never bleed across pages.
+#[derive(Default)]
+struct SidebarPageState {
+    favorites_mode: bool,
+    live_mode: bool,
+    playlist: Vec<ui::PlaylistItem>,
+    current_index: Option<usize>,
+    gap_index: Option<usize>,
+    row_heights: Vec<f32>,
+    scroll: f32,
+    scroll_display: f32,
+    scroll_base: f32,
+    scroll_anim: Option<AnimState>,
+    layout_pending: bool,
+    scroll_settle_at: Option<Instant>,
+    scroll_dir: f32,
+    scroll_grab_offset: f32,
+    thumb_window_key: Option<(usize, usize, usize)>,
+    /// Data identity (folder path / favorites name / m3u path):
+    /// same identity keeps the scroll anchor across a refresh,
+    /// a new identity re-centres on the current file.
+    identity: String,
+    initialized: bool,
+}
+
+/// One sidebar page's layer tree: root visual (offset/opacity
+/// animated) holding content (+thumb covers, sort rows,
+/// highlight), frame/header and the scroll knob. The inactive
+/// page is parked here; the active page's pieces live in the
+/// App fields and are swapped with these on a Saved toggle.
+#[derive(Default)]
+struct SidebarPageLayers {
+    root: Option<IDCompositionVisual>,
+    frame: Option<Panel>,
+    content: Option<Panel>,
+    knob: std::cell::RefCell<Option<Panel>>,
+    covers: std::cell::RefCell<Vec<(Panel, Option<(PathBuf, Instant)>)>>,
+    rows: std::cell::RefCell<Vec<Panel>>,
+    rows_busy: std::cell::Cell<bool>,
+    highlight: std::cell::RefCell<Option<Panel>>,
+    highlight_parts: std::cell::RefCell<Vec<Panel>>,
+    highlight_geom: std::cell::Cell<Option<(f32, f32)>>,
+    highlight_style: std::cell::Cell<Option<(f32, f32)>>,
+    highlight_hold: std::cell::Cell<bool>,
+    highlight_move: std::cell::Cell<Option<HighlightMove>>,
 }
 #[derive(Clone, Copy)]
 struct AnimState { started: Instant, from: f32, to: f32, duration_ms: u32, linear: bool }
@@ -422,6 +468,16 @@ struct App {
     /// offset/opacity animation moves all three, so their
     /// geometry can never diverge into a double layer (#28).
     sidebar_root: Option<IDCompositionVisual>,
+    /// build-new 115: stationary rounded clip both real pages
+    /// slide inside; the clip never moves with a page.
+    _sidebar_pages_clip: Option<IDCompositionVisual>,
+    sidebar_pages_clip_obj: Option<IDCompositionRectangleClip>,
+    /// build-new 115: active page root + parked inactive page.
+    sidebar_page_root: Option<IDCompositionVisual>,
+    inactive_sidebar_page: SidebarPageLayers,
+    inactive_sidebar_state: SidebarPageState,
+    sidebar_page_identity: String,
+    sidebar_page_initialized: bool,
     /// Sidebar-resize drag state: (panel width at drag
     /// start, settings width at drag start). While Some,
     /// the merged panel renders realtime at the true width
@@ -1265,73 +1321,172 @@ impl App {
             None => None,
         };
         let panel_sidebar_backdrop = make_sidebar_panel("sidebar-backdrop");
-        let content_rect = sidebar_content_rect(sidebar_local, scale);
-        let panel_sidebar_content = match &sidebar_root {
-            Some(root) => match glass::create_panel_clipped(
-            &dcomp_device, &factory, &device, root, content_rect,
-            content_rect.h + sidebar_overscan(scale) * 2.0,
-            sidebar_clip_radius(scale),
-            "sidebar-content", log_path.clone(),
-        ) {
-            Ok(panel) => {
-                glass::append_log(&log_path, &format!(
-                    "panel sidebar-content created visual3_ok={} viewport={:.0}x{:.0} overscan={:.0}",
-                    panel.visual3_ok(), content_rect.w, content_rect.h, sidebar_overscan(scale)));
-                panel.set_offset(0.0, -sidebar_overscan(scale));
-                Some(panel)
+        // build-new 115: two long-lived real pages (folder +
+        // favorites) over the ONE stationary backdrop above.
+        // Both roots live inside a stationary rounded clip so a
+        // sliding page can never leak past the sidebar corners;
+        // the clip itself never moves with a page. Favorites is
+        // created second = above folder, matching the old
+        // PSPage layer order in both directions, so the slide
+        // never reorders the tree.
+        let make_visual = |parent: &IDCompositionVisual, name: &'static str| {
+            match dcomp_device.create_visual() {
+                Ok(v) => {
+                    let _ = unsafe { parent.AddVisual(&v, false, None) };
+                    Some(v)
+                }
+                Err(e) => {
+                    glass::append_log(&log_path, &format!("{name} visual failed: {e}"));
+                    None
+                }
             }
-            Err(e) => {
-                glass::append_log(&log_path, &format!("panel sidebar-content creation failed: {e}"));
-                None
-            }
-            },
-            None => None,
         };
-        // build-new 69: animation layers, created once.
+        let sidebar_pages_clip = sidebar_root.as_ref()
+            .and_then(|root| make_visual(root, "sidebar-pages-clip"));
+        let sidebar_pages_clip_obj = sidebar_pages_clip.as_ref().and_then(|clip_visual| {
+            match dcomp_device.create_rectangle_clip() {
+                Ok(clip) => {
+                    let r = 30.0 * scale;
+                    unsafe {
+                        let _ = clip.SetLeft2(1.0);
+                        let _ = clip.SetTop2(1.0);
+                        let _ = clip.SetRight2((sidebar_local.w - 1.0).max(2.0));
+                        let _ = clip.SetBottom2((sidebar_local.h - 1.0).max(2.0));
+                        let _ = clip.SetTopLeftRadiusX2(r);
+                        let _ = clip.SetTopLeftRadiusY2(r);
+                        let _ = clip.SetTopRightRadiusX2(r);
+                        let _ = clip.SetTopRightRadiusY2(r);
+                        let _ = clip.SetBottomLeftRadiusX2(r);
+                        let _ = clip.SetBottomLeftRadiusY2(r);
+                        let _ = clip.SetBottomRightRadiusX2(r);
+                        let _ = clip.SetBottomRightRadiusY2(r);
+                        let _ = clip_visual.SetClip(&clip);
+                    }
+                    Some(clip)
+                }
+                Err(e) => {
+                    glass::append_log(&log_path, &format!(
+                        "sidebar pages clip failed: {e}; square clip"));
+                    None
+                }
+            }
+        });
+        // build-new 69: animation layers, created once per page.
         let make_layer = |parent: &IDCompositionVisual, name: &'static str| glass::create_panel(
             &dcomp_device, &factory, &device, parent,
             ui::Rect::new(0.0, 0.0, 2.0, 2.0), name, log_path.clone(),
         ).ok().inspect(|panel| panel.set_visible(false));
-        let mut native = app_native::NativeLayers::default();
-        if let Some(content) = &panel_sidebar_content {
-            native.covers.get_mut().extend((0..app_native::COVER_LAYERS)
-                .filter_map(|_| make_layer(&content.visual, "thumb-cover")).map(|p| (p, None)));
-            if let Some(parent) = content.clip_parent() {
-                native.rows.get_mut().extend((0..app_native::ROW_LAYERS)
-                    .filter_map(|_| make_layer(parent, "sort-row")));
+        let content_rect = sidebar_content_rect(sidebar_local, scale);
+        let make_page = |name: &'static str| -> SidebarPageLayers {
+            let mut page = SidebarPageLayers::default();
+            let Some(clip_visual) = &sidebar_pages_clip else { return page };
+            page.root = make_visual(clip_visual, name);
+            let Some(root) = &page.root else { return page };
+            page.content = match glass::create_panel_clipped(
+                &dcomp_device, &factory, &device, root, content_rect,
+                content_rect.h + sidebar_overscan(scale) * 2.0,
+                sidebar_clip_radius(scale),
+                "sidebar-content", log_path.clone(),
+            ) {
+                Ok(panel) => {
+                    panel.set_offset(0.0, -sidebar_overscan(scale));
+                    Some(panel)
+                }
+                Err(e) => {
+                    glass::append_log(&log_path, &format!(
+                        "panel sidebar-content creation failed: {e}"));
+                    None
+                }
+            };
+            if let Some(content) = &page.content {
+                page.covers.get_mut().extend((0..app_native::COVER_LAYERS)
+                    .filter_map(|_| make_layer(&content.visual, "thumb-cover"))
+                    .map(|p| (p, None)));
+                if let Some(parent) = content.clip_parent() {
+                    page.rows.get_mut().extend((0..app_native::ROW_LAYERS)
+                        .filter_map(|_| make_layer(parent, "sort-row")));
+                }
+                // build-new 68: child of the content visual, so
+                // it scrolls and clips with the rows.
+                page.highlight = std::cell::RefCell::new(
+                    glass::create_panel(
+                        &dcomp_device, &factory, &device, &content.visual,
+                        ui::Rect::new(0.0, 0.0, 2.0, 2.0),
+                        "sidebar-highlight", log_path.clone(),
+                    ).ok());
+                if let Some(panel) = page.highlight.borrow().as_ref() {
+                    panel.set_visible(false);
+                }
+                // build-new 72: three pieces under the highlight
+                // root (top cap, stretchy middle, bottom cap).
+                if let Some(hl) = page.highlight.borrow().as_ref() {
+                    page.highlight_parts = std::cell::RefCell::new(
+                        ["highlight-top", "highlight-mid", "highlight-bottom"]
+                            .iter()
+                            .filter_map(|n| make_layer(&hl.visual, n))
+                            .collect());
+                }
+            }
+            let make_page_panel = |panel_name: &'static str| {
+                match glass::create_panel(
+                    &dcomp_device, &factory, &device, root, sidebar_local,
+                    panel_name, log_path.clone(),
+                ) {
+                    Ok(panel) => Some(panel),
+                    Err(e) => {
+                        glass::append_log(&log_path, &format!(
+                            "panel {panel_name} creation failed: {e}"));
+                        None
+                    }
+                }
+            };
+            page.frame = make_page_panel("sidebar");
+            page.knob = std::cell::RefCell::new(make_page_panel("scroll-knob"));
+            page
+        };
+        let folder_page = make_page("sidebar-page-folder");
+        let favorites_page = make_page("sidebar-page-favorites");
+        // Folder page starts active: its pieces move into the
+        // App fields existing code paths use; favorites parks.
+        let SidebarPageLayers {
+            root: sidebar_page_root,
+            frame: panel_sidebar,
+            content: panel_sidebar_content,
+            knob: panel_scroll_knob,
+            covers: folder_covers,
+            rows: folder_rows,
+            rows_busy: folder_rows_busy,
+            highlight: panel_highlight,
+            highlight_parts,
+            highlight_geom,
+            highlight_style,
+            highlight_hold,
+            highlight_move: folder_highlight_move,
+        } = folder_page;
+        let mut native = app_native::NativeLayers {
+            covers: folder_covers,
+            rows: folder_rows,
+            rows_busy: folder_rows_busy,
+            star: Vec::new(),
+        };
+        // Parked page starts hidden; slide shows it.
+        if let Some(root) = &favorites_page.root {
+            glass::set_visual_opacity(root, 0.0);
+            if let Ok(v3) = root.cast::<IDCompositionVisual3>() {
+                unsafe { let _ = v3.SetVisible(false); }
             }
         }
-        // build-new 68: child of the content visual, so it
-        // scrolls and clips with the rows at no extra cost.
-        let panel_highlight = panel_sidebar_content.as_ref().and_then(|content| {
-            glass::create_panel(
-                &dcomp_device, &factory, &device, &content.visual,
-                ui::Rect::new(0.0, 0.0, 2.0, 2.0), "sidebar-highlight", log_path.clone(),
-            ).ok()
-        });
-        if let Some(panel) = &panel_highlight {
-            panel.set_visible(false);
-        }
-        // build-new 72: three pieces under the highlight root
-        // (top cap, stretchy middle, bottom cap).
-        let highlight_parts: Vec<Panel> = match &panel_highlight {
-            Some(root) => ["highlight-top", "highlight-mid", "highlight-bottom"]
-                .iter()
-                .filter_map(|name| make_layer(&root.visual, name))
-                .collect(),
-            None => Vec::new(),
-        };
-        let panel_sidebar = make_sidebar_panel("sidebar");
-        let panel_scroll_knob = make_sidebar_panel("scroll-knob");
+        let inactive_sidebar_page = favorites_page;
         let panel_sidebar_merged = make_sidebar_panel("sidebar-merged");
         if let Some(panel) = &panel_sidebar_merged {
             panel.set_visible(false);
         }
-        // build-new 74: search capsule, child of sidebar frame
-        // so it covers the header and follows sidebar motion.
-        let panel_search = panel_sidebar.as_ref().and_then(|frame| {
+        // build-new 74/115: search capsule is a stationary
+        // layer over both pages (was a frame child; a page
+        // slide must not carry it). Same local geometry.
+        let panel_search = sidebar_root.as_ref().and_then(|root| {
             glass::create_panel(
-                &dcomp_device, &factory, &device, &frame.visual,
+                &dcomp_device, &factory, &device, root,
                 ui::Rect::new(0.0, 0.0, 2.0, 2.0), "sidebar-search", log_path.clone(),
             ).ok()
         });
@@ -1434,10 +1589,21 @@ impl App {
             panel_control,
             panel_sidebar,
             panel_sidebar_content,
-            panel_scroll_knob: std::cell::RefCell::new(panel_scroll_knob),
+            panel_scroll_knob,
             panel_sidebar_backdrop,
             panel_sidebar_merged,
             sidebar_root,
+            _sidebar_pages_clip: sidebar_pages_clip,
+            sidebar_pages_clip_obj,
+            sidebar_page_root,
+            inactive_sidebar_page,
+            inactive_sidebar_state: SidebarPageState {
+                favorites_mode: true,
+                scroll_dir: 1.0,
+                ..Default::default()
+            },
+            sidebar_page_identity: String::new(),
+            sidebar_page_initialized: false,
             sidebar_drag_base: None,
             sidebar_drag_pending: None,
             sidebar_settling: false,
@@ -1557,13 +1723,13 @@ impl App {
             thumb_bytes: 0,
             thumb_fade: Default::default(),
             native,
-            panel_highlight: std::cell::RefCell::new(panel_highlight),
-            highlight_parts: std::cell::RefCell::new(highlight_parts),
-            highlight_geom: std::cell::Cell::new(None),
-            highlight_style: std::cell::Cell::new(None),
-            highlight: std::cell::Cell::new(None),
+            panel_highlight,
+            highlight_parts,
+            highlight_geom,
+            highlight_style,
+            highlight: folder_highlight_move,
             scroll_ms_override: None,
-            highlight_hold: std::cell::Cell::new(false),
+            highlight_hold,
             icon_state: std::cell::Cell::new(None),
             pressed_at: None,
             released_hit: Hit::None,
@@ -3341,10 +3507,18 @@ impl App {
             self.log(&format!("m3u no channels {}", file.display()));
             return;
         }
-        self.favorites_mode = false;
+        // build-new 115: live list lives on the folder page;
+        // swap real pages if favorites was showing.
+        self.stop_sidebar_page_anim(false);
+        if self.favorites_mode {
+            self.swap_sidebar_pages();
+        }
         self.live_mode = true;
         self.playlist = items;
         self.current_file = Some(file);
+        self.sidebar_page_identity = self.sidebar_page_identity_for(false);
+        self.sidebar_page_initialized = true;
+        self.pin_sidebar_pages();
         self.sidebar_scroll = 0.0;
         self.refresh_sidebar_row_heights();
         self.set_sidebar_revealed(true, "m3u");
@@ -3430,15 +3604,15 @@ impl App {
         // build-new 96: while searching, the clicked file is in
         // the filtered list; rebuilding would drop the filter.
         let keep_list = same_list && (self.search_open || !self.favorites_mode);
+        if self.favorites_mode && !same_list {
+            // Playing outside favorites exits favorites view:
+            // swap to the folder real page (115), then rebuild.
+            self.switch_sidebar_page(false);
+        }
         if keep_list {
             // playlist unchanged
         } else if self.favorites_mode {
             self.playlist = self.favorites_items();
-            if !self.playlist.iter().any(|i| same_path(&i.path, &file)) {
-                // Playing outside favorites exits favorites view.
-                self.favorites_mode = false;
-                self.playlist = self.playlist_for_file(&file);
-            }
             self.refresh_sidebar_row_heights();
         } else {
             self.playlist = self.playlist_for_file(&file);
@@ -3470,6 +3644,10 @@ impl App {
             }
         }
         self.current_file = Some(file);
+        if !self.favorites_mode {
+            self.sidebar_page_identity = self.sidebar_page_identity_for(false);
+            self.sidebar_page_initialized = true;
+        }
         self.thumb_window_key = None;
         // Let the video open first; the 5 s cap covers files
         // that never report a first frame.
@@ -4061,9 +4239,9 @@ impl App {
         // Cancel the page slide WITHOUT flipping visibility;
         // this preview hides the trio, shows merged and
         // commits once, so DWM never sees both sidebars.
-        if let Some(anim) = self.sidebar_page_anim.take() {
-            anim.running.store(false, Ordering::Release);
-        }
+        // build-new 115: pin the logical target page; merged
+        // is drag-width only now, never a page-slide host.
+        self.stop_sidebar_page_anim(false);
         let _ = *self.sidebar_drag_base.get_or_insert(
             (self.layout.sidebar.w, self.settings.sidebar_width_px));
         self.layout.sidebar = ui::compute_layout(
@@ -4110,13 +4288,25 @@ impl App {
         self.commit_dcomp("sidebar drag merged");
     }
 
-    /// Trio+knob visibility (merged panel is the inverse).
+    /// Backdrop + real page roots visibility (merged drag
+    /// panel is the inverse). Inactive page shows only while
+    /// a slide is in flight.
     fn set_sidebar_layers_visible(&self, visible: bool) {
         if let Some(panel) = &self.panel_sidebar_backdrop { panel.set_visible(visible); }
-        if let Some(panel) = &self.panel_sidebar_content { panel.set_visible(visible); }
-        if let Some(panel) = &self.panel_sidebar { panel.set_visible(visible); }
-        if let Some(panel) = self.panel_scroll_knob.borrow().as_ref() {
-            panel.set_visible(visible);
+        if let Some(root) = &self.sidebar_page_root {
+            Self::set_visual_visible(root, visible && !self.sidebar_merged_shown);
+        }
+        if let Some(root) = &self.inactive_sidebar_page.root {
+            Self::set_visual_visible(root, visible
+                && self.sidebar_page_anim.is_some()
+                && !self.sidebar_merged_shown);
+        }
+        if let Some(panel) = self.panel_search.borrow().as_ref() {
+            panel.set_visible(visible && self.search_open
+                && !matches!(&self.morph, Some(m) if m.search));
+        }
+        if visible && self.search_open {
+            self.redraw_search_resting();
         }
     }
 
@@ -4301,6 +4491,38 @@ impl App {
                 content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0,
                 sidebar_clip_radius(self.scale)) {
                 glass::append_log(&log_path, &format!("panel sidebar-content ResizeBuffers failed: {e}"));
+            }
+        }
+        // build-new 115: inactive page resizes too (its
+        // surfaces redraw on the next switch, before visible),
+        // and the stationary pages clip follows the sidebar.
+        if let Some(panel) = &mut self.inactive_sidebar_page.frame {
+            if let Err(e) = panel.resize(sidebar_local) {
+                glass::append_log(&log_path, &format!("panel sidebar-inactive ResizeBuffers failed: {e}"));
+            }
+        }
+        if let Some(panel) = &mut self.inactive_sidebar_page.content {
+            if let Err(e) = panel.resize_clipped(
+                content_rect, content_rect.h + sidebar_overscan(self.scale) * 2.0,
+                sidebar_clip_radius(self.scale)) {
+                glass::append_log(&log_path, &format!("panel sidebar-content-inactive ResizeBuffers failed: {e}"));
+            }
+        }
+        if let Some(clip) = &self.sidebar_pages_clip_obj {
+            let r = 30.0 * self.scale;
+            unsafe {
+                let _ = clip.SetLeft2(1.0);
+                let _ = clip.SetTop2(1.0);
+                let _ = clip.SetRight2((sidebar_local.w - 1.0).max(2.0));
+                let _ = clip.SetBottom2((sidebar_local.h - 1.0).max(2.0));
+                let _ = clip.SetTopLeftRadiusX2(r);
+                let _ = clip.SetTopLeftRadiusY2(r);
+                let _ = clip.SetTopRightRadiusX2(r);
+                let _ = clip.SetTopRightRadiusY2(r);
+                let _ = clip.SetBottomLeftRadiusX2(r);
+                let _ = clip.SetBottomLeftRadiusY2(r);
+                let _ = clip.SetBottomRightRadiusX2(r);
+                let _ = clip.SetBottomRightRadiusY2(r);
             }
         }
         self.apply_panel_offsets();
@@ -6581,12 +6803,12 @@ impl App {
         if let Some(panel) = &self.panel_control { glass.draw_control_bar(panel, self.control_presented_rect(), &snap); }
         // build-new 60: during resize drag the merged panel
         // is the sidebar; otherwise the trio.
-        if self.sidebar_merged_shown && !self.sidebar_settling
-            && self.sidebar_page_anim.is_none() {
+        if self.sidebar_merged_shown && !self.sidebar_settling {
             self.draw_sidebar_merged();
-        } else if let Some(anim) = &self.sidebar_page_anim {
-            let _ = self.render_sidebar_page_frame(anim);
         } else {
+            // build-new 115: backdrop + active real page redraw
+            // in place, slide or not; inactive page keeps its
+            // own surfaces and only moves/fades as a root.
             if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.sidebar_presented_rect(), &snap); }
             self.place_thumb_covers();
             if let Some(panel) = &self.panel_sidebar_content {
@@ -6675,11 +6897,7 @@ impl App {
         // the backdrop at the presented x until it lands.
         if self.sidebar_on_screen()
             || self.sidebar_anim.map(|a| a.active()).unwrap_or(false) {
-            if let Some(anim) = &self.sidebar_page_anim {
-                // build-new 63: PSPage re-samples backdrop per
-                // frame, glass stays live during the slide.
-                let _ = self.render_sidebar_page_frame(anim);
-            } else if self.sidebar_merged_shown {
+            if self.sidebar_merged_shown {
                 // build-new 61: merged redraws ONLY on the
                 // DwmFlush drag tick (latest backdrop sample
                 // is picked up there); the 12 ms backdrop
@@ -6692,8 +6910,14 @@ impl App {
                     if let Some(panel) = &self.panel_sidebar_backdrop { glass.draw_sidebar_backdrop(panel, self.sidebar_presented_rect(), &snap); }
                 }
                 if self.sidebar_on_screen() {
-                    self.redraw_search_resting();
+                    if self.sidebar_page_anim.is_none() {
+                        self.redraw_search_resting();
+                    }
                     self.redraw_scroll_knob();
+                    if self.sidebar_page_anim.is_some() {
+                        let (_, ix, _, _) = self.sidebar_page_pose();
+                        self.redraw_inactive_scroll_knob(ix);
+                    }
                 }
             }
         }
@@ -6891,8 +7115,7 @@ impl App {
     }
 
     fn redraw_sidebar_frame(&self) {
-        if self.sidebar_page_anim.is_some()
-            || (self.sidebar_merged_shown && !self.sidebar_settling) { return; }
+        if self.sidebar_merged_shown && !self.sidebar_settling { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         if let Some(panel) = &self.panel_sidebar { glass.draw_sidebar(panel, self.layout.sidebar, &snap); }
@@ -6914,9 +7137,7 @@ impl App {
     fn redraw_scroll_knob(&self) {
         // build-new 66: merged host owns the knob during
         // drag/page/settle; never force the trio knob visible.
-        if self.sidebar_page_anim.is_some()
-            || self.sidebar_merged_shown
-            || self.sidebar_settling { return; }
+        if self.sidebar_merged_shown || self.sidebar_settling { return; }
         let Some(glass) = &self.glass else { return };
         let mut slot = self.panel_scroll_knob.borrow_mut();
         let Some(panel) = slot.as_mut() else { return };
@@ -6931,10 +7152,12 @@ impl App {
             panel.set_offset(rect.x, rect.y);
         }
         panel.set_visible(true);
-        let sb = self.layout.sidebar;
+        let presented = self.sidebar_presented_rect();
+        let (page_x, _, _, _) = self.sidebar_page_pose();
         let snap = self.snapshot();
-        glass.draw_scroll_knob(panel,
-            ui::Rect::new(sb.x + rect.x, sb.y + rect.y, rect.w, rect.h), &snap);
+        glass.draw_scroll_knob(panel, ui::Rect::new(
+            presented.x + page_x + rect.x,
+            presented.y + rect.y, rect.w, rect.h), &snap);
     }
 
     /// Same curve and duration as the list, on the compositor.
@@ -6948,8 +7171,7 @@ impl App {
     }
 
     fn redraw_sidebar_content(&self) {
-        if self.sidebar_page_anim.is_some()
-            || (self.sidebar_merged_shown && !self.sidebar_settling) { return; }
+        if self.sidebar_merged_shown && !self.sidebar_settling { return; }
         let Some(glass) = &self.glass else { return };
         let snap = self.snapshot();
         self.place_thumb_covers();
@@ -7141,11 +7363,17 @@ impl App {
         if let Some(panel) = &self.panel_window { panel.set_offset(0.0, 0.0); }
         if let Some(panel) = &self.panel_sidebar_backdrop { panel.set_offset(0.0, 0.0); }
         if let Some(panel) = &self.panel_sidebar { panel.set_offset(0.0, 0.0); }
+        if let Some(panel) = &self.inactive_sidebar_page.frame {
+            panel.set_offset(0.0, 0.0);
+        }
+        // build-new 115: landed pages pinned on every relayout
+        // commit; a running slide owns the pose instead.
+        if self.sidebar_page_anim.is_none() {
+            self.pin_sidebar_pages();
+        }
         // build-new 66: idle merged host pinned hidden at
-        // (0,0) on every commit; drag/page/settle own it.
-        if !self.sidebar_merged_shown
-            && self.sidebar_page_anim.is_none()
-            && !self.sidebar_settling {
+        // (0,0) on every commit; drag/settle own it.
+        if !self.sidebar_merged_shown && !self.sidebar_settling {
             if let Some(panel) = &self.panel_sidebar_merged {
                 panel.set_visible(false);
                 panel.set_offset(0.0, 0.0);
@@ -11238,125 +11466,296 @@ impl App {
         self.redraw_ui();
     }
 
-    /// Logical favorites/folder flip. `visual` also syncs
-    /// scroll presentation + redraws (hard cut); the page
-    /// slide passes false and lands visuals at settle.
-    fn apply_favorites_mode(&mut self, target: bool, visual: bool) {
+    /// build-new 115: data identity of the active page.
+    fn sidebar_page_identity_for(&self, favorites: bool) -> String {
+        if favorites {
+            format!("fav:{}", self.settings.favorites_name)
+        } else if self.live_mode {
+            format!("live:{}", self.current_file.as_ref()
+                .map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+        } else {
+            format!("dir:{}", self.current_file.as_ref()
+                .and_then(|f| f.parent())
+                .map(|d| d.to_string_lossy().into_owned()).unwrap_or_default())
+        }
+    }
+
+    /// Refresh the active page's list from its data source.
+    /// Same identity keeps the scroll anchor (first visible
+    /// path + intra-row offset) across row-height changes;
+    /// a new identity centres the current file. This is what
+    /// lets each page keep its own scroll position.
+    fn refresh_active_sidebar_page(&mut self) {
         self.cancel_row_anim();
-        self.favorites_mode = target;
-        self.playlist = if target {
+        let identity = self.sidebar_page_identity_for(self.favorites_mode);
+        let same = self.sidebar_page_initialized
+            && identity == self.sidebar_page_identity;
+        let anchor = if same {
+            let display = self.sidebar_display_scroll();
+            self.playlist.iter().enumerate().find_map(|(i, item)| {
+                let top = ui::sidebar_row_top(&self.sidebar_row_heights, i);
+                let h = self.sidebar_row_heights.get(i).copied().unwrap_or(0.0);
+                (top + h > display).then(|| (item.path.clone(), display - top))
+            })
+        } else { None };
+        let old_gap = self.gap_index;
+        self.playlist = if self.favorites_mode {
             self.favorites_items()
+        } else if self.live_mode {
+            // Channel list is the page data; never rescan a folder.
+            std::mem::take(&mut self.playlist)
         } else if let Some(file) = &self.current_file.clone() {
-            // Rescan: the playing file may be from another folder now.
             self.playlist_for_file(file)
-        } else { Vec::new() };
-        self.gap_index = None;
+        } else {
+            std::mem::take(&mut self.playlist)
+        };
         self.current_index = self.current_file.as_ref()
             .and_then(|f| self.playlist.iter().position(|i| same_path(&i.path, f)));
-        self.sidebar_scroll = 0.0;
+        self.gap_index = if self.current_index.is_some() {
+            None
+        } else if same {
+            old_gap.filter(|i| *i < self.playlist.len())
+        } else { None };
         self.refresh_sidebar_row_heights();
-        if let Some(idx) = self.current_index {
-            self.sidebar_scroll = ui::scroll_to_visible(
-                self.layout.sidebar, 0.0, idx, &self.sidebar_row_heights, self.scale);
+        if let Some((path, offset)) = anchor
+            .and_then(|(path, offset)| self.playlist.iter()
+                .position(|i| same_path(&i.path, &path)).map(|i| (i, offset)))
+        {
+            self.sidebar_scroll =
+                ui::sidebar_row_top(&self.sidebar_row_heights, path) + offset;
+        } else if !same {
+            self.sidebar_scroll = 0.0;
+            if let Some(idx) = self.current_index {
+                self.sidebar_scroll = ui::scroll_to_visible(
+                    self.layout.sidebar, 0.0, idx,
+                    &self.sidebar_row_heights, self.scale);
+            }
         }
+        self.sidebar_scroll = ui::clamp_scroll(
+            self.layout.sidebar, self.sidebar_scroll,
+            &self.sidebar_row_heights, self.scale);
+        self.sidebar_scroll_anim = None;
+        self.sidebar_scroll_display = self.sidebar_scroll;
+        self.sidebar_scroll_base = self.sidebar_scroll;
+        self.sidebar_page_identity = identity;
+        self.sidebar_page_initialized = true;
         self.thumb_window_key = None;
-        if visual {
-            self.sync_sidebar_scroll(true);
-        } else {
-            self.sidebar_scroll_anim = None;
-            self.sidebar_scroll_display = self.sidebar_scroll;
-            self.sidebar_scroll_base = self.sidebar_scroll;
-        }
-        self.request_thumbs();
         self.log(&format!("favorites mode={} count={}",
             self.favorites_mode, self.playlist.len()));
-        if visual {
-            self.redraw_ui();
-        }
     }
 
-    /// Capture the whole sidebar page (header + rows + frame,
-    /// no glass) for the PSPage slide. Merged chain is first
-    /// resized to the exact sidebar size so the right-align
-    /// offset in draw_sidebar_merged is zero in the capture.
-    fn capture_sidebar_content(&mut self) -> Option<(SharedTexture, Vec<[f32; 4]>)> {
+    /// Swap active <-> inactive page, layers and state whole.
+    /// The leaving page is first pinned at its presented
+    /// scroll so a parked scroll animation cannot jump it on
+    /// return. Backdrop/merged/search never swap.
+    fn swap_sidebar_pages(&mut self) {
         self.cancel_row_anim();
-        let rect = self.layout.sidebar;
-        let local = ui::Rect::new(0.0, 0.0, rect.w, rect.h);
-        if let Some(panel) = &mut self.panel_sidebar_merged {
-            if let Err(e) = panel.resize(local) {
-                self.log(&format!("sidebar page merged resize failed: {e}"));
-                return None;
+        if !self.sidebar_page_initialized {
+            self.sidebar_page_identity =
+                self.sidebar_page_identity_for(self.favorites_mode);
+            self.sidebar_page_initialized = true;
+        }
+        if self.autoscroll.is_some() {
+            self.stop_autoscroll();
+        }
+        let presented = ui::clamp_scroll(
+            self.layout.sidebar, self.sidebar_display_scroll(),
+            &self.sidebar_row_heights, self.scale);
+        self.sidebar_scroll = presented;
+        self.sidebar_scroll_display = presented;
+        self.sidebar_scroll_anim = None;
+        self.set_content_offset();
+        let page = &mut self.inactive_sidebar_page;
+        std::mem::swap(&mut self.sidebar_page_root, &mut page.root);
+        std::mem::swap(&mut self.panel_sidebar, &mut page.frame);
+        std::mem::swap(&mut self.panel_sidebar_content, &mut page.content);
+        std::mem::swap(&mut self.panel_scroll_knob, &mut page.knob);
+        std::mem::swap(&mut self.native.covers, &mut page.covers);
+        std::mem::swap(&mut self.native.rows, &mut page.rows);
+        std::mem::swap(&mut self.native.rows_busy, &mut page.rows_busy);
+        std::mem::swap(&mut self.panel_highlight, &mut page.highlight);
+        std::mem::swap(&mut self.highlight_parts, &mut page.highlight_parts);
+        std::mem::swap(&mut self.highlight_geom, &mut page.highlight_geom);
+        std::mem::swap(&mut self.highlight_style, &mut page.highlight_style);
+        std::mem::swap(&mut self.highlight_hold, &mut page.highlight_hold);
+        std::mem::swap(&mut self.highlight, &mut page.highlight_move);
+        let st = &mut self.inactive_sidebar_state;
+        std::mem::swap(&mut self.favorites_mode, &mut st.favorites_mode);
+        std::mem::swap(&mut self.live_mode, &mut st.live_mode);
+        std::mem::swap(&mut self.playlist, &mut st.playlist);
+        std::mem::swap(&mut self.current_index, &mut st.current_index);
+        std::mem::swap(&mut self.gap_index, &mut st.gap_index);
+        std::mem::swap(&mut self.sidebar_row_heights, &mut st.row_heights);
+        std::mem::swap(&mut self.sidebar_scroll, &mut st.scroll);
+        std::mem::swap(&mut self.sidebar_scroll_display, &mut st.scroll_display);
+        std::mem::swap(&mut self.sidebar_scroll_base, &mut st.scroll_base);
+        std::mem::swap(&mut self.sidebar_scroll_anim, &mut st.scroll_anim);
+        std::mem::swap(&mut self.sidebar_layout_pending, &mut st.layout_pending);
+        std::mem::swap(&mut self.sidebar_scroll_settle_at, &mut st.scroll_settle_at);
+        std::mem::swap(&mut self.sidebar_scroll_dir, &mut st.scroll_dir);
+        std::mem::swap(&mut self.sidebar_scroll_grab_offset, &mut st.scroll_grab_offset);
+        std::mem::swap(&mut self.thumb_window_key, &mut st.thumb_window_key);
+        std::mem::swap(&mut self.sidebar_page_identity, &mut st.identity);
+        std::mem::swap(&mut self.sidebar_page_initialized, &mut st.initialized);
+        // A parked page may hold a stale scroll animation from
+        // before it was parked; land it at its target.
+        if self.sidebar_scroll_anim.take().is_some() {
+            self.sidebar_scroll_display = self.sidebar_scroll;
+        }
+        self.refresh_active_sidebar_page();
+        // Target page fully redrawn BEFORE it becomes visible
+        // (slide start / hard cut): no blank or stale frame.
+        self.sync_sidebar_scroll(true);
+        self.request_thumbs();
+    }
+
+    /// Hard switch to the other page (no slide): swap, pin,
+    /// redraw. Used off-screen, during drag, and by load paths
+    /// that exit favorites/live.
+    fn switch_sidebar_page(&mut self, target: bool) {
+        if self.favorites_mode == target {
+            self.refresh_active_sidebar_page();
+            self.sync_sidebar_scroll(true);
+            self.request_thumbs();
+            self.redraw_ui();
+            return;
+        }
+        self.stop_sidebar_page_anim(false);
+        self.swap_sidebar_pages();
+        debug_assert_eq!(self.favorites_mode, target);
+        self.pin_sidebar_pages();
+        self.redraw_ui();
+        self.commit_dcomp("sidebar page hard switch");
+    }
+
+    /// Logical favorites/folder flip. Same mode refreshes in
+    /// place (folder change); the other mode swaps real pages.
+    fn apply_favorites_mode(&mut self, target: bool, visual: bool) {
+        if target == self.favorites_mode {
+            self.refresh_active_sidebar_page();
+            if visual {
+                self.sync_sidebar_scroll(true);
+                self.request_thumbs();
+                self.redraw_ui();
             }
-            panel.set_offset(0.0, 0.0);
         } else {
-            return None;
+            self.switch_sidebar_page(target);
         }
-        let saved_hover = self.hover;
-        self.hover = Hit::None;
-        self.glass.as_ref()?
-            .begin_content(rect.w.round() as u32, rect.h.round() as u32);
-        self.draw_sidebar_merged();
-        let knobs = self.glass.as_ref()
-            .map(|g| g.take_content_knobs()).unwrap_or_default();
-        let content = self.glass.as_ref().and_then(|g| g.take_content());
-        self.hover = saved_hover;
-        content.map(|c| (c, knobs))
     }
 
-    fn render_sidebar_page_frame(&self, anim: &SidebarPageAnim) -> Result<(), String> {
-        let glass = self.glass.as_ref().ok_or("no glass renderer")?;
-        let panel = self.panel_sidebar_merged.as_ref().ok_or("no merged panel")?;
-        let rect = anim.rect;
-        let mut knobs = [[0.0f32; 4]; 12];
-        for (dst, src) in knobs.iter_mut().zip(&anim.knobs) {
-            *dst = *src;
+    fn set_visual_visible(visual: &IDCompositionVisual, visible: bool) {
+        if let Ok(v3) = visual.cast::<IDCompositionVisual3>() {
+            unsafe { let _ = v3.SetVisible(visible); }
         }
-        let params = MorphParams {
-            pop_box: [1.0, 1.0, rect.w - 2.0, rect.h - 2.0],
-            src_box: [0.0; 4],
-            radii_field: [30.0 * self.scale, 0.0, 0.0, 0.0],
-            content_look: [anim.motion.progress(), anim.dir, crate::tuning::get().page_blur_px * self.scale, 0.0],
-            content_size: [rect.w.round(), rect.h.round(),
-                           rect.w.round(), rect.h.round()],
-            fade: [1.0, anim.knobs.len().min(12) as f32, rect.w * crate::tuning::get().page_travel_frac, 0.0],
-            knobs,
-            mtune: crate::tuning::get().morph_uniform(),
-            hover_box: [0.0; 4],
-            hover_look: [0.0; 4],
+    }
+
+    /// (active offset, inactive offset, active opacity,
+    /// inactive opacity) for the current slide phase. One
+    /// phase q (0 = folder landed, 1 = favorites landed)
+    /// drives both pages, so mid-flight reversal is exact:
+    /// PageMotion::reverse flips progress and velocity and q
+    /// stays continuous. Opacity endpoints are strict 0/1.
+    fn sidebar_page_pose(&self) -> (f32, f32, f32, f32) {
+        let travel = self.layout.sidebar.w
+            * crate::tuning::get().page_travel_frac;
+        let Some(anim) = &self.sidebar_page_anim else {
+            let inactive = if self.inactive_sidebar_state.favorites_mode {
+                travel
+            } else { -travel };
+            return (0.0, inactive, 1.0, 0.0);
         };
-        glass.draw_settings_page(panel, rect, &anim.old, &anim.new,
-                                 &params, self.scale, self.settings.glass_opacity)
+        let p = anim.motion.progress();
+        let q = if anim.to { p } else { 1.0 - p }.clamp(0.0, 1.0);
+        let folder_x = -travel * q;
+        let fav_x = travel * (1.0 - q);
+        let smooth = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let tune = crate::tuning::get();
+        let fav_op = ((tune.page_new_start
+            + (1.0 - tune.page_new_start) * q)
+            * smooth(0.0, 0.12, q)).clamp(0.0, 1.0);
+        let folder_op = ((1.0 - tune.page_old_fade * q * q)
+            * (1.0 - smooth(0.85, 1.0, q))).clamp(0.0, 1.0);
+        if self.favorites_mode {
+            (fav_x, folder_x, fav_op, folder_op)
+        } else {
+            (folder_x, fav_x, folder_op, fav_op)
+        }
     }
 
-    /// End the sidebar slide now. With `settle`, trio redraws
-    /// (hidden) then visibility flips in one commit, exactly
-    /// like the drag settle; without, caller repaints.
+    /// Apply the current pose to both real page roots and
+    /// resample both scroll knobs at their presented x (the
+    /// knob glass must not carry a glued background).
+    fn apply_sidebar_page_pose(&self) {
+        let (ax, ix, aop, iop) = self.sidebar_page_pose();
+        let log = self.paths.logs.join("app.log");
+        if let Some(root) = &self.sidebar_page_root {
+            glass::set_visual_offset(root, ax, 0.0, &log);
+            glass::set_visual_opacity(root, aop);
+            Self::set_visual_visible(root, !self.sidebar_merged_shown);
+        }
+        if let Some(root) = &self.inactive_sidebar_page.root {
+            glass::set_visual_offset(root, ix, 0.0, &log);
+            glass::set_visual_opacity(root, iop);
+            Self::set_visual_visible(root,
+                self.sidebar_page_anim.is_some() && !self.sidebar_merged_shown);
+        }
+        self.redraw_scroll_knob();
+        if self.sidebar_page_anim.is_some() {
+            self.redraw_inactive_scroll_knob(ix);
+        }
+    }
+
+    /// Landed pose: active page at rest, inactive hidden.
+    /// No layer swap, no redraw of the backdrop: this pin is
+    /// the whole settle, which is why it cannot flash.
+    fn pin_sidebar_pages(&self) {
+        self.apply_sidebar_page_pose();
+    }
+
+    fn redraw_inactive_scroll_knob(&self, page_offset_x: f32) {
+        if self.sidebar_merged_shown { return; }
+        let Some(glass) = &self.glass else { return };
+        let st = &self.inactive_sidebar_state;
+        let sb = self.layout.sidebar;
+        let rect = ui::sidebar_scrollbar(
+            ui::Rect::new(0.0, 0.0, sb.w, sb.h), st.scroll_display,
+            &st.row_heights, self.scale)
+            .map(|(_, thumb, _)| ui::Rect::new(
+                thumb.x - 1.0, thumb.y - 1.0,
+                (thumb.w + 2.0).round(), (thumb.h + 2.0).round()));
+        let mut slot = self.inactive_sidebar_page.knob.borrow_mut();
+        let Some(panel) = slot.as_mut() else { return };
+        let Some(rect) = rect else {
+            panel.set_visible(false);
+            return;
+        };
+        if let Err(e) = panel.resize(rect) {
+            self.log(&format!("inactive scroll knob resize failed: {e}"));
+        }
+        panel.set_offset(rect.x, rect.y);
+        panel.set_visible(true);
+        let presented = self.sidebar_presented_rect();
+        let snap = self.snapshot();
+        glass.draw_scroll_knob(panel, ui::Rect::new(
+            presented.x + page_offset_x + rect.x,
+            presented.y + rect.y, rect.w, rect.h), &snap);
+    }
+
+    /// End the slide now by pinning the logical target page.
+    /// With `settle`, also refresh knob/search presentation;
+    /// without, the caller (relayout/drag/load) repaints.
     fn stop_sidebar_page_anim(&mut self, settle: bool) {
         if let Some(anim) = self.sidebar_page_anim.take() {
             anim.running.store(false, Ordering::Release);
+            self.pin_sidebar_pages();
             if settle {
-                // Merged stays sole visible owner until flip.
-                self.sidebar_settling = true;
-                self.sync_sidebar_scroll(true);
-                self.sidebar_settling = false;
-                if let Some(panel) = &self.panel_sidebar_merged {
-                    panel.set_visible(false);
-                }
-                self.set_sidebar_layers_visible(true);
-                self.sidebar_merged_shown = false;
-                self.commit_dcomp("sidebar page settle");
                 self.redraw_scroll_knob();
-            } else if let Some(panel) = &self.panel_sidebar_merged {
-                panel.set_visible(false);
-                panel.set_offset(0.0, 0.0);
-                self.set_sidebar_layers_visible(true);
-                self.sidebar_merged_shown = false;
-                // build-new 66: flip + commit together; an
-                // uncommitted flip let a later commit show
-                // trio and merged side by side.
-                self.commit_dcomp("sidebar page cancel");
+                self.redraw_search_resting();
             }
+            self.commit_dcomp("sidebar page settle");
         }
     }
 
@@ -11370,19 +11769,17 @@ impl App {
         if done {
             anim.motion.finish();
         }
-        let drawn = self.render_sidebar_page_frame(&anim);
-        if let Err(e) = &drawn {
-            self.log(&format!("sidebar page: frame failed ({e}), landing"));
-        }
-        if done || drawn.is_err() {
-            anim.running.store(false, Ordering::Release);
-            self.sidebar_page_anim = Some(anim);
+        self.sidebar_page_anim = Some(anim);
+        if done {
             self.stop_sidebar_page_anim(true);
         } else {
-            self.sidebar_page_anim = Some(anim);
+            // Real layers, compositor-presented; offsets are
+            // driven per vsync here (same route as 114's glass
+            // slide) so knob glass resamples in the same commit.
+            self.apply_sidebar_page_pose();
+            self.commit_dcomp("sidebar page frame");
         }
     }
-
 
     // ---- build-new 74: sidebar search --------------------
 
@@ -11521,78 +11918,55 @@ impl App {
 
     fn toggle_favorites_mode(&mut self) {
         self.close_search();
-        let from = self.favorites_mode;
-        let to = !from;
-        let dir = if to { 1.0 } else { -1.0 };
-        // Mid-flight reversal: swap endpoints, carry spring.
-        if matches!(&self.sidebar_page_anim, Some(a) if a.from == to && a.to == from) {
-            self.apply_favorites_mode(to, false);
+        let to = !self.favorites_mode;
+        // Mid-flight reversal: swap pages back, carry the
+        // spring (position + velocity) through reverse().
+        if matches!(&self.sidebar_page_anim, Some(a) if a.to != to) {
+            self.redraw_active_page_no_hover();
+            self.swap_sidebar_pages();
             if let Some(a) = self.sidebar_page_anim.as_mut() {
-                std::mem::swap(&mut a.old, &mut a.new);
-                std::mem::swap(&mut a.from, &mut a.to);
-                a.dir = dir;
-                for knob in &mut a.knobs {
-                    knob[3] = 1.0 - knob[3];
-                }
+                a.to = to;
                 a.motion.reverse();
                 a.last = Instant::now();
             }
-            if let Some(a) = &self.sidebar_page_anim {
-                let _ = self.render_sidebar_page_frame(a);
-            }
+            self.apply_sidebar_page_pose();
+            self.commit_dcomp("sidebar page reverse");
+            return;
+        }
+        if self.sidebar_page_anim.is_some() {
             return;
         }
         // Slide only when the sidebar is actually on screen;
         // control-bar pop-out keeps its reveal animation.
         let can_slide = self.sidebar_on_screen()
             && self.sidebar_drag_base.is_none()
-            && self.panel_sidebar_merged.is_some()
-            && self.glass.as_ref().map(|g| g.has_backdrop()).unwrap_or(false);
+            && !self.sidebar_merged_shown
+            && self.sidebar_page_root.is_some()
+            && self.inactive_sidebar_page.root.is_some();
         if !can_slide {
-            self.stop_sidebar_page_anim(false);
-            self.apply_favorites_mode(to, true);
+            self.switch_sidebar_page(to);
             return;
         }
-        let Some((old, mut knobs)) = self.capture_sidebar_content() else {
-            self.apply_favorites_mode(to, true);
-            return;
-        };
-        self.apply_favorites_mode(to, false);
-        let Some((new, new_knobs)) = self.capture_sidebar_content() else {
-            self.apply_favorites_mode(to, true);
-            return;
-        };
-        for knob in &mut knobs {
-            knob[3] = 0.0;
-        }
-        knobs.extend(new_knobs.into_iter().map(|mut k| { k[3] = 1.0; k }));
-        knobs.truncate(12);
+        // Leaving page drops hover/press paint (the old
+        // screenshot path did the same); target redraws with
+        // the live hover state inside swap.
+        self.redraw_active_page_no_hover();
+        self.swap_sidebar_pages();
+        debug_assert_eq!(self.favorites_mode, to);
         let anim = SidebarPageAnim {
-            from,
             to,
-            dir,
-            motion: PageMotion::new(dir > 0.0, self.settings.apple_anim_duration as f32),
-            old,
-            new,
-            knobs,
-            rect: self.layout.sidebar,
+            motion: PageMotion::new(to, self.settings.apple_anim_duration as f32),
             last: Instant::now(),
             running: Arc::new(AtomicBool::new(true)),
             pending: Arc::new(AtomicBool::new(false)),
         };
-        // First frame (progress 0 = old page) before hiding
-        // the trio, so the switch is atomic.
-        if let Err(e) = self.render_sidebar_page_frame(&anim) {
-            self.log(&format!("sidebar page: first frame failed ({e}), hard cut"));
-            self.apply_favorites_mode(to, true);
-            return;
-        }
-        self.set_sidebar_layers_visible(false);
-        if let Some(panel) = &self.panel_sidebar_merged {
-            panel.set_visible(true);
-        }
-        self.sidebar_merged_shown = true;
+        self.sidebar_page_anim = Some(anim);
+        // First pose (progress 0 = leaving page at rest,
+        // target at travel/transparent) in the same commit
+        // as the swap: no intermediate frame.
+        self.apply_sidebar_page_pose();
         self.commit_dcomp("sidebar page slide");
+        let anim = self.sidebar_page_anim.as_ref().unwrap();
         let (running, pending, hwnd) =
             (anim.running.clone(), anim.pending.clone(), self.hwnd.0 as usize);
         std::thread::spawn(move || {
@@ -11610,8 +11984,27 @@ impl App {
                 }
             }
         });
-        self.sidebar_page_anim = Some(anim);
         unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+    }
+
+    /// Leaving page without hover/press paint, so the slide
+    /// never shows two hover states at once.
+    fn redraw_active_page_no_hover(&self) {
+        let Some(glass) = &self.glass else { return };
+        let mut snap = self.snapshot();
+        snap.hover = Hit::None;
+        snap.pressed = Hit::None;
+        snap.prev_hover = Hit::None;
+        snap.hover_t = 0.0;
+        snap.prev_t = 0.0;
+        if let Some(panel) = &self.panel_sidebar_content {
+            glass.draw_sidebar_content(panel, self.layout.sidebar, &snap,
+                self.sidebar_scroll_base, sidebar_overscan(self.scale));
+        }
+        self.place_highlight(None);
+        if let Some(panel) = &self.panel_sidebar {
+            glass.draw_sidebar(panel, self.layout.sidebar, &snap);
+        }
     }
 
     fn start_autoscroll(&mut self, x: i32, y: i32) {
@@ -11786,7 +12179,7 @@ impl App {
         let mut moved = false;
         if let Some(a) = self.sidebar_anim.filter(|a| a.active()) {
             let x = a.current();
-            if !self.sidebar_merged_shown && self.sidebar_page_anim.is_none() {
+            if !self.sidebar_merged_shown {
                 if let Some(root) = &self.sidebar_root {
                     glass::set_visual_offset(root, x, self.layout.sidebar.y,
                         &self.paths.logs.join("app.log"));
@@ -11797,6 +12190,12 @@ impl App {
                     let mut r = self.layout.sidebar;
                     r.x = x;
                     glass.draw_sidebar_backdrop(panel, r, &self.snapshot());
+                }
+                // Knob glass resamples at the same presented x.
+                self.redraw_scroll_knob();
+                if self.sidebar_page_anim.is_some() {
+                    let (_, ix, _, _) = self.sidebar_page_pose();
+                    self.redraw_inactive_scroll_knob(ix);
                 }
                 moved = true;
             }
@@ -11911,9 +12310,7 @@ impl App {
                 if let (Some(glass), Some(panel)) =
                     (&self.glass, &self.panel_sidebar_backdrop)
                 {
-                    if !self.sidebar_merged_shown
-                        && self.sidebar_page_anim.is_none()
-                    {
+                    if !self.sidebar_merged_shown {
                         glass.draw_sidebar_backdrop(
                             panel, self.sidebar_presented_rect(),
                             &self.snapshot());
